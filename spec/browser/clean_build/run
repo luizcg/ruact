@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# Issue #105 — a clean production build, against this checkout:
+#
+#   1. a fresh app: `rails new --skip-javascript`, ruact by path to this
+#      checkout, `ruact:install`, `ruact:scaffold Post title:string body:text`,
+#      `db:migrate`
+#   2. a clean checkout of it: no node_modules, no public/assets, no client
+#      manifest, no app/javascript/.ruact/server-functions.ts, no tmp/cache —
+#      what a `git clone` or a Docker build context holds
+#   3. the documented production build, the Rails Dockerfile's command and
+#      nothing before it:
+#        RAILS_ENV=production SECRET_KEY_BASE_DUMMY=1 bin/rails assets:precompile
+#   4. the production server, with no Vite dev server running, and the
+#      scaffold's form submitted in Chromium (e2e/scaffold_form.spec.mjs)
+#   5. the post, read back from the production database
+#
+# Needs Ruby, Node and network access for `rails new`'s bundle. Uses port 4193
+# and requires 5173 (Vite's) to be free. The app goes to CLEAN_BUILD_DIR, or a
+# temporary directory outside the gem's tree (the gem's own rspec and rubocop
+# must not see it), removed after a run that passed.
+#
+#   RAILS_VERSION=8.1 ./run      (the default: the Rails a new app gets today)
+set -euo pipefail
+cd "$(dirname "$0")"
+
+HARNESS=$PWD
+GEM_ROOT=$(cd ../../.. && pwd)
+RAILS_VERSION=${RAILS_VERSION:-8.1}
+PORT=4193
+POST_TITLE="Built from a clean checkout $(date +%s)"
+
+# The app is generated and run on its own bundle, never this shell's.
+unset BUNDLE_GEMFILE BUNDLE_BIN_PATH RUBYOPT
+
+for port in $PORT 5173; do
+  if lsof -ti "tcp:$port" >/dev/null 2>&1; then
+    echo "port $port is in use (5173 is Vite's dev server: it must be stopped)" >&2
+    exit 1
+  fi
+done
+
+if [ -n "${CLEAN_BUILD_DIR:-}" ]; then
+  WORK=$CLEAN_BUILD_DIR
+  KEEP=1
+else
+  WORK=$(mktemp -d)
+  KEEP=
+fi
+APP=$WORK/cleanbuild
+rm -rf "$APP"
+mkdir -p "$WORK" tmp
+echo "$APP" >tmp/app-dir
+trap 'status=$?; if [ $status -ne 0 ]; then echo "the app is kept at $APP" >&2; elif [ -z "$KEEP" ]; then rm -rf "$WORK"; fi' EXIT
+
+step() { echo; echo "== $*"; }
+
+step "Chromium"
+npm ci --silent
+npx playwright install chromium >/dev/null
+
+step "rails new, Rails $RAILS_VERSION"
+if ! gem list -i rails -v "~> $RAILS_VERSION.0" >/dev/null; then
+  gem install rails -v "~> $RAILS_VERSION.0" --no-document
+fi
+RAILS=$(ruby -e 'puts Gem::Specification.find_all_by_name("rails", "~> #{ARGV[0]}.0").map(&:version).max' "$RAILS_VERSION")
+echo "rails $RAILS"
+# Kamal stays: without it, Rails 8.1 leaves the production databases unnamed.
+rails "_${RAILS}_" new "$APP" --skip-javascript --skip-git --skip-thruster \
+  --skip-ci --skip-brakeman --skip-rubocop >"$WORK/rails-new.log"
+
+cd "$APP"
+step "ruact from $GEM_ROOT, install, scaffold, migrate"
+echo "gem \"ruact\", path: \"$GEM_ROOT\"" >>Gemfile
+bundle install --quiet
+bin/rails generate ruact:install >"$WORK/install.log"
+bin/rails generate ruact:scaffold Post title:string body:text >"$WORK/scaffold.log"
+bin/rails db:migrate >"$WORK/migrate.log"
+
+step "a clean checkout: none of the build's inputs or outputs"
+rm -rf node_modules public/assets public/react-client-manifest.json app/javascript/.ruact tmp/cache
+for path in node_modules public/assets public/react-client-manifest.json app/javascript/.ruact tmp/cache; do
+  if [ -e "$path" ]; then echo "$path survived the clean" >&2; exit 1; fi
+done
+echo "none present"
+
+step "the documented production build: RAILS_ENV=production SECRET_KEY_BASE_DUMMY=1 bin/rails assets:precompile"
+RAILS_ENV=production SECRET_KEY_BASE_DUMMY=1 bin/rails assets:precompile >"$WORK/precompile.log" 2>&1 || {
+  cat "$WORK/precompile.log" >&2
+  exit 1
+}
+test -f public/react-client-manifest.json || { echo "no client manifest after the build" >&2; exit 1; }
+grep -q "export const createPost" app/javascript/.ruact/server-functions.ts ||
+  { echo "server-functions.ts has no createPost" >&2; exit 1; }
+echo "manifest and server functions written"
+
+step "the production database"
+RAILS_ENV=production SECRET_KEY_BASE_DUMMY=1 bin/rails db:prepare >"$WORK/db-prepare.log"
+
+# Rails' production defaults expect TLS in front of the app; this server is
+# plain HTTP on localhost.
+sed -i.orig -e 's/config.force_ssl = true/config.force_ssl = false/' \
+  -e 's/config.assume_ssl = true/config.assume_ssl = false/' config/environments/production.rb
+
+step "the production server with Vite stopped, the scaffold form in Chromium"
+cd "$HARNESS"
+APP_DIR=$APP PORT=$PORT POST_TITLE=$POST_TITLE npx playwright test
+
+step "the post, read from the production database"
+cd "$APP"
+SECRET_KEY_BASE=$(printf '0%.0s' {1..128}) RAILS_ENV=production POST_TITLE=$POST_TITLE \
+  bin/rails runner 'abort("no post titled #{ENV["POST_TITLE"].inspect}") unless Post.exists?(title: ENV["POST_TITLE"]); puts "persisted: #{Post.count} post(s)"'

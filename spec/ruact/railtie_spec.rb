@@ -120,6 +120,26 @@ RSpec.describe Ruact::Railtie do
           .to raise_error(Ruact::ManifestError, /run vite build before deploying/)
       end
     end
+
+    context "with missing manifest in production under a build task (issue #105)", :story_21_105 do
+      before do
+        Rails.env = ActiveSupport::StringInquirer.new("production")
+        Ruact.build_mode = true
+      end
+
+      after { Rails.env = ActiveSupport::StringInquirer.new("development") }
+
+      it "does not raise, and says why in the log", :aggregate_failures do
+        expect { described_class.check_manifest!(missing_path) }.not_to raise_error
+        expect(fake_logger).to have_received(:info).with(a_string_including("a build task is running"))
+      end
+
+      it "raises again once the build mode is off (a server boot)" do
+        Ruact.build_mode = false
+
+        expect { described_class.check_manifest!(missing_path) }.to raise_error(Ruact::ManifestError)
+      end
+    end
   end
 
   describe ".note_build_skew! (Story 19-3)", :story_19_3 do

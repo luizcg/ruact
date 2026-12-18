@@ -6,6 +6,7 @@ require "tmpdir"
 require "fileutils"
 require "action_controller"
 require "ruact/server"
+require "ruact/client_build"
 
 # Story 9.9 — exercises `rake ruact:server_functions:generate` end-to-end. The
 # task forces the route table to load, then writes the route-driven (v2)
@@ -55,6 +56,65 @@ module Ruact
 
       it "registers the task under the documented name" do
         expect(Rake.application.lookup("ruact:server_functions:generate")).not_to be_nil
+      end
+
+      # Issue #105 — the build mode is on before Rails' `:environment` boots the
+      # app, so a production run does not ask for the manifest it precedes.
+      it "switches the build mode on before :environment", :aggregate_failures, :story_21_105 do
+        prerequisites = Rake::Task["ruact:server_functions:generate"].prerequisites
+        expect(prerequisites.first).to eq("ruact:build_mode")
+        expect(prerequisites.index("ruact:build_mode")).to be < prerequisites.index("environment")
+
+        invoke!
+        expect(Ruact.build_mode?).to be(true)
+      end
+
+      it "puts the build mode first and the client build on assets:precompile", :aggregate_failures, :story_21_105 do
+        prerequisites = Rake::Task["assets:precompile"].prerequisites
+
+        expect(prerequisites.first).to eq("ruact:build_mode")
+        expect(prerequisites).to include("ruact:build")
+      end
+
+      describe "ruact:build", :story_21_105 do
+        def build!
+          Rake::Task["ruact:build"].reenable
+          Rake::Task["ruact:build"].invoke
+        end
+
+        it "runs npm run build from the app root after generating the module", :aggregate_failures do
+          FileUtils.mkdir_p(File.join(@tmpdir, "node_modules"))
+          commands = []
+          allow(Ruact::ClientBuild).to receive(:succeeded?) { |cmd, root| (commands << [cmd, root.to_s]) && true }
+
+          build!
+
+          expect(File).to exist(ts_path)
+          expect(commands).to eq([["npm run build", @tmpdir]])
+        end
+
+        it "installs with npm ci first when node_modules is missing and a lockfile exists" do
+          File.write(File.join(@tmpdir, "package-lock.json"), "{}")
+          commands = []
+          allow(Ruact::ClientBuild).to receive(:succeeded?) { |cmd, _| (commands << cmd) && true }
+
+          build!
+
+          expect(commands).to eq(["npm ci", "npm run build"])
+        end
+
+        it "installs with npm install when there is no lockfile either" do
+          expect(Ruact::ClientBuild.commands(Pathname.new(@tmpdir))).to eq(["npm install", "npm run build"])
+        end
+
+        it "exits 1 naming the command when npm fails" do
+          FileUtils.mkdir_p(File.join(@tmpdir, "node_modules"))
+          allow(Ruact::ClientBuild).to receive(:succeeded?).and_return(false)
+
+          expect { build! }
+            .to raise_error(SystemExit) { |e| expect(e.status).to eq(1) }
+            .and output(/\[ruact\] error: `npm run build` failed/).to_stderr
+        end
       end
 
       it "writes both the v2 JSON bridge and the TS module on first run", :aggregate_failures do

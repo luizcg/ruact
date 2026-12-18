@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A clean checkout builds for production.** `bin/rails assets:precompile` — what the Dockerfile `rails new` writes runs — now builds the client first: the server functions from the routes of the environment it runs in, then `npm run build` (after `npm ci` when `node_modules` is missing), then the asset pipeline's own files. Before, a production build needed a development boot first: `npm run build` failed on the missing `app/javascript/.ruact/server-functions.ts`, and both `bin/rails ruact:server_functions:generate` and `assets:precompile` stopped with `Ruact::ManifestError` in production, asking for the manifest the build was about to write. The build tasks now run without it; a production server still stops without it. Generating from production routes also leaves out the server functions of routes drawn only in development. The new `bin/rails ruact:build` runs the first two steps on their own. In Docker, the build stage needs Node. `RUACT_SKIP_BUILD=1` leaves the client build to another stage that already ran it. See Deploying in the README. ([#105](https://github.com/luizcg/ruact/issues/105))
+
 ## [0.0.22] - 2026-10-15
 
 ### Added

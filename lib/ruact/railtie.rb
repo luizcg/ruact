@@ -67,7 +67,8 @@ module Ruact
     #
     # Missing manifest behaviour (AC#5, #6):
     # - development: logs a [ruact] warning; app starts normally
-    # - production:  raises ManifestError; app does not start
+    # - production:  raises ManifestError; app does not start — except under
+    #   one of ruact's build tasks, which write the manifest (issue #105)
     #
     # Also registers ActionView integration:
     # - ViewHelper provides __ruact_component__ in every view context
@@ -225,8 +226,15 @@ module Ruact
 
     # Checks whether the manifest exists and either warns (dev) or raises (prod).
     # Extracted as a class method for direct testability without a full Rails app.
+    #
+    # Issue #105 — in production, a build task ({Ruact.build_mode?}) is the
+    # one boot allowed without the manifest: it is the step that writes it.
+    # Every other production boot, a server above all, still raises.
     def self.check_manifest!(manifest_path)
-      if Rails.env.production?
+      if Rails.env.production? && Ruact.build_mode?
+        Rails.logger.info "[ruact] react-client-manifest.json not found at #{manifest_path} — " \
+                          "a build task is running; the server will require it at boot"
+      elsif Rails.env.production?
         raise ManifestError,
               "react-client-manifest.json not found — run vite build before deploying"
       else
