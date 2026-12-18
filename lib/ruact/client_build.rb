@@ -1,6 +1,5 @@
 # frozen_string_literal: true
 
-require "json"
 require "pathname"
 require "ruact/errors"
 require "ruact/client_manifest"
@@ -14,88 +13,37 @@ module Ruact
     # line `ruact:build` prints before exiting 1.
     class Error < Ruact::Error; end
 
-    # The file npm writes inside `node_modules` as the last step of an install
-    # that finished (its "hidden lockfile", npm 7 and later). Its absence means
-    # no npm install, or one that was interrupted.
-    INSTALL_COMPLETE = "node_modules/.package-lock.json"
-
     # npm's lockfile: with it the install is `npm ci`.
     NPM_LOCKFILE = "package-lock.json"
 
     # The lockfiles of the package managers ruact does not run. With one of
-    # them and no {NPM_LOCKFILE}, `node_modules` belongs to that manager.
+    # them and no {NPM_LOCKFILE}, the app's dependencies are that manager's.
     FOREIGN_LOCKFILES = {
       "yarn.lock" => "yarn", "pnpm-lock.yaml" => "pnpm", "bun.lockb" => "bun", "bun.lock" => "bun"
     }.freeze
-
-    # The `package.json` sections that must be installed for the build: the
-    # build tools (Vite, `@vitejs/plugin-react`) are devDependencies.
-    # `optionalDependencies` may be absent by design, `peerDependencies` are
-    # someone else's to install.
-    DECLARED = %w[dependencies devDependencies].freeze
 
     # The values of `RUACT_SKIP_BUILD` that skip the client build. Any other
     # value, `0`, `false` and an empty one included, runs it.
     SKIP_VALUES = %w[1 true].freeze
 
-    # The commands, in order: install the JavaScript dependencies when the
-    # install is not usable ({.installed?}) — `npm ci` with a lockfile,
-    # `npm install` without — then `npm run build`, which writes the bundle and
-    # the client manifest.
+    # The commands, in order: install the JavaScript dependencies — always,
+    # like jsbundling-rails: `npm ci` with a lockfile, `npm install` without —
+    # then `npm run build`, which writes the bundle and the client manifest.
     #
-    # `--include=dev` because the build tools are devDependencies, and npm
-    # leaves those out when `NODE_ENV=production`, as it often is on a PaaS or
-    # in a Docker image.
+    # `--include=dev` because the build tools (Vite, `@vitejs/plugin-react`)
+    # are devDependencies, and npm leaves those out when `NODE_ENV=production`,
+    # as it often is on a PaaS or in a Docker image.
     #
-    # npm is the only installer ruact runs (what `ruact:install` sets up): a
-    # tree another package manager installed is used as it is when complete,
-    # and an incomplete one is an {Error}, never an npm install over it.
+    # npm is the only installer ruact runs (what `ruact:install` sets up): an
+    # app whose lockfile is another package manager's is an {Error}, never an
+    # npm install over its tree. `package-lock.json` wins over a leftover
+    # foreign lockfile.
     #
     # @param root [Pathname] the app root.
     # @return [Array<String>]
-    # @raise [Error] when the tree belongs to another package manager and
-    #   misses a declared package, or `package.json` does not parse.
+    # @raise [Error] when the app's lockfile is another package manager's.
     def self.commands(root)
-      commands = []
-      commands << install_command(root) unless installed?(root)
-      commands << "npm run build"
-    end
-
-    # Whether `node_modules` holds a usable install: every package
-    # `package.json` declares ({DECLARED}) resolves to
-    # `node_modules/<name>/package.json`, and, when the tree is npm's, npm
-    # finished installing it ({INSTALL_COMPLETE}). The first catches a
-    # production-only install (`npm ci --omit=dev`, or `NODE_ENV=production`),
-    # which finishes without Vite; the second an interrupted one, whose
-    # packages may be there half-written.
-    #
-    # @param root [Pathname] the app root.
-    # @return [Boolean]
-    # @raise [Error] when `package.json` does not parse.
-    def self.installed?(root)
-      return false unless missing_packages(root).empty?
-
-      foreign_package_manager(root) ? true : root.join(INSTALL_COMPLETE).file?
-    end
-
-    # The packages `package.json` declares that `node_modules` does not have.
-    #
-    # @param root [Pathname] the app root.
-    # @return [Array<String>]
-    # @raise [Error] when `package.json` does not parse.
-    def self.missing_packages(root)
-      declared_packages(root).reject { |name| root.join("node_modules", name, "package.json").file? }
-    end
-
-    # The package manager whose lockfile is in the app root instead of npm's.
-    #
-    # @param root [Pathname] the app root.
-    # @return [Array(String, String), nil] the lockfile and the manager, or nil
-    #   when the tree is npm's.
-    def self.foreign_package_manager(root)
-      return nil if root.join(NPM_LOCKFILE).exist?
-
-      FOREIGN_LOCKFILES.find { |lockfile, _manager| root.join(lockfile).exist? }
+      [install_command(root), "npm run build"]
     end
 
     # Where the build must write the client manifest, the file a production
@@ -109,24 +57,44 @@ module Ruact
       configured ? root.join(configured.to_s) : root.join("public", "react-client-manifest.json")
     end
 
+    # What the manifest looks like on disk before the build, for
+    # {.verify_manifest!} to tell whether the build wrote it: its mtime (to
+    # the nanosecond where the filesystem keeps it), size and inode.
+    #
+    # @param path [Pathname] {.manifest_path}.
+    # @return [Array(Time, Integer, Integer), nil] nil when there is none.
+    def self.manifest_state(path)
+      stat = path.stat
+      [stat.mtime, stat.size, stat.ino]
+    rescue Errno::ENOENT
+      nil
+    end
+
     # Checks, after `npm run build` exited 0, that it wrote the client
     # manifest: there, written during this build, and loadable as a server
     # loads it. A build script that does not write it (or writes it
     # elsewhere) would otherwise pass, and the server would stop at boot.
     #
+    # Written during this build: there was none before, or its state
+    # ({.manifest_state}) changed. An unchanged one is rejected when its mtime
+    # has a sub-second part (the filesystem keeps one) or is older than the
+    # second the build started; an unchanged whole-second mtime from that
+    # second on is accepted, since a coarse filesystem cannot tell it from a
+    # rewrite of the same size in place.
+    #
     # @param path [Pathname] {.manifest_path}.
+    # @param before [Array, nil] {.manifest_state} before the build.
     # @param since [Time] when the build started.
     # @return [void]
     # @raise [Error] naming what is wrong with it.
-    def self.verify_manifest!(path, since:)
+    def self.verify_manifest!(path, before:, since:)
       unless path.file?
         raise Error, "`npm run build` exited 0 but wrote no client manifest at #{path} — " \
                      "the build must write it there (the vite.config.js `ruact:install` writes does)"
       end
 
-      # Whole seconds: some filesystems keep no finer mtime.
-      if path.mtime.to_i < since.to_i
-        raise Error, "#{path} was not written by this build (last modified #{path.mtime}, " \
+      if before && manifest_state(path) == before && (before[0].nsec.nonzero? || before[0].to_i < since.to_i)
+        raise Error, "#{path} was not written by this build (last modified #{before[0]}, " \
                      "the build started #{since}) — `npm run build` must write the client manifest there"
       end
 
@@ -158,34 +126,20 @@ module Ruact
 
     # @param root [Pathname]
     # @return [String]
-    # @raise [Error] when the tree belongs to another package manager.
+    # @raise [Error] when the app's lockfile is another package manager's.
     def self.install_command(root)
-      lockfile, manager = foreign_package_manager(root)
+      return "npm ci --include=dev" if root.join(NPM_LOCKFILE).exist?
+
+      lockfile, manager = FOREIGN_LOCKFILES.find { |file, _manager| root.join(file).exist? }
       if manager
-        raise Error, "node_modules is missing #{missing_packages(root).join(', ')}, declared in package.json, " \
-                     "and the app's lockfile is #{lockfile}: install them with #{manager} before the build. " \
-                     "ruact runs only npm and does not install over another package manager's tree; " \
-                     "or set RUACT_SKIP_BUILD=1 and build the client yourself"
+        raise Error, "the app's lockfile is #{lockfile} (#{manager}) and there is no #{NPM_LOCKFILE}: " \
+                     "ruact installs the JavaScript dependencies with npm only and does not install over " \
+                     "another package manager's tree; set RUACT_SKIP_BUILD=1 and build the client yourself: " \
+                     "`bin/rails ruact:server_functions:generate`, then the build with #{manager}"
       end
 
-      root.join(NPM_LOCKFILE).exist? ? "npm ci --include=dev" : "npm install --include=dev"
+      "npm install --include=dev"
     end
     private_class_method :install_command
-
-    # @param root [Pathname]
-    # @return [Array<String>]
-    # @raise [Error] when `package.json` does not parse.
-    def self.declared_packages(root)
-      path = root.join("package.json")
-      return [] unless path.file?
-
-      data = JSON.parse(path.read)
-      return [] unless data.is_a?(Hash)
-
-      DECLARED.flat_map { |section| data[section].is_a?(Hash) ? data[section].keys : [] }.uniq
-    rescue JSON::ParserError => e
-      raise Error, "#{path} could not be read (#{e.message})"
-    end
-    private_class_method :declared_packages
   end
 end

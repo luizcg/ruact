@@ -114,8 +114,6 @@ RSpec.describe "a production build without a client manifest (issue #105)", :sto
         Ruact.configure { |config| config.manifest_path = Rails.root.join(ENV["MANIFEST_PATH"]).to_s }
       end
     RUBY
-    # A finished npm install: npm writes its hidden lockfile last.
-    write("node_modules/.package-lock.json", "{}")
   end
 
   # Finding A — a build tool the `build` script needs, as a devDependency (Vite
@@ -135,21 +133,13 @@ RSpec.describe "a production build without a client manifest (issue #105)", :sto
                                         "devDependencies" => { "build-tool" => "file:./vendor/build-tool" }))
   end
 
-  # Round 2, finding 1 — a tree another package manager installed: its
-  # lockfile, no package-lock.json, every declared package in node_modules
-  # (with the bin link the build script calls), and no npm hidden lockfile.
-  def install_build_tool_like_yarn!
-    FileUtils.rm_rf(File.join(app_root, "node_modules"))
-    FileUtils.mkdir_p(File.join(app_root, "node_modules/.bin"))
-    %w[build-tool runtime-lib].each do |name|
-      FileUtils.cp_r(File.join(app_root, "vendor", name), File.join(app_root, "node_modules", name))
-    end
-    File.symlink("../build-tool/cli.js", File.join(app_root, "node_modules/.bin/build-tool"))
-  end
-
+  # Every build runs a real npm install (`npm install --include=dev` here):
+  # the npm_config_* variables keep it offline and quiet.
   def run_in_app(env, *ruby_args)
     Open3.capture3(
-      { "RAILS_ENV" => env, "SECRET_KEY_BASE" => "x" * 64, "BUNDLE_GEMFILE" => gemfile }.merge(extra_env),
+      { "RAILS_ENV" => env, "SECRET_KEY_BASE" => "x" * 64, "BUNDLE_GEMFILE" => gemfile,
+        "npm_config_audit" => "false", "npm_config_fund" => "false",
+        "npm_config_update_notifier" => "false" }.merge(extra_env),
       RbConfig.ruby, "-I", gem_lib, "-rbundler/setup", *ruby_args,
       chdir: app_root
     )
@@ -389,8 +379,9 @@ RSpec.describe "a production build without a client manifest (issue #105)", :sto
         expect(File).to exist(File.join(app_root, "node_modules/.package-lock.json"))
       end
 
-      # Finding C — an interrupted install leaves node_modules behind.
-      it "repairs an incomplete install (an empty node_modules)", :aggregate_failures do
+      # Finding C, and the always-install decision — an interrupted install
+      # leaves node_modules behind; the build installs over it.
+      it "installs again over an empty node_modules (an interrupted install)", :aggregate_failures do
         FileUtils.mkdir_p(File.join(app_root, "node_modules"))
 
         expect_success(rake("production", "assets:precompile"))
@@ -400,7 +391,7 @@ RSpec.describe "a production build without a client manifest (issue #105)", :sto
       end
 
       # Round 2, finding 1 — `npm ci --omit=dev` (or NODE_ENV=production npm
-      # ci) finishes, so npm writes its hidden lockfile, but leaves Vite out.
+      # ci) finishes but leaves Vite out; the build installs again with dev.
       it "installs the devDependencies a production-only npm install left out", :aggregate_failures do
         _out, err, status = Open3.capture3({ "NODE_ENV" => "production" }, "npm", "install", "--omit=dev",
                                            "--no-audit", "--no-fund", chdir: app_root)
@@ -414,26 +405,28 @@ RSpec.describe "a production build without a client manifest (issue #105)", :sto
         expect(File).to exist(File.join(app_root, "precompile-ran"))
       end
 
-      it "does not install over a complete tree another package manager installed", :aggregate_failures do
+      it "installs with npm ci when package-lock.json sits beside a leftover yarn.lock", :aggregate_failures do
+        _out, err, status = Open3.capture3("npm", "install", "--package-lock-only", "--no-audit", "--no-fund",
+                                           chdir: app_root)
+        expect(status).to be_success, err
         write("yarn.lock", "# yarn lockfile v1\n")
-        install_build_tool_like_yarn!
 
         expect_success(rake("production", "assets:precompile"))
 
         expect(File).to exist(File.join(app_root, "build-tool-ran"))
-        expect(File).not_to exist(File.join(app_root, "package-lock.json"))
-        expect(File).not_to exist(File.join(app_root, "node_modules/.package-lock.json"))
+        expect(File).to exist(File.join(app_root, "node_modules/.package-lock.json"))
       end
 
-      it "fails, naming that package manager, when its tree is incomplete", :aggregate_failures do
+      # npm only — another package manager's tree is never installed over.
+      it "fails, naming that package manager, when its lockfile has no package-lock.json beside it",
+         :aggregate_failures do
         write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n")
         FileUtils.mkdir_p(File.join(app_root, "node_modules"))
 
         _out, err, status = rake("production", "assets:precompile")
 
         expect(status).not_to be_success
-        expect(err).to include("[ruact] error:").and include("pnpm").and include("build-tool")
-          .and include("RUACT_SKIP_BUILD=1")
+        expect(err).to include("[ruact] error:").and include("pnpm-lock.yaml").and include("RUACT_SKIP_BUILD=1")
         expect(File).not_to exist(File.join(app_root, "package-lock.json"))
         expect(File).not_to exist(File.join(app_root, "build-tool-ran"))
         expect(File).not_to exist(File.join(app_root, "precompile-ran"))

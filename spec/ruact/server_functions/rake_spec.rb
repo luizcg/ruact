@@ -82,12 +82,6 @@ module Ruact
           Rake::Task["ruact:build"].invoke
         end
 
-        # A finished npm install: npm writes its hidden lockfile last.
-        def install_node_modules!
-          FileUtils.mkdir_p(File.join(@tmpdir, "node_modules"))
-          File.write(File.join(@tmpdir, "node_modules/.package-lock.json"), "{}")
-        end
-
         # A stand-in for `npm run build`: records the command and, for the
         # build itself, writes the manifest as Vite does.
         def record_commands_into(commands)
@@ -101,31 +95,27 @@ module Ruact
           end
         end
 
-        def write_package_json!(json)
-          File.write(File.join(@tmpdir, "package.json"), JSON.generate(json))
-        end
-
-        def install_package!(name)
-          FileUtils.mkdir_p(File.join(@tmpdir, "node_modules", name))
-          File.write(File.join(@tmpdir, "node_modules", name, "package.json"), JSON.generate("name" => name))
+        def write_file!(relative, body = "")
+          FileUtils.mkdir_p(File.dirname(File.join(@tmpdir, relative)))
+          File.write(File.join(@tmpdir, relative), body)
         end
 
         let(:root) { Pathname.new(@tmpdir) }
 
-        it "runs npm run build from the app root after generating the module", :aggregate_failures do
-          install_node_modules!
+        it "installs with npm, then runs npm run build from the app root, after generating the module",
+           :aggregate_failures do
           commands = []
           record_commands_into(commands)
 
           build!
 
           expect(File).to exist(ts_path)
-          expect(commands).to eq([["npm run build", @tmpdir]])
+          expect(commands).to eq([["npm install --include=dev", @tmpdir], ["npm run build", @tmpdir]])
         end
 
         # Review finding A — NODE_ENV=production would leave out Vite, a devDependency.
-        it "installs with npm ci, devDependencies included, when node_modules is missing and a lockfile exists" do
-          File.write(File.join(@tmpdir, "package-lock.json"), "{}")
+        it "installs with npm ci, devDependencies included, when package-lock.json exists" do
+          write_file!("package-lock.json", "{}")
           commands = []
           record_commands_into(commands)
 
@@ -134,85 +124,44 @@ module Ruact
           expect(commands.map(&:first)).to eq(["npm ci --include=dev", "npm run build"])
         end
 
-        it "installs with npm install, devDependencies included, when there is no lockfile either" do
-          expect(Ruact::ClientBuild.commands(Pathname.new(@tmpdir)))
-            .to eq(["npm install --include=dev", "npm run build"])
+        it "installs with npm install, devDependencies included, when there is no lockfile" do
+          expect(Ruact::ClientBuild.commands(root)).to eq(["npm install --include=dev", "npm run build"])
         end
 
-        # Review finding C — an interrupted install leaves a node_modules
-        # without npm's hidden lockfile.
-        it "installs again when node_modules is there but the install did not finish" do
-          FileUtils.mkdir_p(File.join(@tmpdir, "node_modules/vite"))
+        # Decision 2026-12-18 — always install, like jsbundling-rails: a
+        # finished npm install of every package is installed again.
+        it "installs even when node_modules holds a finished npm install" do
+          write_file!("package.json", JSON.generate("devDependencies" => { "vite" => "^6.0.0" }))
+          write_file!("package-lock.json", "{}")
+          write_file!("node_modules/.package-lock.json", "{}")
+          write_file!("node_modules/vite/package.json", JSON.generate("name" => "vite"))
 
-          expect(Ruact::ClientBuild.commands(Pathname.new(@tmpdir)))
-            .to eq(["npm install --include=dev", "npm run build"])
+          expect(Ruact::ClientBuild.commands(root)).to eq(["npm ci --include=dev", "npm run build"])
         end
 
-        # Review round 2, finding 1 — what "a usable install" means.
-        describe "the install check" do
-          let(:declared) { %w[react vite @vitejs/plugin-react] }
-
-          before do
-            write_package_json!("dependencies" => { "react" => "^19.0.0" },
-                                "devDependencies" => { "vite" => "^6.0.0", "@vitejs/plugin-react" => "^4.0.0" })
-            File.write(File.join(@tmpdir, "package-lock.json"), "{}")
-          end
-
-          it "accepts a finished npm install of every declared package" do
-            install_node_modules!
-            declared.each { |name| install_package!(name) }
-
-            expect(Ruact::ClientBuild.commands(root)).to eq(["npm run build"])
-          end
-
-          it "installs the devDependencies a production-only npm install left out" do
-            install_node_modules!
-            install_package!("react")
-
-            expect(Ruact::ClientBuild.commands(root)).to eq(["npm ci --include=dev", "npm run build"])
-          end
-
-          it "installs again when every package is there but npm did not finish" do
-            declared.each { |name| install_package!(name) }
+        # npm only: another package manager's tree is never installed over.
+        describe "the package manager guard" do
+          it "installs with npm ci when package-lock.json sits beside a leftover foreign lockfile" do
+            write_file!("package-lock.json", "{}")
+            write_file!("yarn.lock")
 
             expect(Ruact::ClientBuild.commands(root)).to eq(["npm ci --include=dev", "npm run build"])
           end
 
           { "yarn.lock" => "yarn", "pnpm-lock.yaml" => "pnpm", "bun.lockb" => "bun", "bun.lock" => "bun" }
             .each do |lockfile, manager|
-              context "with #{lockfile} and no package-lock.json (#{manager})" do
-                before do
-                  FileUtils.rm_f(File.join(@tmpdir, "package-lock.json"))
-                  File.write(File.join(@tmpdir, lockfile), "")
-                end
+              it "refuses #{lockfile} without package-lock.json, naming #{manager}, even with a complete tree" do
+                write_file!(lockfile)
+                write_file!("node_modules/vite/package.json", JSON.generate("name" => "vite"))
 
-                it "runs only the build over a complete tree, without npm's marker" do
-                  declared.each { |name| install_package!(name) }
-
-                  expect(Ruact::ClientBuild.commands(root)).to eq(["npm run build"])
-                end
-
-                it "refuses to install over an incomplete tree, naming #{manager} and the missing packages",
-                   :aggregate_failures do
-                  install_package!("react")
-
-                  expect { Ruact::ClientBuild.commands(root) }.to raise_error(Ruact::ClientBuild::Error) { |e|
-                    expect(e.message)
-                      .to include(manager, lockfile, "vite", "@vitejs/plugin-react", "RUACT_SKIP_BUILD=1")
-                  }
-                end
+                expect { Ruact::ClientBuild.commands(root) }.to raise_error(Ruact::ClientBuild::Error) { |e|
+                  expect(e.message).to include(manager, lockfile, "package-lock.json", "RUACT_SKIP_BUILD=1")
+                }
               end
             end
 
-          it "names package.json when it does not parse" do
-            File.write(File.join(@tmpdir, "package.json"), "{")
-
-            expect { Ruact::ClientBuild.commands(root) }.to raise_error(Ruact::ClientBuild::Error, /package\.json/)
-          end
-
           it "exits 1 with the [ruact] error line from ruact:build, before running anything", :aggregate_failures do
-            FileUtils.rm_f(File.join(@tmpdir, "package-lock.json"))
-            File.write(File.join(@tmpdir, "yarn.lock"), "")
+            write_file!("yarn.lock")
             commands = []
             record_commands_into(commands)
 
@@ -227,6 +176,9 @@ module Ruact
         # the manifest the server loads.
         describe "the manifest check" do
           let(:default_manifest) { root.join("public/react-client-manifest.json") }
+          # The second the build started, and moments inside it.
+          let(:start_second) { Time.now.to_i - 60 }
+          let(:started) { Time.at(start_second, 100_000_000, :nsec) }
 
           it "is the default path unless Ruact.config.manifest_path says otherwise", :aggregate_failures do
             expect(Ruact::ClientBuild.manifest_path(root)).to eq(default_manifest)
@@ -238,56 +190,105 @@ module Ruact
             expect(Ruact::ClientBuild.manifest_path(root)).to eq(Pathname.new("/srv/manifest.json"))
           end
 
-          it "accepts a manifest written since the build started" do
-            started = Time.now
+          def write_manifest!(body = "{}", mtime: nil)
             FileUtils.mkdir_p(default_manifest.dirname)
-            default_manifest.write("{}")
+            default_manifest.write(body)
+            File.utime(mtime, mtime, default_manifest) if mtime
+          end
 
-            expect { Ruact::ClientBuild.verify_manifest!(default_manifest, since: started) }.not_to raise_error
+          def verify!(before:, since:)
+            Ruact::ClientBuild.verify_manifest!(default_manifest, before:, since:)
+          end
+
+          def within_start_second(nsec) = Time.at(start_second, nsec, :nsec)
+
+          it "records nil before the build when there is no manifest, then its mtime, size and inode",
+             :aggregate_failures do
+            expect(Ruact::ClientBuild.manifest_state(default_manifest)).to be_nil
+
+            write_manifest!
+            stat = default_manifest.stat
+            expect(Ruact::ClientBuild.manifest_state(default_manifest)).to eq([stat.mtime, 2, stat.ino])
+          end
+
+          it "accepts a manifest the build wrote where there was none" do
+            write_manifest!
+
+            expect { verify!(before: nil, since: Time.now) }.not_to raise_error
           end
 
           it "rejects a missing manifest" do
-            expect { Ruact::ClientBuild.verify_manifest!(default_manifest, since: Time.now) }
+            expect { verify!(before: nil, since: Time.now) }
               .to raise_error(Ruact::ClientBuild::Error, /wrote no client manifest at .*react-client-manifest\.json/)
           end
 
-          it "rejects a manifest older than the build" do
-            FileUtils.mkdir_p(default_manifest.dirname)
-            default_manifest.write("{}")
-            an_hour_ago = Time.now - 3600
-            File.utime(an_hour_ago, an_hour_ago, default_manifest)
+          it "rejects a manifest older than the build, untouched by it" do
+            write_manifest!(mtime: Time.at(start_second - 3600))
+            before = Ruact::ClientBuild.manifest_state(default_manifest)
 
-            expect { Ruact::ClientBuild.verify_manifest!(default_manifest, since: Time.now) }
+            expect { verify!(before:, since: started) }
               .to raise_error(Ruact::ClientBuild::Error, /not written by this build/)
+          end
+
+          # Sub-second precision: the whole-second check this replaces let this through.
+          it "rejects an untouched manifest last modified in the second the build started" do
+            write_manifest!(mtime: within_start_second(700_000_000))
+            before = Ruact::ClientBuild.manifest_state(default_manifest)
+
+            expect { verify!(before:, since: started) }
+              .to raise_error(Ruact::ClientBuild::Error, /not written by this build/)
+          end
+
+          it "accepts a manifest rewritten in place, same size, within the second the build started" do
+            write_manifest!(mtime: within_start_second(200_000_000))
+            before = Ruact::ClientBuild.manifest_state(default_manifest)
+            write_manifest!(mtime: within_start_second(600_000_000))
+
+            expect { verify!(before:, since: started) }.not_to raise_error
+          end
+
+          # A filesystem that keeps whole seconds cannot tell an untouched
+          # manifest from one rewritten in place within the same second.
+          it "accepts an unchanged whole-second mtime from the second the build started (coarse filesystem)" do
+            write_manifest!(mtime: Time.at(start_second))
+            before = Ruact::ClientBuild.manifest_state(default_manifest)
+
+            expect { verify!(before:, since: started) }.not_to raise_error
           end
 
           ['{"truncated', "[]"].each do |body|
             it "rejects a manifest that does not load (#{body})" do
-              FileUtils.mkdir_p(default_manifest.dirname)
-              default_manifest.write(body)
+              write_manifest!(body)
 
-              expect { Ruact::ClientBuild.verify_manifest!(default_manifest, since: Time.now - 1) }
+              expect { verify!(before: nil, since: Time.now - 1) }
                 .to raise_error(Ruact::ClientBuild::Error, /could not be loaded/)
             end
           end
 
           it "exits 1 from ruact:build when npm run build writes nothing", :aggregate_failures do
-            install_node_modules!
             allow(Ruact::ClientBuild).to receive(:succeeded?).and_return(true)
 
             expect { build! }
               .to raise_error(SystemExit) { |e| expect(e.status).to eq(1) }
               .and output(/\[ruact\] error: .*wrote no client manifest/).to_stderr
           end
+
+          it "exits 1 from ruact:build when npm run build leaves an older manifest untouched", :aggregate_failures do
+            write_manifest!(mtime: Time.now - 3600)
+            allow(Ruact::ClientBuild).to receive(:succeeded?).and_return(true)
+
+            expect { build! }
+              .to raise_error(SystemExit) { |e| expect(e.status).to eq(1) }
+              .and output(/\[ruact\] error: .*not written by this build/).to_stderr
+          end
         end
 
         it "exits 1 naming the command when npm fails" do
-          install_node_modules!
           allow(Ruact::ClientBuild).to receive(:succeeded?).and_return(false)
 
           expect { build! }
             .to raise_error(SystemExit) { |e| expect(e.status).to eq(1) }
-            .and output(/\[ruact\] error: `npm run build` failed/).to_stderr
+            .and output(/\[ruact\] error: `npm install --include=dev` failed/).to_stderr
         end
       end
 
