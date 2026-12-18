@@ -107,17 +107,26 @@ namespace :ruact do
 
   # Issue #105 — the whole client build, in the order it depends on: server
   # functions from THIS environment's routes (production in a deploy), the
-  # JavaScript dependencies, devDependencies included, when no finished install
-  # is in `node_modules` (a Docker build stage that ignores it, or an
-  # interrupted install), then `npm run build`, which writes the bundle and
-  # `public/react-client-manifest.json`. `assets:precompile` runs it first.
+  # JavaScript dependencies, devDependencies included, when `node_modules` is
+  # not a usable install (`Ruact::ClientBuild.installed?`: a Docker build stage
+  # that ignores it, a production-only or an interrupted install), then
+  # `npm run build`, which writes the bundle and the client manifest — checked
+  # afterwards, so a build that exits 0 without writing it fails here, not at
+  # the server's boot. `assets:precompile` runs it first.
   desc "Build the client for this environment: server functions from its routes, then npm run build"
   task build: ["ruact:build_mode", "ruact:server_functions:generate"] do
-    Ruact::ClientBuild.commands(Rails.root).each do |command|
-      next if Ruact::ClientBuild.succeeded?(command, Rails.root)
+    started = Time.now
+    begin
+      Ruact::ClientBuild.commands(Rails.root).each do |command|
+        next if Ruact::ClientBuild.succeeded?(command, Rails.root)
 
-      warn "[ruact] error: `#{command}` failed in #{Rails.root} — the build needs Node.js and npm " \
-           "(in a Docker image: in the build stage)"
+        warn "[ruact] error: `#{command}` failed in #{Rails.root} — the build needs Node.js and npm " \
+             "(in a Docker image: in the build stage)"
+        exit 1
+      end
+      Ruact::ClientBuild.verify_manifest!(Ruact::ClientBuild.manifest_path(Rails.root), since: started)
+    rescue Ruact::ClientBuild::Error => e
+      warn "[ruact] error: #{e.message}"
       exit 1
     end
   end

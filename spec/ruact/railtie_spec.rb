@@ -186,6 +186,36 @@ RSpec.describe Ruact::Railtie do
       expect(Ruact.manifest).to be_nil
       expect(fake_logger).to have_received(:warn).with(a_string_including("a build task is running"))
     end
+
+    # Review round 2, finding 5 — a manifest loaded earlier in the process (a
+    # development reload) must not survive a failed load under a build task.
+    it "clears a manifest loaded before, under a build task", :aggregate_failures do
+      Ruact.manifest = Ruact::ClientManifest.from_hash({})
+      Ruact.build_mode = true
+
+      described_class.load_manifest!(truncated)
+
+      expect(Ruact.manifest).to be_nil
+    end
+
+    # Valid JSON of the wrong shape: as unusable as a truncated file.
+    context "with valid JSON that is not a manifest ([])" do
+      let(:wrong_shape) { dir.join("react-client-manifest.json").tap { |p| p.write("[]") } }
+
+      it "raises outside a build task (a server boot)" do
+        expect { described_class.load_manifest!(wrong_shape) }.to raise_error(NoMethodError)
+      end
+
+      it "is logged and cleared under a build task", :aggregate_failures do
+        Ruact.manifest = Ruact::ClientManifest.from_hash({})
+        Ruact.build_mode = true
+
+        expect { described_class.load_manifest!(wrong_shape) }.not_to raise_error
+        expect(Ruact.manifest).to be_nil
+        expect(fake_logger).to have_received(:warn)
+          .with(a_string_including("NoMethodError").and(including("a build task is running")))
+      end
+    end
   end
 
   describe ".note_build_skew! (Story 19-3)", :story_19_3 do

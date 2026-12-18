@@ -100,8 +100,19 @@ RSpec.describe "a production build without a client manifest (issue #105)", :sto
       require "fileutils"
       ts = "app/javascript/.ruact/server-functions.ts"
       File.write("build-saw-server-functions.ts", File.exist?(ts) ? File.read(ts) : "MISSING")
-      FileUtils.mkdir_p("public")
-      File.write("public/react-client-manifest.json", "{}")
+      # BUILD_WRITES: where the stand-in for Vite writes the manifest, "none"
+      # for a build that exits 0 and writes nothing.
+      out = ENV.fetch("BUILD_WRITES", "public/react-client-manifest.json")
+      unless out == "none"
+        FileUtils.mkdir_p(File.dirname(out))
+        File.write(out, ENV.fetch("BUILD_MANIFEST_BODY", "{}"))
+      end
+    RUBY
+    # MANIFEST_PATH: the app configures `Ruact.config.manifest_path`.
+    write("config/initializers/ruact.rb", <<~RUBY)
+      if ENV["MANIFEST_PATH"]
+        Ruact.configure { |config| config.manifest_path = Rails.root.join(ENV["MANIFEST_PATH"]).to_s }
+      end
     RUBY
     # A finished npm install: npm writes its hidden lockfile last.
     write("node_modules/.package-lock.json", "{}")
@@ -115,9 +126,25 @@ RSpec.describe "a production build without a client manifest (issue #105)", :sto
           JSON.generate("name" => "build-tool", "version" => "1.0.0", "bin" => { "build-tool" => "cli.js" }))
     write("vendor/build-tool/cli.js", "#!/usr/bin/env node\nrequire('fs').writeFileSync('build-tool-ran', '1');\n")
     FileUtils.chmod(0o755, File.join(app_root, "vendor/build-tool/cli.js"))
+    # And a runtime dependency (React, in a ruact app): what a production-only
+    # install does install.
+    write("vendor/runtime-lib/package.json", JSON.generate("name" => "runtime-lib", "version" => "1.0.0"))
     write("package.json", JSON.generate("name" => "build-app", "private" => true,
                                         "scripts" => { "build" => "build-tool && ruby build.rb" },
+                                        "dependencies" => { "runtime-lib" => "file:./vendor/runtime-lib" },
                                         "devDependencies" => { "build-tool" => "file:./vendor/build-tool" }))
+  end
+
+  # Round 2, finding 1 — a tree another package manager installed: its
+  # lockfile, no package-lock.json, every declared package in node_modules
+  # (with the bin link the build script calls), and no npm hidden lockfile.
+  def install_build_tool_like_yarn!
+    FileUtils.rm_rf(File.join(app_root, "node_modules"))
+    FileUtils.mkdir_p(File.join(app_root, "node_modules/.bin"))
+    %w[build-tool runtime-lib].each do |name|
+      FileUtils.cp_r(File.join(app_root, "vendor", name), File.join(app_root, "node_modules", name))
+    end
+    File.symlink("../build-tool/cli.js", File.join(app_root, "node_modules/.bin/build-tool"))
   end
 
   def run_in_app(env, *ruby_args)
@@ -265,6 +292,74 @@ RSpec.describe "a production build without a client manifest (issue #105)", :sto
       expect(File).not_to exist(File.join(app_root, "precompile-ran"))
     end
 
+    # Round 2, finding 2 — a build that exits 0 must also have written the
+    # manifest the server will load, during this build, and readable.
+    context "when the build script exits 0 without writing the manifest" do
+      let(:extra_env) { { "BUILD_WRITES" => "none" } }
+
+      it "fails with the [ruact] error line, before the pipeline runs", :aggregate_failures do
+        _out, err, status = rake("production", "assets:precompile")
+
+        expect(status).not_to be_success
+        expect(err).to include("[ruact] error:").and include("react-client-manifest.json")
+        expect(File).not_to exist(File.join(app_root, "precompile-ran"))
+      end
+
+      it "fails when the manifest there is an older build's, untouched by this one", :aggregate_failures do
+        write("public/react-client-manifest.json", "{}")
+        an_hour_ago = Time.now - 3600
+        File.utime(an_hour_ago, an_hour_ago, manifest)
+
+        _out, err, status = rake("production", "assets:precompile")
+
+        expect(status).not_to be_success
+        expect(err).to include("[ruact] error:").and include("not written by this build")
+        expect(File).not_to exist(File.join(app_root, "precompile-ran"))
+      end
+
+      it "fails the standalone ruact:build too" do
+        _out, err, status = rake("production", "ruact:build")
+
+        expect([status.success?, err]).to match([false, a_string_including("[ruact] error:")])
+      end
+    end
+
+    context "when the build script writes a manifest that does not load" do
+      let(:extra_env) { { "BUILD_MANIFEST_BODY" => "[]" } }
+
+      it "fails with the [ruact] error line, before the pipeline runs", :aggregate_failures do
+        _out, err, status = rake("production", "assets:precompile")
+
+        expect(status).not_to be_success
+        expect(err).to include("[ruact] error:").and include("could not be loaded")
+        expect(File).not_to exist(File.join(app_root, "precompile-ran"))
+      end
+    end
+
+    context "when the app configures Ruact.config.manifest_path and the build writes it there" do
+      let(:extra_env) do
+        { "MANIFEST_PATH" => "public/custom/manifest.json", "BUILD_WRITES" => "public/custom/manifest.json" }
+      end
+
+      it "succeeds, and the server boots on it", :aggregate_failures do
+        expect_success(rake("production", "assets:precompile"))
+
+        expect(File).to exist(File.join(app_root, "precompile-ran"))
+        expect_success(server_boot("production"))
+      end
+    end
+
+    context "when the app configures Ruact.config.manifest_path and the build writes only the default path" do
+      let(:extra_env) { { "MANIFEST_PATH" => "public/custom/manifest.json" } }
+
+      it "fails, naming the configured path", :aggregate_failures do
+        _out, err, status = rake("production", "assets:precompile")
+
+        expect(status).not_to be_success
+        expect(err).to include("[ruact] error:").and include("public/custom/manifest.json")
+      end
+    end
+
     # Finding A — NODE_ENV=production (a PaaS or a Docker image) makes npm
     # leave devDependencies out unless told otherwise.
     context "with NODE_ENV=production and a build tool in devDependencies" do
@@ -302,6 +397,46 @@ RSpec.describe "a production build without a client manifest (issue #105)", :sto
 
         expect(File).to exist(File.join(app_root, "build-tool-ran"))
         expect(File).to exist(File.join(app_root, "node_modules/.package-lock.json"))
+      end
+
+      # Round 2, finding 1 — `npm ci --omit=dev` (or NODE_ENV=production npm
+      # ci) finishes, so npm writes its hidden lockfile, but leaves Vite out.
+      it "installs the devDependencies a production-only npm install left out", :aggregate_failures do
+        _out, err, status = Open3.capture3({ "NODE_ENV" => "production" }, "npm", "install", "--omit=dev",
+                                           "--no-audit", "--no-fund", chdir: app_root)
+        expect(status).to be_success, err
+        expect(File).to exist(File.join(app_root, "node_modules/.package-lock.json"))
+        expect(File).not_to exist(File.join(app_root, "node_modules/build-tool"))
+
+        expect_success(rake("production", "assets:precompile"))
+
+        expect(File).to exist(File.join(app_root, "build-tool-ran"))
+        expect(File).to exist(File.join(app_root, "precompile-ran"))
+      end
+
+      it "does not install over a complete tree another package manager installed", :aggregate_failures do
+        write("yarn.lock", "# yarn lockfile v1\n")
+        install_build_tool_like_yarn!
+
+        expect_success(rake("production", "assets:precompile"))
+
+        expect(File).to exist(File.join(app_root, "build-tool-ran"))
+        expect(File).not_to exist(File.join(app_root, "package-lock.json"))
+        expect(File).not_to exist(File.join(app_root, "node_modules/.package-lock.json"))
+      end
+
+      it "fails, naming that package manager, when its tree is incomplete", :aggregate_failures do
+        write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n")
+        FileUtils.mkdir_p(File.join(app_root, "node_modules"))
+
+        _out, err, status = rake("production", "assets:precompile")
+
+        expect(status).not_to be_success
+        expect(err).to include("[ruact] error:").and include("pnpm").and include("build-tool")
+          .and include("RUACT_SKIP_BUILD=1")
+        expect(File).not_to exist(File.join(app_root, "package-lock.json"))
+        expect(File).not_to exist(File.join(app_root, "build-tool-ran"))
+        expect(File).not_to exist(File.join(app_root, "precompile-ran"))
       end
     end
 

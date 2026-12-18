@@ -28,6 +28,13 @@
 #
 #   RAILS_VERSION=8.1 ./run      (the default: the Rails a new app gets today)
 set -euo pipefail
+
+# CLEAN_BUILD_DIR may be relative to the caller's directory: make it absolute
+# before leaving it, so every path below survives the `cd`s.
+if [ -n "${CLEAN_BUILD_DIR:-}" ]; then
+  mkdir -p "$CLEAN_BUILD_DIR"
+  CLEAN_BUILD_DIR=$(cd "$CLEAN_BUILD_DIR" && pwd -P)
+fi
 cd "$(dirname "$0")"
 
 HARNESS=$PWD
@@ -47,13 +54,14 @@ for port in $PORT 5173; do
 done
 
 if [ -n "${CLEAN_BUILD_DIR:-}" ]; then
-  mkdir -p "$CLEAN_BUILD_DIR"
   WORK=$(mktemp -d "$CLEAN_BUILD_DIR/run.XXXXXX")
   KEEP=1
 else
   WORK=$(mktemp -d)
   KEEP=
 fi
+# Absolute whatever mktemp returned (its TMPDIR may be relative too).
+WORK=$(cd "$WORK" && pwd -P)
 APP=$WORK/cleanbuild
 mkdir -p tmp
 echo "$APP" >tmp/app-dir
@@ -116,11 +124,21 @@ test -f public/react-client-manifest.json || { echo "no client manifest after th
 grep -q "export const createPost" app/javascript/.ruact/server-functions.ts ||
   { echo "server-functions.ts has no createPost" >&2; exit 1; }
 echo "manifest and server functions written"
+# Each output the BUG-10 check reads must exist and hold the production
+# routes' functions: a missing file would read as "no leak".
+test -d public/assets || { echo "no public/assets after the build" >&2; exit 1; }
+test -f tmp/cache/ruact/server-functions.json || { echo "no tmp/cache/ruact/server-functions.json after the build" >&2; exit 1; }
+grep -q '"createPost"' tmp/cache/ruact/server-functions.json ||
+  { echo "tmp/cache/ruact/server-functions.json has no createPost" >&2; exit 1; }
 for output in app/javascript/.ruact/server-functions.ts tmp/cache/ruact/server-functions.json public/assets; do
-  if grep -rq -e createDebugReset -e debug_resets "$output"; then
-    echo "the development-only server function reached the production build: $output" >&2
-    exit 1
-  fi
+  # grep: 0 a match (a leak), 1 none (clean), anything else it could not read.
+  status=0
+  grep -rq -e createDebugReset -e debug_resets "$output" || status=$?
+  case $status in
+    0) echo "the development-only server function reached the production build: $output" >&2; exit 1 ;;
+    1) ;;
+    *) echo "grep could not read $output (exit $status)" >&2; exit 1 ;;
+  esac
 done
 echo "no development-only server function in server-functions.ts, the snapshot or public/assets"
 
