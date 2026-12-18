@@ -37,7 +37,7 @@ namespace :ruact do
     require "ruact/server_functions"
 
     begin
-      Rails.application.routes_reloader.execute_unless_loaded
+      Ruact::Railtie.force_routes_loaded!
 
       if json_mode.call
         require "json"
@@ -84,7 +84,7 @@ namespace :ruact do
       require "ruact/server_functions"
 
       begin
-        Rails.application.routes_reloader.execute_unless_loaded
+        Ruact::Railtie.force_routes_loaded!
         Ruact::ServerFunctions.write_v2_snapshot!(
           route_set: Rails.application.routes, root: Rails.root, logger: Rails.logger
         )
