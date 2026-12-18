@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+# Issue #105 — a clean production build, against this checkout:
+#
+#   1. a fresh app: `rails new --skip-javascript`, ruact by path to this
+#      checkout, `ruact:install`, `ruact:scaffold Post title:string body:text`,
+#      `db:migrate`
+#   2. a development-only route to a server function (BUG-10), shown to
+#      reach a development generate
+#   3. a clean checkout of it: no node_modules, no public/assets, no client
+#      manifest, no app/javascript/.ruact/server-functions.ts, no tmp/cache —
+#      what a `git clone` or a Docker build context holds
+#   4. the documented production build, the Rails Dockerfile's command and
+#      nothing before it, with NODE_ENV=production as a PaaS or an image sets
+#      it (npm then leaves out devDependencies unless asked for them):
+#        RAILS_ENV=production SECRET_KEY_BASE_DUMMY=1 bin/rails assets:precompile
+#      and the development-only function absent from its output
+#   5. the production server, with no Vite dev server running and no
+#      SECRET_KEY_BASE_DUMMY, and the scaffold's form submitted in Chromium
+#      (e2e/scaffold_form.spec.mjs)
+#   6. the post, read back from the production database
+#
+# Needs Ruby, Node and network access for `rails new`'s bundle. Uses port 4193
+# and requires 5173 (Vite's) to be free. Each run works in a directory of its
+# own, created here and never reused: a new child of CLEAN_BUILD_DIR (kept), or
+# a temporary directory outside the gem's tree (the gem's own rspec and
+# rubocop must not see it), removed after a run that passed. Nothing that
+# existed before the run is deleted.
+#
+#   RAILS_VERSION=8.1 ./run      (the default: the Rails a new app gets today)
+set -euo pipefail
+
+# CLEAN_BUILD_DIR may be relative to the caller's directory: make it absolute
+# before leaving it, so every path below survives the `cd`s.
+if [ -n "${CLEAN_BUILD_DIR:-}" ]; then
+  mkdir -p "$CLEAN_BUILD_DIR"
+  CLEAN_BUILD_DIR=$(cd "$CLEAN_BUILD_DIR" && pwd -P)
+fi
+cd "$(dirname "$0")"
+
+HARNESS=$PWD
+GEM_ROOT=$(cd ../../.. && pwd)
+RAILS_VERSION=${RAILS_VERSION:-8.1}
+PORT=4193
+POST_TITLE="Built from a clean checkout $(date +%s)"
+
+# The app is generated and run on its own bundle, never this shell's.
+unset BUNDLE_GEMFILE BUNDLE_BIN_PATH RUBYOPT
+
+for port in $PORT 5173; do
+  if lsof -ti "tcp:$port" >/dev/null 2>&1; then
+    echo "port $port is in use (5173 is Vite's dev server: it must be stopped)" >&2
+    exit 1
+  fi
+done
+
+if [ -n "${CLEAN_BUILD_DIR:-}" ]; then
+  WORK=$(mktemp -d "$CLEAN_BUILD_DIR/run.XXXXXX")
+  KEEP=1
+else
+  WORK=$(mktemp -d)
+  KEEP=
+fi
+# Absolute whatever mktemp returned (its TMPDIR may be relative too).
+WORK=$(cd "$WORK" && pwd -P)
+APP=$WORK/cleanbuild
+mkdir -p tmp
+echo "$APP" >tmp/app-dir
+trap 'status=$?; if [ $status -ne 0 ]; then echo "the app is kept at $APP" >&2; elif [ -z "$KEEP" ]; then rm -rf "$WORK"; fi' EXIT
+
+step() { echo; echo "== $*"; }
+
+step "Chromium"
+npm ci --silent
+npx playwright install chromium >/dev/null
+
+step "rails new, Rails $RAILS_VERSION"
+if ! gem list -i rails -v "~> $RAILS_VERSION.0" >/dev/null; then
+  gem install rails -v "~> $RAILS_VERSION.0" --no-document
+fi
+RAILS=$(ruby -e 'puts Gem::Specification.find_all_by_name("rails", "~> #{ARGV[0]}.0").map(&:version).max' "$RAILS_VERSION")
+echo "rails $RAILS"
+# Kamal stays: without it, Rails 8.1 leaves the production databases unnamed.
+rails "_${RAILS}_" new "$APP" --skip-javascript --skip-git --skip-thruster \
+  --skip-ci --skip-brakeman --skip-rubocop >"$WORK/rails-new.log"
+
+cd "$APP"
+step "ruact from $GEM_ROOT, install, scaffold, migrate"
+echo "gem \"ruact\", path: \"$GEM_ROOT\"" >>Gemfile
+bundle install --quiet
+bin/rails generate ruact:install >"$WORK/install.log"
+bin/rails generate ruact:scaffold Post title:string body:text >"$WORK/scaffold.log"
+bin/rails db:migrate >"$WORK/migrate.log"
+
+step "a server function routed in development only (BUG-10)"
+cat >app/controllers/debug_resets_controller.rb <<'RUBY'
+class DebugResetsController < ApplicationController
+  include Ruact::Server
+
+  def create
+    head :no_content
+  end
+end
+RUBY
+ruby -i -pe '$_ += "  resources :debug_resets, only: :create if Rails.env.development?\n" if $_.start_with?("Rails.application.routes.draw do")' config/routes.rb
+grep -q "resources :debug_resets" config/routes.rb || { echo "the development-only route was not added" >&2; exit 1; }
+bin/rails ruact:server_functions:generate >"$WORK/generate-development.log" 2>&1
+grep -q "export const createDebugReset" app/javascript/.ruact/server-functions.ts ||
+  { echo "a development generate has no createDebugReset: the fixture does not expose it" >&2; exit 1; }
+echo "a development generate exposes createDebugReset"
+
+step "a clean checkout: none of the build's inputs or outputs"
+rm -rf node_modules public/assets public/react-client-manifest.json app/javascript/.ruact tmp/cache
+for path in node_modules public/assets public/react-client-manifest.json app/javascript/.ruact tmp/cache; do
+  if [ -e "$path" ]; then echo "$path survived the clean" >&2; exit 1; fi
+done
+echo "none present"
+
+step "the documented production build, NODE_ENV=production: RAILS_ENV=production SECRET_KEY_BASE_DUMMY=1 bin/rails assets:precompile"
+NODE_ENV=production RAILS_ENV=production SECRET_KEY_BASE_DUMMY=1 bin/rails assets:precompile >"$WORK/precompile.log" 2>&1 || {
+  cat "$WORK/precompile.log" >&2
+  exit 1
+}
+test -f public/react-client-manifest.json || { echo "no client manifest after the build" >&2; exit 1; }
+grep -q "export const createPost" app/javascript/.ruact/server-functions.ts ||
+  { echo "server-functions.ts has no createPost" >&2; exit 1; }
+echo "manifest and server functions written"
+# Each output the BUG-10 check reads must exist and hold the production
+# routes' functions: a missing file would read as "no leak".
+test -d public/assets || { echo "no public/assets after the build" >&2; exit 1; }
+test -f tmp/cache/ruact/server-functions.json || { echo "no tmp/cache/ruact/server-functions.json after the build" >&2; exit 1; }
+grep -q '"createPost"' tmp/cache/ruact/server-functions.json ||
+  { echo "tmp/cache/ruact/server-functions.json has no createPost" >&2; exit 1; }
+for output in app/javascript/.ruact/server-functions.ts tmp/cache/ruact/server-functions.json public/assets; do
+  # grep: 0 a match (a leak), 1 none (clean), anything else it could not read.
+  status=0
+  grep -rq -e createDebugReset -e debug_resets "$output" || status=$?
+  case $status in
+    0) echo "the development-only server function reached the production build: $output" >&2; exit 1 ;;
+    1) ;;
+    *) echo "grep could not read $output (exit $status)" >&2; exit 1 ;;
+  esac
+done
+echo "no development-only server function in server-functions.ts, the snapshot or public/assets"
+
+step "the production database"
+RAILS_ENV=production SECRET_KEY_BASE_DUMMY=1 bin/rails db:prepare >"$WORK/db-prepare.log"
+
+# Rails' production defaults expect TLS in front of the app; this server is
+# plain HTTP on localhost.
+sed -i.orig -e 's/config.force_ssl = true/config.force_ssl = false/' \
+  -e 's/config.assume_ssl = true/config.assume_ssl = false/' config/environments/production.rb
+
+step "the production server with Vite stopped, the scaffold form in Chromium"
+# SECRET_KEY_BASE_DUMMY stays from the build, as it can in an image's
+# environment: the server must not see it (a server boot is never a build).
+# Rails writes tmp/local_secret.txt when it does.
+rm -f tmp/local_secret.txt
+cd "$HARNESS"
+SECRET_KEY_BASE_DUMMY=1 APP_DIR=$APP PORT=$PORT POST_TITLE=$POST_TITLE npx playwright test
+if [ -e "$APP/tmp/local_secret.txt" ]; then
+  echo "the production server ran with SECRET_KEY_BASE_DUMMY (tmp/local_secret.txt was written)" >&2
+  exit 1
+fi
+
+step "the post, read from the production database"
+cd "$APP"
+SECRET_KEY_BASE=$(printf '0%.0s' {1..128}) RAILS_ENV=production POST_TITLE=$POST_TITLE \
+  bin/rails runner 'abort("no post titled #{ENV["POST_TITLE"].inspect}") unless Post.exists?(title: ENV["POST_TITLE"]); puts "persisted: #{Post.count} post(s)"'

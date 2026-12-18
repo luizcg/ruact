@@ -6,6 +6,7 @@ require "tmpdir"
 require "fileutils"
 require "action_controller"
 require "ruact/server"
+require "ruact/client_build"
 
 # Story 9.9 — exercises `rake ruact:server_functions:generate` end-to-end. The
 # task forces the route table to load, then writes the route-driven (v2)
@@ -55,6 +56,266 @@ module Ruact
 
       it "registers the task under the documented name" do
         expect(Rake.application.lookup("ruact:server_functions:generate")).not_to be_nil
+      end
+
+      # Issue #105 — the build mode is on before Rails' `:environment` boots the
+      # app, so a production run does not ask for the manifest it precedes.
+      it "switches the build mode on before :environment", :aggregate_failures, :story_21_105 do
+        prerequisites = Rake::Task["ruact:server_functions:generate"].prerequisites
+        expect(prerequisites.first).to eq("ruact:build_mode")
+        expect(prerequisites.index("ruact:build_mode")).to be < prerequisites.index("environment")
+
+        invoke!
+        expect(Ruact.build_mode?).to be(true)
+      end
+
+      it "puts the build mode first and the client build on assets:precompile", :aggregate_failures, :story_21_105 do
+        prerequisites = Rake::Task["assets:precompile"].prerequisites
+
+        expect(prerequisites.first).to eq("ruact:build_mode")
+        expect(prerequisites).to include("ruact:build")
+      end
+
+      describe "ruact:build", :story_21_105 do
+        def build!
+          Rake::Task["ruact:build"].reenable
+          Rake::Task["ruact:build"].invoke
+        end
+
+        # A stand-in for `npm run build`: records the command and, for the
+        # build itself, writes the manifest as Vite does.
+        def record_commands_into(commands)
+          allow(Ruact::ClientBuild).to receive(:succeeded?) do |cmd, root|
+            commands << [cmd, root.to_s]
+            if cmd == "npm run build"
+              FileUtils.mkdir_p(File.join(@tmpdir, "public"))
+              File.write(File.join(@tmpdir, "public/react-client-manifest.json"), "{}")
+            end
+            true
+          end
+        end
+
+        def write_file!(relative, body = "")
+          FileUtils.mkdir_p(File.dirname(File.join(@tmpdir, relative)))
+          File.write(File.join(@tmpdir, relative), body)
+        end
+
+        let(:root) { Pathname.new(@tmpdir) }
+
+        it "installs with npm, then runs npm run build from the app root, after generating the module",
+           :aggregate_failures do
+          commands = []
+          record_commands_into(commands)
+
+          build!
+
+          expect(File).to exist(ts_path)
+          expect(commands).to eq([["npm install --include=dev", @tmpdir], ["npm run build", @tmpdir]])
+        end
+
+        # Review finding A — NODE_ENV=production would leave out Vite, a devDependency.
+        it "installs with npm ci, devDependencies included, when package-lock.json exists" do
+          write_file!("package-lock.json", "{}")
+          commands = []
+          record_commands_into(commands)
+
+          build!
+
+          expect(commands.map(&:first)).to eq(["npm ci --include=dev", "npm run build"])
+        end
+
+        it "installs with npm install, devDependencies included, when there is no lockfile" do
+          expect(Ruact::ClientBuild.commands(root)).to eq(["npm install --include=dev", "npm run build"])
+        end
+
+        # Decision 2026-12-18 — always install, like jsbundling-rails: a
+        # finished npm install of every package is installed again.
+        it "installs even when node_modules holds a finished npm install" do
+          write_file!("package.json", JSON.generate("devDependencies" => { "vite" => "^6.0.0" }))
+          write_file!("package-lock.json", "{}")
+          write_file!("node_modules/.package-lock.json", "{}")
+          write_file!("node_modules/vite/package.json", JSON.generate("name" => "vite"))
+
+          expect(Ruact::ClientBuild.commands(root)).to eq(["npm ci --include=dev", "npm run build"])
+        end
+
+        # npm only: another package manager's tree is never installed over.
+        describe "the package manager guard" do
+          it "installs with npm ci when package-lock.json sits beside a leftover foreign lockfile" do
+            write_file!("package-lock.json", "{}")
+            write_file!("yarn.lock")
+
+            expect(Ruact::ClientBuild.commands(root)).to eq(["npm ci --include=dev", "npm run build"])
+          end
+
+          { "yarn.lock" => "yarn", "pnpm-lock.yaml" => "pnpm", "bun.lockb" => "bun", "bun.lock" => "bun" }
+            .each do |lockfile, manager|
+              it "refuses #{lockfile} without package-lock.json, naming #{manager}, even with a complete tree" do
+                write_file!(lockfile)
+                write_file!("node_modules/vite/package.json", JSON.generate("name" => "vite"))
+
+                expect { Ruact::ClientBuild.commands(root) }.to raise_error(Ruact::ClientBuild::Error) { |e|
+                  expect(e.message).to include(manager, lockfile, "package-lock.json", "RUACT_SKIP_BUILD=1")
+                }
+              end
+            end
+
+          it "exits 1 with the [ruact] error line from ruact:build, before running anything", :aggregate_failures do
+            write_file!("yarn.lock")
+            commands = []
+            record_commands_into(commands)
+
+            expect { build! }
+              .to raise_error(SystemExit) { |e| expect(e.status).to eq(1) }
+              .and output(/\[ruact\] error: .*yarn/).to_stderr
+            expect(commands).to be_empty
+          end
+        end
+
+        # Review round 2, finding 2 — a build that exits 0 must have written
+        # the manifest the server loads.
+        describe "the manifest check" do
+          let(:default_manifest) { root.join("public/react-client-manifest.json") }
+          # The second the build started, and moments inside it.
+          let(:start_second) { Time.now.to_i - 60 }
+          let(:started) { Time.at(start_second, 100_000_000, :nsec) }
+
+          it "is the default path unless Ruact.config.manifest_path says otherwise", :aggregate_failures do
+            expect(Ruact::ClientBuild.manifest_path(root)).to eq(default_manifest)
+
+            Ruact.configure { |config| config.manifest_path = "public/custom.json" }
+            expect(Ruact::ClientBuild.manifest_path(root)).to eq(root.join("public/custom.json"))
+
+            Ruact.configure { |config| config.manifest_path = "/srv/manifest.json" }
+            expect(Ruact::ClientBuild.manifest_path(root)).to eq(Pathname.new("/srv/manifest.json"))
+          end
+
+          def write_manifest!(body = "{}", mtime: nil)
+            FileUtils.mkdir_p(default_manifest.dirname)
+            default_manifest.write(body)
+            File.utime(mtime, mtime, default_manifest) if mtime
+          end
+
+          def verify!(before:, since:)
+            Ruact::ClientBuild.verify_manifest!(default_manifest, before:, since:)
+          end
+
+          def within_start_second(nsec) = Time.at(start_second, nsec, :nsec)
+
+          it "records nil before the build when there is no manifest, then its mtime, size and inode",
+             :aggregate_failures do
+            expect(Ruact::ClientBuild.manifest_state(default_manifest)).to be_nil
+
+            write_manifest!
+            stat = default_manifest.stat
+            expect(Ruact::ClientBuild.manifest_state(default_manifest)).to eq([stat.mtime, 2, stat.ino])
+          end
+
+          it "accepts a manifest the build wrote where there was none" do
+            write_manifest!
+
+            expect { verify!(before: nil, since: Time.now) }.not_to raise_error
+          end
+
+          it "rejects a missing manifest" do
+            expect { verify!(before: nil, since: Time.now) }
+              .to raise_error(Ruact::ClientBuild::Error, /wrote no client manifest at .*react-client-manifest\.json/)
+          end
+
+          it "rejects a manifest older than the build, untouched by it" do
+            write_manifest!(mtime: Time.at(start_second - 3600))
+            before = Ruact::ClientBuild.manifest_state(default_manifest)
+
+            expect { verify!(before:, since: started) }
+              .to raise_error(Ruact::ClientBuild::Error, /not written by this build/)
+          end
+
+          # Sub-second precision: the whole-second check this replaces let this through.
+          it "rejects an untouched manifest last modified in the second the build started" do
+            write_manifest!(mtime: within_start_second(700_000_000))
+            before = Ruact::ClientBuild.manifest_state(default_manifest)
+
+            expect { verify!(before:, since: started) }
+              .to raise_error(Ruact::ClientBuild::Error, /not written by this build/)
+          end
+
+          it "accepts a manifest rewritten in place, same size, within the second the build started" do
+            write_manifest!(mtime: within_start_second(200_000_000))
+            before = Ruact::ClientBuild.manifest_state(default_manifest)
+            write_manifest!(mtime: within_start_second(600_000_000))
+
+            expect { verify!(before:, since: started) }.not_to raise_error
+          end
+
+          # A filesystem that keeps whole seconds cannot tell an untouched
+          # manifest from one rewritten in place within the same second.
+          it "accepts an unchanged whole-second mtime from the second the build started (coarse filesystem)" do
+            write_manifest!(mtime: Time.at(start_second))
+            before = Ruact::ClientBuild.manifest_state(default_manifest)
+
+            expect { verify!(before:, since: started) }.not_to raise_error
+          end
+
+          ['{"truncated', "[]"].each do |body|
+            it "rejects a manifest that does not load (#{body})" do
+              write_manifest!(body)
+
+              expect { verify!(before: nil, since: Time.now - 1) }
+                .to raise_error(Ruact::ClientBuild::Error, /could not be loaded/)
+            end
+          end
+
+          it "exits 1 from ruact:build when npm run build writes nothing", :aggregate_failures do
+            allow(Ruact::ClientBuild).to receive(:succeeded?).and_return(true)
+
+            expect { build! }
+              .to raise_error(SystemExit) { |e| expect(e.status).to eq(1) }
+              .and output(/\[ruact\] error: .*wrote no client manifest/).to_stderr
+          end
+
+          it "exits 1 from ruact:build when npm run build leaves an older manifest untouched", :aggregate_failures do
+            write_manifest!(mtime: Time.now - 3600)
+            allow(Ruact::ClientBuild).to receive(:succeeded?).and_return(true)
+
+            expect { build! }
+              .to raise_error(SystemExit) { |e| expect(e.status).to eq(1) }
+              .and output(/\[ruact\] error: .*not written by this build/).to_stderr
+          end
+        end
+
+        it "exits 1 naming the command when npm fails" do
+          allow(Ruact::ClientBuild).to receive(:succeeded?).and_return(false)
+
+          expect { build! }
+            .to raise_error(SystemExit) { |e| expect(e.status).to eq(1) }
+            .and output(/\[ruact\] error: `npm install --include=dev` failed/).to_stderr
+        end
+      end
+
+      # Review finding B — RUACT_SKIP_BUILD skips the client build only when it
+      # says so: `1` or `true`, in any case. Read when the rake file loads.
+      describe "RUACT_SKIP_BUILD", :story_21_105 do
+        { nil => false, "" => false, "0" => false, "false" => false, "no" => false,
+          "1" => true, "true" => true, "TRUE" => true, " true " => true }.each do |value, skipped|
+          it "#{value.inspect} #{skipped ? 'skips' : 'runs'} the client build in assets:precompile",
+             :aggregate_failures do
+            expect(Ruact::ClientBuild.skip?(value)).to be(skipped)
+
+            original = ENV.fetch("RUACT_SKIP_BUILD", nil)
+            begin
+              value.nil? ? ENV.delete("RUACT_SKIP_BUILD") : ENV["RUACT_SKIP_BUILD"] = value
+              Rake.application = Rake::Application.new
+              Rake.application.define_task(Rake::Task, :environment)
+              load File.expand_path("../../../lib/tasks/ruact.rake", __dir__)
+            ensure
+              original.nil? ? ENV.delete("RUACT_SKIP_BUILD") : ENV["RUACT_SKIP_BUILD"] = original
+            end
+
+            prerequisites = Rake::Task["assets:precompile"].prerequisites
+            expect(prerequisites.first).to eq("ruact:build_mode")
+            expect(prerequisites.include?("ruact:build")).to be(!skipped)
+          end
+        end
       end
 
       it "writes both the v2 JSON bridge and the TS module on first run", :aggregate_failures do

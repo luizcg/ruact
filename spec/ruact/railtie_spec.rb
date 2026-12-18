@@ -4,6 +4,8 @@ require "spec_helper"
 require "pathname"
 require "logger"
 require "socket"
+require "tmpdir"
+require "fileutils"
 
 # The Rails stub is provided by spec/support/rails_stub.rb.
 # We explicitly require the railtie here (was skipped in ruact.rb because
@@ -118,6 +120,100 @@ RSpec.describe Ruact::Railtie do
       it "error message contains 'run vite build before deploying'" do
         expect { described_class.check_manifest!(missing_path) }
           .to raise_error(Ruact::ManifestError, /run vite build before deploying/)
+      end
+    end
+
+    context "with missing manifest in production under a build task (issue #105)", :story_21_105 do
+      before do
+        Rails.env = ActiveSupport::StringInquirer.new("production")
+        Ruact.build_mode = true
+      end
+
+      after { Rails.env = ActiveSupport::StringInquirer.new("development") }
+
+      it "does not raise, and says why in the log", :aggregate_failures do
+        expect { described_class.check_manifest!(missing_path) }.not_to raise_error
+        expect(fake_logger).to have_received(:info).with(a_string_including("a build task is running"))
+      end
+
+      it "raises again once the build mode is off (a server boot)" do
+        Ruact.build_mode = false
+
+        expect { described_class.check_manifest!(missing_path) }.to raise_error(Ruact::ManifestError)
+      end
+    end
+  end
+
+  # Issue #105, review finding D — an existing manifest that does not parse
+  # (a build interrupted while writing it) is what a build task replaces.
+  describe ".load_manifest!", :story_21_105 do
+    # A manifest without a build record makes the build-skew note log an error.
+    let(:fake_logger) { instance_double(Logger, warn: nil, info: nil, error: nil) }
+    let(:dir) { Pathname.new(Dir.mktmpdir("ruact_manifest")) }
+    let(:truncated) { dir.join("react-client-manifest.json").tap { |p| p.write('{"truncated') } }
+
+    # Other specs read the manifest the suite loaded: put it back.
+    around do |example|
+      original = Ruact.manifest
+      example.run
+    ensure
+      Ruact.manifest = original
+    end
+
+    before { Rails.env = ActiveSupport::StringInquirer.new("production") }
+
+    after do
+      Rails.env = ActiveSupport::StringInquirer.new("development")
+      FileUtils.rm_rf(dir)
+    end
+
+    it "loads a readable manifest" do
+      dir.join("ok.json").write("{}")
+
+      described_class.load_manifest!(dir.join("ok.json"))
+
+      expect(Ruact.manifest).to be_a(Ruact::ClientManifest)
+    end
+
+    it "raises on an unreadable manifest outside a build task (a server boot)" do
+      expect { described_class.load_manifest!(truncated) }.to raise_error(JSON::ParserError)
+    end
+
+    it "does not raise under a build task, and says why in the log", :aggregate_failures do
+      Ruact.build_mode = true
+
+      expect { described_class.load_manifest!(truncated) }.not_to raise_error
+      expect(Ruact.manifest).to be_nil
+      expect(fake_logger).to have_received(:warn).with(a_string_including("a build task is running"))
+    end
+
+    # Review round 2, finding 5 — a manifest loaded earlier in the process (a
+    # development reload) must not survive a failed load under a build task.
+    it "clears a manifest loaded before, under a build task", :aggregate_failures do
+      Ruact.manifest = Ruact::ClientManifest.from_hash({})
+      Ruact.build_mode = true
+
+      described_class.load_manifest!(truncated)
+
+      expect(Ruact.manifest).to be_nil
+    end
+
+    # Valid JSON of the wrong shape: as unusable as a truncated file.
+    context "with valid JSON that is not a manifest ([])" do
+      let(:wrong_shape) { dir.join("react-client-manifest.json").tap { |p| p.write("[]") } }
+
+      it "raises outside a build task (a server boot)" do
+        expect { described_class.load_manifest!(wrong_shape) }.to raise_error(NoMethodError)
+      end
+
+      it "is logged and cleared under a build task", :aggregate_failures do
+        Ruact.manifest = Ruact::ClientManifest.from_hash({})
+        Ruact.build_mode = true
+
+        expect { described_class.load_manifest!(wrong_shape) }.not_to raise_error
+        expect(Ruact.manifest).to be_nil
+        expect(fake_logger).to have_received(:warn)
+          .with(a_string_including("NoMethodError").and(including("a build task is running")))
       end
     end
   end

@@ -69,6 +69,7 @@ every pull request. Running them locally first is the difference between one rou
 | `benchmark` | render-pipeline allocations against a recorded baseline |
 | `name-propagation` | greps the tree for names retired before v0.1.0 |
 | `browser` | the browser proof of a page that streams (`spec/browser/deferred_suspense/run`): a Rails app on Puma with the gem by path, in Chromium, in development and production, and the perturbation that must fail |
+| `clean-build` | a clean production build (`spec/browser/clean_build/run`): a fresh `rails new` app with the gem by path, `ruact:install` and `ruact:scaffold`, then `assets:precompile` in production with no manifest and no `node_modules`, the production server with no Vite, and the scaffold's form submitted in Chromium |
 | `gate` | that `CHANGELOG.md` gained something if this branch changed what the published gem contains, and that a version bump is one legal semver step to a version nothing has released |
 
 <!-- ci-jobs:end -->

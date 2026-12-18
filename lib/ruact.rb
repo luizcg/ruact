@@ -50,6 +50,26 @@ module Ruact
   class << self
     attr_accessor :manifest, :streaming_mode
 
+    # Issue #105 — set to true by the `ruact:build_mode` rake task, a
+    # prerequisite of the build tasks (`ruact:server_functions:generate`,
+    # `ruact:build` and `assets:precompile`), before Rails' `:environment`
+    # task boots the app. See {.build_mode?}.
+    #
+    # @return [Boolean]
+    attr_writer :build_mode
+
+    # Issue #105 — true while this process runs one of ruact's build tasks.
+    # Those tasks produce the client manifest, so a production boot in build
+    # mode does not require it (`Ruact::Railtie.check_manifest!`). A server
+    # boot never sets it: the flag lives in the process and is set by a Rake
+    # prerequisite only, not read from the environment, so a variable left in a
+    # container image cannot switch the check off.
+    #
+    # @return [Boolean]
+    def build_mode?
+      @build_mode == true
+    end
+
     # Story 8.4 — Absolute path to the gem's `lib/` root. Used by
     # {Ruact::ServerFunctions::BacktraceCleaner} to classify backtrace frames as
     # APP or GEM. Memoised at first call so the per-frame `start_with?` check

@@ -50,6 +50,10 @@ RSpec.configure do |config|
   config.before do
     Ruact.instance_variable_set(:@config, nil)
     Ruact.instance_variable_set(:@configured_at_least_once, false)
+    # Issue #105 — the rake specs invoke the build tasks in this process, and
+    # their `ruact:build_mode` prerequisite would switch off the production
+    # manifest check for every later example.
+    Ruact.build_mode = false
     # Story 9.3: specs that set `Rails.logger = instance_double(Logger)` (e.g.
     # railtie_spec, configuration_spec) leave a per-example double on the global
     # after they finish; rspec then refuses to call it from the NEXT example.

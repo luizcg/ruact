@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require "ruact/client_build"
+
 namespace :ruact do
   # Story 15.3 (FR107) — `--json` is passed after a `--` separator so neither
   # Rails nor Rake tries to parse it as an option: `bin/rails ruact:doctor -- --json`.
@@ -35,7 +37,7 @@ namespace :ruact do
     require "ruact/server_functions"
 
     begin
-      Rails.application.routes_reloader.execute_unless_loaded
+      Ruact::Railtie.force_routes_loaded!
 
       if json_mode.call
         require "json"
@@ -73,12 +75,16 @@ namespace :ruact do
     # Exit codes: 0 on success or no-op rewrites; 1 on
     # `Ruact::ConfigurationError` (a server-function naming collision, an
     # invalid name, or a corrupted snapshot rejected by the codegen guards).
+    #
+    # Issue #105 — `ruact:build_mode` runs first, before `:environment` boots
+    # the app, so the task runs in production before the client manifest
+    # exists: the module it writes is what the Vite build needs to produce it.
     desc "Regenerate app/javascript/.ruact/server-functions.ts from the Rails route table (Story 9.9)"
-    task generate: :environment do
+    task generate: ["ruact:build_mode", :environment] do
       require "ruact/server_functions"
 
       begin
-        Rails.application.routes_reloader.execute_unless_loaded
+        Ruact::Railtie.force_routes_loaded!
         Ruact::ServerFunctions.write_v2_snapshot!(
           route_set: Rails.application.routes, root: Rails.root, logger: Rails.logger
         )
@@ -88,4 +94,54 @@ namespace :ruact do
       end
     end
   end
+
+  # Issue #105 — the switch the build tasks flip before Rails boots, so a
+  # production boot under them does not require the client manifest they are
+  # about to produce (`Ruact::Railtie.check_manifest!`). A Rake prerequisite,
+  # not an environment variable: it exists only in the process running a build
+  # task, and only once that task has been invoked. No `desc` — it is not a
+  # command, and listing it under `bin/rails -T` would suggest it were.
+  task :build_mode do
+    Ruact.build_mode = true
+  end
+
+  # Issue #105 — the whole client build, in the order it depends on: server
+  # functions from THIS environment's routes (production in a deploy), the
+  # JavaScript dependencies, always installed with npm, devDependencies
+  # included, then `npm run build`, which writes the bundle and the client
+  # manifest — checked afterwards, so a build that exits 0 without writing it
+  # fails here, not at the server's boot. `assets:precompile` runs it first.
+  desc "Build the client for this environment: server functions from its routes, npm install, then npm run build"
+  task build: ["ruact:build_mode", "ruact:server_functions:generate"] do
+    manifest = Ruact::ClientBuild.manifest_path(Rails.root)
+    before = Ruact::ClientBuild.manifest_state(manifest)
+    started = Time.now
+    begin
+      Ruact::ClientBuild.commands(Rails.root).each do |command|
+        next if Ruact::ClientBuild.succeeded?(command, Rails.root)
+
+        warn "[ruact] error: `#{command}` failed in #{Rails.root} — the build needs Node.js and npm " \
+             "(in a Docker image: in the build stage)"
+        exit 1
+      end
+      Ruact::ClientBuild.verify_manifest!(manifest, before:, since: started)
+    rescue Ruact::ClientBuild::Error => e
+      warn "[ruact] error: #{e.message}"
+      exit 1
+    end
+  end
+end
+
+# Issue #105 — `assets:precompile`, the build step of the Rails Dockerfile,
+# builds the client first, like jsbundling-rails. `define_task` rather than
+# `Rake::Task[...]`: the asset pipeline's railtie may load its tasks before or
+# after this file, and either way its `precompile: :environment` lands on the
+# same task. `ruact:build_mode` goes FIRST, ahead of the `:environment` the
+# pipeline adds, so the boot does not ask for the manifest the build is about
+# to write. RUACT_SKIP_BUILD=1 (or `true`) leaves the client build to the app
+# (a separate Node stage that already ran it) and keeps only the switch; any
+# other value, `0` and `false` included, runs it.
+Rake::Task.define_task("assets:precompile").tap do |precompile|
+  precompile.prerequisites.unshift("ruact:build_mode") unless precompile.prerequisites.include?("ruact:build_mode")
+  precompile.enhance(["ruact:build"]) unless Ruact::ClientBuild.skip?
 end

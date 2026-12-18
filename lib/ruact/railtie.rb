@@ -67,7 +67,8 @@ module Ruact
     #
     # Missing manifest behaviour (AC#5, #6):
     # - development: logs a [ruact] warning; app starts normally
-    # - production:  raises ManifestError; app does not start
+    # - production:  raises ManifestError; app does not start — except under
+    #   one of ruact's build tasks, which write the manifest (issue #105)
     #
     # Also registers ActionView integration:
     # - ViewHelper provides __ruact_component__ in every view context
@@ -79,8 +80,7 @@ module Ruact
       manifest_path = Pathname.new(manifest_path) unless manifest_path.respond_to?(:exist?)
 
       if manifest_path.exist?
-        Ruact.manifest = Ruact::ClientManifest.load(manifest_path)
-        Ruact::Railtie.note_build_skew!(Ruact.manifest)
+        Ruact::Railtie.load_manifest!(manifest_path)
       else
         Ruact::Railtie.check_manifest!(manifest_path)
       end
@@ -223,10 +223,38 @@ module Ruact
       nil
     end
 
+    # Loads the client manifest into {Ruact.manifest} and notes a build skew.
+    #
+    # Issue #105 — under a build task ({Ruact.build_mode?}) a manifest that
+    # does not load (truncated by an interrupted build, say) is logged and
+    # left alone: the build is about to replace it. Every other boot, a
+    # production server above all, still raises as it always has.
+    #
+    # @param manifest_path [Pathname]
+    # @return [void]
+    def self.load_manifest!(manifest_path)
+      Ruact.manifest = Ruact::ClientManifest.load(manifest_path)
+      note_build_skew!(Ruact.manifest)
+    rescue StandardError => e
+      raise unless Ruact.build_mode?
+
+      Ruact.manifest = nil
+      Rails.logger.warn "[ruact] #{manifest_path} could not be loaded (#{e.class}: #{e.message}) — " \
+                        "a build task is running and will replace it"
+      nil
+    end
+
     # Checks whether the manifest exists and either warns (dev) or raises (prod).
     # Extracted as a class method for direct testability without a full Rails app.
+    #
+    # Issue #105 — in production, a build task ({Ruact.build_mode?}) is the
+    # one boot allowed without the manifest: it is the step that writes it.
+    # Every other production boot, a server above all, still raises.
     def self.check_manifest!(manifest_path)
-      if Rails.env.production?
+      if Rails.env.production? && Ruact.build_mode?
+        Rails.logger.info "[ruact] react-client-manifest.json not found at #{manifest_path} — " \
+                          "a build task is running; the server will require it at boot"
+      elsif Rails.env.production?
         raise ManifestError,
               "react-client-manifest.json not found — run vite build before deploying"
       else

@@ -129,6 +129,34 @@ For agents driving the app rather than writing one component: `rails generate ru
 | React | 19.x | the `package.json` the install generator writes |
 | Node.js | >= 20 | the build only — ruact runs no Node process in production |
 
+## Deploying
+
+`bin/rails assets:precompile` — the build step of the Dockerfile `rails new` writes — builds three things, in this order:
+
+1. **Server functions:** `app/javascript/.ruact/server-functions.ts`, from the routes of the environment the build runs in (`RAILS_ENV=production` in a deploy). A route drawn only in development exposes nothing in production. On its own: `bin/rails ruact:server_functions:generate`.
+2. **The client bundle and its manifest:** `npm run build` (Vite) writes `public/assets/` and `public/react-client-manifest.json` (or `Ruact.config.manifest_path`); the build fails if it exits without having written a manifest that loads. First it always installs the JavaScript dependencies with npm, like jsbundling-rails: `npm ci --include=dev` with a `package-lock.json`, `npm install --include=dev` without one, so Vite, a devDependency, is installed even with `NODE_ENV=production` or over a production-only or interrupted install. ruact runs only npm: with a `yarn.lock`, `pnpm-lock.yaml` or `bun.lock(b)` and no `package-lock.json`, the build stops with an error instead of installing over that tree; set `RUACT_SKIP_BUILD=1` and run step 1, then your package manager's install and build, before `assets:precompile`. `npm run build` on its own needs step 1 done; `bin/rails ruact:build` runs steps 1 and 2 without step 3.
+3. **The asset pipeline's own files:** Propshaft's `assets:precompile`, as in any Rails app.
+
+The build needs no manifest and no development boot beforehand, and replaces a manifest it cannot read. The server does: a production boot without `public/react-client-manifest.json` stops with `Ruact::ManifestError`.
+
+In Docker, the build stage needs Node; the final image does not. In the build stage of the Dockerfile `rails new` writes, install it the way Rails' own Dockerfile does for a JavaScript bundler, before `COPY . .`:
+
+```dockerfile
+ARG NODE_VERSION=22.12.0
+ENV PATH=/usr/local/node/bin:$PATH
+RUN curl -sL https://github.com/nodenv/node-build/archive/master.tar.gz | tar xz -C /tmp/ && \
+    /tmp/node-build-master/bin/node-build "${NODE_VERSION}" /usr/local/node && \
+    rm -rf /tmp/node-build-master
+```
+
+and keep `node_modules` out of the final image, after the existing `RUN SECRET_KEY_BASE_DUMMY=1 ./bin/rails assets:precompile`:
+
+```dockerfile
+RUN rm -rf node_modules
+```
+
+`.dockerignore` already keeps your local `node_modules` out of the build; `assets:precompile` installs it from `package-lock.json`. If another stage already built the client, set `RUACT_SKIP_BUILD=1` (or `true`; any other value, `0` and `false` included, runs the build) and `assets:precompile` leaves steps 1 and 2 to it; a stage without Ruby can run Vite with `RUACT_VITE_PLUGIN_PATH`, as `vite.config.js` explains.
+
 ## Documentation
 
 Everything lives at [ruact.dev](https://ruact.dev):
