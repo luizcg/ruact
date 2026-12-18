@@ -258,9 +258,11 @@ jobs:
     # clean checkout does not have (node_modules, the client manifest,
     # server-functions.ts, tmp/cache, public/assets), runs the documented build
     # — `RAILS_ENV=production SECRET_KEY_BASE_DUMMY=1 bin/rails assets:precompile`
-    # and nothing before it — then starts the production server with no Vite
-    # dev server, submits the scaffold's form in Chromium, and reads the post
-    # back from the production database.
+    # and nothing before it, with NODE_ENV=production — checks that a route
+    # drawn only in development left no server function in its output, then
+    # starts the production server with no Vite dev server, submits the
+    # scaffold's form in Chromium, and reads the post back from the production
+    # database.
     name: Clean production build (fresh scaffold)
     runs-on: ubuntu-latest
     defaults:
@@ -280,7 +282,8 @@ jobs:
         run: npm ci && npx playwright install --with-deps chromium
       - name: A fresh scaffold, the production build, the form in Chromium
         # Outside the checkout (the gem's rspec and rubocop must not see the
-        # app), and kept, so a failure uploads its logs.
+        # app), and kept, so a failure uploads its logs. Each run works in a
+        # new child of it (run.XXXXXX).
         env:
           CLEAN_BUILD_DIR: ${{ runner.temp }}/clean-build
         run: ./run
@@ -290,8 +293,8 @@ jobs:
           name: clean-production-build
           path: |
             spec/browser/clean_build/test-results
-            ${{ runner.temp }}/clean-build/*.log
-            ${{ runner.temp }}/clean-build/cleanbuild/log
+            ${{ runner.temp }}/clean-build/*/*.log
+            ${{ runner.temp }}/clean-build/*/cleanbuild/log
 
   benchmark:
     # Required status check — fails if memory allocations exceed 120% of baseline.json.

@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require "ruact/client_build"
+
 namespace :ruact do
   # Story 15.3 (FR107) — `--json` is passed after a `--` separator so neither
   # Rails nor Rake tries to parse it as an option: `bin/rails ruact:doctor -- --json`.
@@ -105,13 +107,12 @@ namespace :ruact do
 
   # Issue #105 — the whole client build, in the order it depends on: server
   # functions from THIS environment's routes (production in a deploy), the
-  # JavaScript dependencies when `node_modules` is missing (a Docker build
-  # stage that ignores it), then `npm run build`, which writes the bundle and
+  # JavaScript dependencies, devDependencies included, when no finished install
+  # is in `node_modules` (a Docker build stage that ignores it, or an
+  # interrupted install), then `npm run build`, which writes the bundle and
   # `public/react-client-manifest.json`. `assets:precompile` runs it first.
   desc "Build the client for this environment: server functions from its routes, then npm run build"
   task build: ["ruact:build_mode", "ruact:server_functions:generate"] do
-    require "ruact/client_build"
-
     Ruact::ClientBuild.commands(Rails.root).each do |command|
       next if Ruact::ClientBuild.succeeded?(command, Rails.root)
 
@@ -128,9 +129,10 @@ end
 # after this file, and either way its `precompile: :environment` lands on the
 # same task. `ruact:build_mode` goes FIRST, ahead of the `:environment` the
 # pipeline adds, so the boot does not ask for the manifest the build is about
-# to write. RUACT_SKIP_BUILD=1 leaves the client build to the app (a separate
-# Node stage that already ran it) and keeps only the switch.
+# to write. RUACT_SKIP_BUILD=1 (or `true`) leaves the client build to the app
+# (a separate Node stage that already ran it) and keeps only the switch; any
+# other value, `0` and `false` included, runs it.
 Rake::Task.define_task("assets:precompile").tap do |precompile|
   precompile.prerequisites.unshift("ruact:build_mode") unless precompile.prerequisites.include?("ruact:build_mode")
-  precompile.enhance(["ruact:build"]) unless ENV["RUACT_SKIP_BUILD"]
+  precompile.enhance(["ruact:build"]) unless Ruact::ClientBuild.skip?
 end

@@ -4,6 +4,8 @@ require "spec_helper"
 require "pathname"
 require "logger"
 require "socket"
+require "tmpdir"
+require "fileutils"
 
 # The Rails stub is provided by spec/support/rails_stub.rb.
 # We explicitly require the railtie here (was skipped in ruact.rb because
@@ -139,6 +141,50 @@ RSpec.describe Ruact::Railtie do
 
         expect { described_class.check_manifest!(missing_path) }.to raise_error(Ruact::ManifestError)
       end
+    end
+  end
+
+  # Issue #105, review finding D — an existing manifest that does not parse
+  # (a build interrupted while writing it) is what a build task replaces.
+  describe ".load_manifest!", :story_21_105 do
+    # A manifest without a build record makes the build-skew note log an error.
+    let(:fake_logger) { instance_double(Logger, warn: nil, info: nil, error: nil) }
+    let(:dir) { Pathname.new(Dir.mktmpdir("ruact_manifest")) }
+    let(:truncated) { dir.join("react-client-manifest.json").tap { |p| p.write('{"truncated') } }
+
+    # Other specs read the manifest the suite loaded: put it back.
+    around do |example|
+      original = Ruact.manifest
+      example.run
+    ensure
+      Ruact.manifest = original
+    end
+
+    before { Rails.env = ActiveSupport::StringInquirer.new("production") }
+
+    after do
+      Rails.env = ActiveSupport::StringInquirer.new("development")
+      FileUtils.rm_rf(dir)
+    end
+
+    it "loads a readable manifest" do
+      dir.join("ok.json").write("{}")
+
+      described_class.load_manifest!(dir.join("ok.json"))
+
+      expect(Ruact.manifest).to be_a(Ruact::ClientManifest)
+    end
+
+    it "raises on an unreadable manifest outside a build task (a server boot)" do
+      expect { described_class.load_manifest!(truncated) }.to raise_error(JSON::ParserError)
+    end
+
+    it "does not raise under a build task, and says why in the log", :aggregate_failures do
+      Ruact.build_mode = true
+
+      expect { described_class.load_manifest!(truncated) }.not_to raise_error
+      expect(Ruact.manifest).to be_nil
+      expect(fake_logger).to have_received(:warn).with(a_string_including("a build task is running"))
     end
   end
 

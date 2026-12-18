@@ -4,20 +4,27 @@
 #   1. a fresh app: `rails new --skip-javascript`, ruact by path to this
 #      checkout, `ruact:install`, `ruact:scaffold Post title:string body:text`,
 #      `db:migrate`
-#   2. a clean checkout of it: no node_modules, no public/assets, no client
+#   2. a development-only route to a server function (BUG-10), shown to
+#      reach a development generate
+#   3. a clean checkout of it: no node_modules, no public/assets, no client
 #      manifest, no app/javascript/.ruact/server-functions.ts, no tmp/cache —
 #      what a `git clone` or a Docker build context holds
-#   3. the documented production build, the Rails Dockerfile's command and
-#      nothing before it:
+#   4. the documented production build, the Rails Dockerfile's command and
+#      nothing before it, with NODE_ENV=production as a PaaS or an image sets
+#      it (npm then leaves out devDependencies unless asked for them):
 #        RAILS_ENV=production SECRET_KEY_BASE_DUMMY=1 bin/rails assets:precompile
-#   4. the production server, with no Vite dev server running, and the
-#      scaffold's form submitted in Chromium (e2e/scaffold_form.spec.mjs)
-#   5. the post, read back from the production database
+#      and the development-only function absent from its output
+#   5. the production server, with no Vite dev server running and no
+#      SECRET_KEY_BASE_DUMMY, and the scaffold's form submitted in Chromium
+#      (e2e/scaffold_form.spec.mjs)
+#   6. the post, read back from the production database
 #
 # Needs Ruby, Node and network access for `rails new`'s bundle. Uses port 4193
-# and requires 5173 (Vite's) to be free. The app goes to CLEAN_BUILD_DIR, or a
-# temporary directory outside the gem's tree (the gem's own rspec and rubocop
-# must not see it), removed after a run that passed.
+# and requires 5173 (Vite's) to be free. Each run works in a directory of its
+# own, created here and never reused: a new child of CLEAN_BUILD_DIR (kept), or
+# a temporary directory outside the gem's tree (the gem's own rspec and
+# rubocop must not see it), removed after a run that passed. Nothing that
+# existed before the run is deleted.
 #
 #   RAILS_VERSION=8.1 ./run      (the default: the Rails a new app gets today)
 set -euo pipefail
@@ -40,15 +47,15 @@ for port in $PORT 5173; do
 done
 
 if [ -n "${CLEAN_BUILD_DIR:-}" ]; then
-  WORK=$CLEAN_BUILD_DIR
+  mkdir -p "$CLEAN_BUILD_DIR"
+  WORK=$(mktemp -d "$CLEAN_BUILD_DIR/run.XXXXXX")
   KEEP=1
 else
   WORK=$(mktemp -d)
   KEEP=
 fi
 APP=$WORK/cleanbuild
-rm -rf "$APP"
-mkdir -p "$WORK" tmp
+mkdir -p tmp
 echo "$APP" >tmp/app-dir
 trap 'status=$?; if [ $status -ne 0 ]; then echo "the app is kept at $APP" >&2; elif [ -z "$KEEP" ]; then rm -rf "$WORK"; fi' EXIT
 
@@ -76,6 +83,23 @@ bin/rails generate ruact:install >"$WORK/install.log"
 bin/rails generate ruact:scaffold Post title:string body:text >"$WORK/scaffold.log"
 bin/rails db:migrate >"$WORK/migrate.log"
 
+step "a server function routed in development only (BUG-10)"
+cat >app/controllers/debug_resets_controller.rb <<'RUBY'
+class DebugResetsController < ApplicationController
+  include Ruact::Server
+
+  def create
+    head :no_content
+  end
+end
+RUBY
+ruby -i -pe '$_ += "  resources :debug_resets, only: :create if Rails.env.development?\n" if $_.start_with?("Rails.application.routes.draw do")' config/routes.rb
+grep -q "resources :debug_resets" config/routes.rb || { echo "the development-only route was not added" >&2; exit 1; }
+bin/rails ruact:server_functions:generate >"$WORK/generate-development.log" 2>&1
+grep -q "export const createDebugReset" app/javascript/.ruact/server-functions.ts ||
+  { echo "a development generate has no createDebugReset: the fixture does not expose it" >&2; exit 1; }
+echo "a development generate exposes createDebugReset"
+
 step "a clean checkout: none of the build's inputs or outputs"
 rm -rf node_modules public/assets public/react-client-manifest.json app/javascript/.ruact tmp/cache
 for path in node_modules public/assets public/react-client-manifest.json app/javascript/.ruact tmp/cache; do
@@ -83,8 +107,8 @@ for path in node_modules public/assets public/react-client-manifest.json app/jav
 done
 echo "none present"
 
-step "the documented production build: RAILS_ENV=production SECRET_KEY_BASE_DUMMY=1 bin/rails assets:precompile"
-RAILS_ENV=production SECRET_KEY_BASE_DUMMY=1 bin/rails assets:precompile >"$WORK/precompile.log" 2>&1 || {
+step "the documented production build, NODE_ENV=production: RAILS_ENV=production SECRET_KEY_BASE_DUMMY=1 bin/rails assets:precompile"
+NODE_ENV=production RAILS_ENV=production SECRET_KEY_BASE_DUMMY=1 bin/rails assets:precompile >"$WORK/precompile.log" 2>&1 || {
   cat "$WORK/precompile.log" >&2
   exit 1
 }
@@ -92,6 +116,13 @@ test -f public/react-client-manifest.json || { echo "no client manifest after th
 grep -q "export const createPost" app/javascript/.ruact/server-functions.ts ||
   { echo "server-functions.ts has no createPost" >&2; exit 1; }
 echo "manifest and server functions written"
+for output in app/javascript/.ruact/server-functions.ts tmp/cache/ruact/server-functions.json public/assets; do
+  if grep -rq -e createDebugReset -e debug_resets "$output"; then
+    echo "the development-only server function reached the production build: $output" >&2
+    exit 1
+  fi
+done
+echo "no development-only server function in server-functions.ts, the snapshot or public/assets"
 
 step "the production database"
 RAILS_ENV=production SECRET_KEY_BASE_DUMMY=1 bin/rails db:prepare >"$WORK/db-prepare.log"
@@ -102,8 +133,16 @@ sed -i.orig -e 's/config.force_ssl = true/config.force_ssl = false/' \
   -e 's/config.assume_ssl = true/config.assume_ssl = false/' config/environments/production.rb
 
 step "the production server with Vite stopped, the scaffold form in Chromium"
+# SECRET_KEY_BASE_DUMMY stays from the build, as it can in an image's
+# environment: the server must not see it (a server boot is never a build).
+# Rails writes tmp/local_secret.txt when it does.
+rm -f tmp/local_secret.txt
 cd "$HARNESS"
-APP_DIR=$APP PORT=$PORT POST_TITLE=$POST_TITLE npx playwright test
+SECRET_KEY_BASE_DUMMY=1 APP_DIR=$APP PORT=$PORT POST_TITLE=$POST_TITLE npx playwright test
+if [ -e "$APP/tmp/local_secret.txt" ]; then
+  echo "the production server ran with SECRET_KEY_BASE_DUMMY (tmp/local_secret.txt was written)" >&2
+  exit 1
+fi
 
 step "the post, read from the production database"
 cd "$APP"

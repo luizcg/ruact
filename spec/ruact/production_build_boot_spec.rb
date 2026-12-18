@@ -103,7 +103,21 @@ RSpec.describe "a production build without a client manifest (issue #105)", :sto
       FileUtils.mkdir_p("public")
       File.write("public/react-client-manifest.json", "{}")
     RUBY
-    FileUtils.mkdir_p(File.join(app_root, "node_modules"))
+    # A finished npm install: npm writes its hidden lockfile last.
+    write("node_modules/.package-lock.json", "{}")
+  end
+
+  # Finding A — a build tool the `build` script needs, as a devDependency (Vite
+  # and @vitejs/plugin-react are devDependencies in the package.json
+  # `ruact:install` writes). A local package, so npm installs it offline.
+  def use_dev_dependency_build_tool!
+    write("vendor/build-tool/package.json",
+          JSON.generate("name" => "build-tool", "version" => "1.0.0", "bin" => { "build-tool" => "cli.js" }))
+    write("vendor/build-tool/cli.js", "#!/usr/bin/env node\nrequire('fs').writeFileSync('build-tool-ran', '1');\n")
+    FileUtils.chmod(0o755, File.join(app_root, "vendor/build-tool/cli.js"))
+    write("package.json", JSON.generate("name" => "build-app", "private" => true,
+                                        "scripts" => { "build" => "build-tool && ruby build.rb" },
+                                        "devDependencies" => { "build-tool" => "file:./vendor/build-tool" }))
   end
 
   def run_in_app(env, *ruby_args)
@@ -141,6 +155,50 @@ RSpec.describe "a production build without a client manifest (issue #105)", :sto
 
       expect_success(server_boot("production"))
     end
+
+    # Finding G1 — SECRET_KEY_BASE_DUMMY is what the Rails Dockerfile sets for
+    # the build; left in an image's environment it reaches the server, and it
+    # must not switch the check off.
+    context "with SECRET_KEY_BASE_DUMMY=1 in the server's environment" do
+      let(:extra_env) { { "SECRET_KEY_BASE_DUMMY" => "1" } }
+
+      it "still aborts with Ruact::ManifestError", :aggregate_failures do
+        _out, err, status = server_boot("production")
+
+        expect(status).not_to be_success
+        expect(err).to include("Ruact::ManifestError")
+      end
+    end
+
+    # Finding D — a truncated manifest still stops the server, as before.
+    it "still aborts on an unreadable manifest", :aggregate_failures do
+      write("public/react-client-manifest.json", '{"truncated')
+
+      _out, err, status = server_boot("production")
+
+      expect(status).not_to be_success
+      expect(err).to include("JSON::ParserError")
+    end
+  end
+
+  # Finding G1 — the build mode is switched on by ruact's build tasks only.
+  describe "the build mode outside the build tasks" do
+    it "is off once the rake tasks are loaded, before any task runs" do
+      out, = expect_success(run_in_app("production", "-e",
+                                       'require "rake"; Rake.application.init; Rake.application.load_rakefile; ' \
+                                       "puts Ruact.build_mode?.inspect"))
+
+      expect(out.lines.last.strip).to eq("false")
+    end
+
+    %w[environment ruact:routes].each do |task|
+      it "does not reach `#{task}`: it aborts with Ruact::ManifestError in production", :aggregate_failures do
+        _out, err, status = rake("production", task)
+
+        expect(status).not_to be_success
+        expect(err).to include("Ruact::ManifestError")
+      end
+    end
   end
 
   describe "BUG-08: ruact:server_functions:generate in production" do
@@ -150,6 +208,17 @@ RSpec.describe "a production build without a client manifest (issue #105)", :sto
       expect(File.read(module_path)).to include("createPost")
       expect(File.read(module_path)).not_to include("createDebugReset")
       expect(File).not_to exist(manifest)
+    end
+  end
+
+  # Finding G3 — the documented standalone task.
+  describe "ruact:build in production" do
+    it "completes without the manifest and leaves the asset pipeline alone", :aggregate_failures do
+      expect_success(rake("production", "ruact:build"))
+
+      expect(File.read(seen_by_build)).to include("createPost")
+      expect(File).to exist(manifest)
+      expect(File).not_to exist(File.join(app_root, "precompile-ran"))
     end
   end
 
@@ -173,37 +242,101 @@ RSpec.describe "a production build without a client manifest (issue #105)", :sto
       end
     end
 
-    it "installs the JavaScript dependencies first when node_modules is missing", :aggregate_failures do
-      FileUtils.rm_rf(File.join(app_root, "node_modules"))
+    # Finding D — the build is about to replace it.
+    it "replaces an unreadable manifest instead of aborting on it", :aggregate_failures do
+      write("public/react-client-manifest.json", '{"truncated')
 
       expect_success(rake("production", "assets:precompile"))
 
-      expect(File).to exist(File.join(app_root, "package-lock.json"))
-      expect(File.read(seen_by_build)).to include("createPost")
+      expect(File.read(manifest)).to eq("{}")
+      expect(File).to exist(File.join(app_root, "precompile-ran"))
     end
 
-    context "with RUACT_SKIP_BUILD" do
-      let(:extra_env) { { "RUACT_SKIP_BUILD" => "1" } }
+    # Finding G4 — the build's failure, unstubbed, stops the precompile.
+    it "fails with the [ruact] error line when the build script fails, before the pipeline runs",
+       :aggregate_failures do
+      write("package.json", JSON.generate("name" => "build-app", "private" => true,
+                                          "scripts" => { "build" => "ruby -e 'exit 3'" }))
 
-      it "leaves the client build to the app and still does not need the manifest", :aggregate_failures do
+      _out, err, status = rake("production", "assets:precompile")
+
+      expect(status).not_to be_success
+      expect(err).to include("[ruact] error: `npm run build` failed")
+      expect(File).not_to exist(File.join(app_root, "precompile-ran"))
+    end
+
+    # Finding A — NODE_ENV=production (a PaaS or a Docker image) makes npm
+    # leave devDependencies out unless told otherwise.
+    context "with NODE_ENV=production and a build tool in devDependencies" do
+      let(:extra_env) { { "NODE_ENV" => "production" } }
+
+      before do
+        use_dev_dependency_build_tool!
+        FileUtils.rm_rf(File.join(app_root, "node_modules"))
+      end
+
+      it "installs it with npm install when node_modules is missing", :aggregate_failures do
         expect_success(rake("production", "assets:precompile"))
 
-        expect(File).not_to exist(seen_by_build)
-        expect(File).to exist(File.join(app_root, "precompile-ran"))
+        expect(File).to exist(File.join(app_root, "build-tool-ran"))
+        expect(File).to exist(File.join(app_root, "package-lock.json"))
+        expect(File.read(seen_by_build)).to include("createPost")
+      end
+
+      it "installs it with npm ci when there is a lockfile", :aggregate_failures do
+        _out, err, status = Open3.capture3("npm", "install", "--package-lock-only", "--no-audit", "--no-fund",
+                                           chdir: app_root)
+        expect(status).to be_success, err
+
+        expect_success(rake("production", "assets:precompile"))
+
+        expect(File).to exist(File.join(app_root, "build-tool-ran"))
+        expect(File).to exist(File.join(app_root, "node_modules/.package-lock.json"))
+      end
+
+      # Finding C — an interrupted install leaves node_modules behind.
+      it "repairs an incomplete install (an empty node_modules)", :aggregate_failures do
+        FileUtils.mkdir_p(File.join(app_root, "node_modules"))
+
+        expect_success(rake("production", "assets:precompile"))
+
+        expect(File).to exist(File.join(app_root, "build-tool-ran"))
+        expect(File).to exist(File.join(app_root, "node_modules/.package-lock.json"))
       end
     end
+
+    # Finding B — only 1 or true skip the client build.
+    { "1" => true, "true" => true, "TRUE" => true, "0" => false, "false" => false, "" => false }
+      .each do |value, skipped|
+        context "with RUACT_SKIP_BUILD=#{value.inspect}" do
+          let(:extra_env) { { "RUACT_SKIP_BUILD" => value } }
+
+          it "#{skipped ? 'leaves the client build to the app' : 'runs the client build'} " \
+             "and does not need the manifest", :aggregate_failures do
+            expect_success(rake("production", "assets:precompile"))
+
+            expect(File.exist?(seen_by_build)).to be(!skipped)
+            expect(File).to exist(File.join(app_root, "precompile-ran"))
+          end
+        end
+      end
   end
 
   describe "BUG-10: development-only routes" do
+    def snapshot = File.join(app_root, "tmp/cache/ruact/server-functions.json")
+
     it "leaves their server functions out of the production build", :aggregate_failures do
       expect_success(rake("development", "ruact:server_functions:generate"))
       expect(File.read(module_path)).to include("createDebugReset")
+      expect(File.read(snapshot)).to include("debug_resets")
 
       expect_success(rake("production", "assets:precompile"))
 
       expect(File.read(seen_by_build)).to include("createPost")
       expect(File.read(seen_by_build)).not_to include("createDebugReset")
       expect(File.read(module_path)).not_to include("createDebugReset")
+      expect(File.read(snapshot)).to include("posts")
+      expect(File.read(snapshot)).not_to include("debug_resets")
     end
   end
 end

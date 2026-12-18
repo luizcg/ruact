@@ -134,10 +134,10 @@ For agents driving the app rather than writing one component: `rails generate ru
 `bin/rails assets:precompile` — the build step of the Dockerfile `rails new` writes — builds three things, in this order:
 
 1. **Server functions:** `app/javascript/.ruact/server-functions.ts`, from the routes of the environment the build runs in (`RAILS_ENV=production` in a deploy). A route drawn only in development exposes nothing in production. On its own: `bin/rails ruact:server_functions:generate`.
-2. **The client bundle and its manifest:** `npm run build` (Vite) writes `public/assets/` and `public/react-client-manifest.json`. When `node_modules` is missing it runs `npm ci` first (`npm install` without a lockfile). `npm run build` on its own needs step 1 done; `bin/rails ruact:build` runs steps 1 and 2 without step 3.
+2. **The client bundle and its manifest:** `npm run build` (Vite) writes `public/assets/` and `public/react-client-manifest.json`. When `node_modules` holds no finished npm install (missing, or an install that was interrupted: npm writes `node_modules/.package-lock.json` last) it runs `npm ci --include=dev` first (`npm install --include=dev` without a lockfile), so Vite, a devDependency, is installed even with `NODE_ENV=production`. `npm run build` on its own needs step 1 done; `bin/rails ruact:build` runs steps 1 and 2 without step 3.
 3. **The asset pipeline's own files:** Propshaft's `assets:precompile`, as in any Rails app.
 
-The build needs no manifest and no development boot beforehand. The server does: a production boot without `public/react-client-manifest.json` stops with `Ruact::ManifestError`.
+The build needs no manifest and no development boot beforehand, and replaces a manifest it cannot read. The server does: a production boot without `public/react-client-manifest.json` stops with `Ruact::ManifestError`.
 
 In Docker, the build stage needs Node; the final image does not. In the build stage of the Dockerfile `rails new` writes, install it the way Rails' own Dockerfile does for a JavaScript bundler, before `COPY . .`:
 
@@ -155,7 +155,7 @@ and keep `node_modules` out of the final image, after the existing `RUN SECRET_K
 RUN rm -rf node_modules
 ```
 
-`.dockerignore` already keeps your local `node_modules` out of the build, so `assets:precompile` installs it from `package-lock.json`. If another stage already built the client, set `RUACT_SKIP_BUILD=1` and `assets:precompile` leaves steps 1 and 2 to it; a stage without Ruby can run Vite with `RUACT_VITE_PLUGIN_PATH`, as `vite.config.js` explains.
+`.dockerignore` already keeps your local `node_modules` out of the build, so `assets:precompile` installs it from `package-lock.json`. If another stage already built the client, set `RUACT_SKIP_BUILD=1` (or `true`; any other value, `0` and `false` included, runs the build) and `assets:precompile` leaves steps 1 and 2 to it; a stage without Ruby can run Vite with `RUACT_VITE_PLUGIN_PATH`, as `vite.config.js` explains.
 
 ## Documentation
 

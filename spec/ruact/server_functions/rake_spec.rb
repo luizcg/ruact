@@ -82,8 +82,14 @@ module Ruact
           Rake::Task["ruact:build"].invoke
         end
 
-        it "runs npm run build from the app root after generating the module", :aggregate_failures do
+        # A finished npm install: npm writes its hidden lockfile last.
+        def install_node_modules!
           FileUtils.mkdir_p(File.join(@tmpdir, "node_modules"))
+          File.write(File.join(@tmpdir, "node_modules/.package-lock.json"), "{}")
+        end
+
+        it "runs npm run build from the app root after generating the module", :aggregate_failures do
+          install_node_modules!
           commands = []
           allow(Ruact::ClientBuild).to receive(:succeeded?) { |cmd, root| (commands << [cmd, root.to_s]) && true }
 
@@ -93,27 +99,64 @@ module Ruact
           expect(commands).to eq([["npm run build", @tmpdir]])
         end
 
-        it "installs with npm ci first when node_modules is missing and a lockfile exists" do
+        # Review finding A — NODE_ENV=production would leave out Vite, a devDependency.
+        it "installs with npm ci, devDependencies included, when node_modules is missing and a lockfile exists" do
           File.write(File.join(@tmpdir, "package-lock.json"), "{}")
           commands = []
           allow(Ruact::ClientBuild).to receive(:succeeded?) { |cmd, _| (commands << cmd) && true }
 
           build!
 
-          expect(commands).to eq(["npm ci", "npm run build"])
+          expect(commands).to eq(["npm ci --include=dev", "npm run build"])
         end
 
-        it "installs with npm install when there is no lockfile either" do
-          expect(Ruact::ClientBuild.commands(Pathname.new(@tmpdir))).to eq(["npm install", "npm run build"])
+        it "installs with npm install, devDependencies included, when there is no lockfile either" do
+          expect(Ruact::ClientBuild.commands(Pathname.new(@tmpdir)))
+            .to eq(["npm install --include=dev", "npm run build"])
+        end
+
+        # Review finding C — an interrupted install leaves a node_modules
+        # without npm's hidden lockfile.
+        it "installs again when node_modules is there but the install did not finish" do
+          FileUtils.mkdir_p(File.join(@tmpdir, "node_modules/vite"))
+
+          expect(Ruact::ClientBuild.commands(Pathname.new(@tmpdir)))
+            .to eq(["npm install --include=dev", "npm run build"])
         end
 
         it "exits 1 naming the command when npm fails" do
-          FileUtils.mkdir_p(File.join(@tmpdir, "node_modules"))
+          install_node_modules!
           allow(Ruact::ClientBuild).to receive(:succeeded?).and_return(false)
 
           expect { build! }
             .to raise_error(SystemExit) { |e| expect(e.status).to eq(1) }
             .and output(/\[ruact\] error: `npm run build` failed/).to_stderr
+        end
+      end
+
+      # Review finding B — RUACT_SKIP_BUILD skips the client build only when it
+      # says so: `1` or `true`, in any case. Read when the rake file loads.
+      describe "RUACT_SKIP_BUILD", :story_21_105 do
+        { nil => false, "" => false, "0" => false, "false" => false, "no" => false,
+          "1" => true, "true" => true, "TRUE" => true, " true " => true }.each do |value, skipped|
+          it "#{value.inspect} #{skipped ? 'skips' : 'runs'} the client build in assets:precompile",
+             :aggregate_failures do
+            expect(Ruact::ClientBuild.skip?(value)).to be(skipped)
+
+            original = ENV.fetch("RUACT_SKIP_BUILD", nil)
+            begin
+              value.nil? ? ENV.delete("RUACT_SKIP_BUILD") : ENV["RUACT_SKIP_BUILD"] = value
+              Rake.application = Rake::Application.new
+              Rake.application.define_task(Rake::Task, :environment)
+              load File.expand_path("../../../lib/tasks/ruact.rake", __dir__)
+            ensure
+              original.nil? ? ENV.delete("RUACT_SKIP_BUILD") : ENV["RUACT_SKIP_BUILD"] = original
+            end
+
+            prerequisites = Rake::Task["assets:precompile"].prerequisites
+            expect(prerequisites.first).to eq("ruact:build_mode")
+            expect(prerequisites.include?("ruact:build")).to be(!skipped)
+          end
         end
       end
 

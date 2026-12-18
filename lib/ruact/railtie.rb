@@ -80,8 +80,7 @@ module Ruact
       manifest_path = Pathname.new(manifest_path) unless manifest_path.respond_to?(:exist?)
 
       if manifest_path.exist?
-        Ruact.manifest = Ruact::ClientManifest.load(manifest_path)
-        Ruact::Railtie.note_build_skew!(Ruact.manifest)
+        Ruact::Railtie.load_manifest!(manifest_path)
       else
         Ruact::Railtie.check_manifest!(manifest_path)
       end
@@ -221,6 +220,27 @@ module Ruact
     # @return [void]
     def self.note_build_skew!(manifest)
       Ruact::BuildSkew.note(manifest.build_version, logger: Rails.logger, level: :error)
+      nil
+    end
+
+    # Loads the client manifest into {Ruact.manifest} and notes a build skew.
+    #
+    # Issue #105 — under a build task ({Ruact.build_mode?}) a manifest that
+    # does not load (truncated by an interrupted build, say) is logged and
+    # left alone: the build is about to replace it. Every other boot, a
+    # production server above all, still raises as it always has.
+    #
+    # @param manifest_path [Pathname]
+    # @return [void]
+    def self.load_manifest!(manifest_path)
+      Ruact.manifest = Ruact::ClientManifest.load(manifest_path)
+      note_build_skew!(Ruact.manifest)
+    rescue StandardError => e
+      raise unless Ruact.build_mode?
+
+      Ruact.manifest = nil
+      Rails.logger.warn "[ruact] #{manifest_path} could not be loaded (#{e.class}: #{e.message}) — " \
+                        "a build task is running and will replace it"
       nil
     end
 
