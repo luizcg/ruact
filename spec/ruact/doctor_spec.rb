@@ -369,7 +369,32 @@ RSpec.describe Ruact::Doctor do
 
             expect(status).to eq(:fail)
             expect(message).to start_with("Manifest at #{path} could not be loaded (NoMethodError")
+            expect(message).not_to include("ruact:build")
             expect(remediation).to include("vite build")
+          end
+
+          it "fails a manifest that is not JSON without the production build command", :aggregate_failures do
+            make_manifest("{ not json")
+            status, message, remediation = doctor.send(:check_manifest)
+
+            expect(status).to eq(:fail)
+            expect(message).to start_with("Manifest at #{path} is not valid JSON (")
+            expect(message).not_to include("ruact:build")
+            expect(remediation).to include("vite build")
+          end
+
+          # The incomplete bootstrap entry (#106): the message names the file,
+          # not the production build command.
+          it "fails an incomplete bootstrap entry without the production build command", :aggregate_failures do
+            make_manifest
+            FileUtils.mkdir_p(tmpdir.join("public", "assets", ".vite"))
+            File.write(tmpdir.join("public", "assets", ".vite", "manifest.json"),
+                       JSON.generate(Ruact.bootstrap_virtual_id => { "file" => "assets/bootstrap-abc.js" }))
+            status, message = doctor.send(:check_manifest)
+
+            expect(status).to eq(:fail)
+            expect(message).to include("public/assets/assets/bootstrap-abc.js")
+            expect(message).not_to include("ruact:build")
           end
 
           # The production build command is production's fix: elsewhere the
@@ -1124,6 +1149,90 @@ end
 
         expect(status).to eq(:warn)
         expect(message).to include("application.html.erb").and include("ruact_head_assets")
+      end
+    end
+
+    # Issue #107 — a bootstrap entry that is not an object (or a Vite manifest
+    # that is not one) has no CSS to read. The check reads none and answers as
+    # it does without an entry, instead of raising and taking the whole report
+    # down with it; the manifest check reports the entry as incomplete.
+    context "when the bootstrap entry, or Vite's manifest, is not an object (issue #107)", :story_21_107 do
+      def write_vite_manifest_text(text)
+        dir = tmpdir.join("public", "assets", ".vite")
+        FileUtils.mkdir_p(dir)
+        File.write(dir.join("manifest.json"), text)
+      end
+
+      # What the check says with no Vite manifest at all, for the same layout.
+      def without_build
+        FileUtils.rm_f(tmpdir.join("public", "assets", ".vite", "manifest.json"))
+        doctor.send(:check_head_assets)
+      end
+
+      entries = { "an array" => [], "a number" => 5, "a float" => 1.5, "true" => true, "false" => false,
+                  "null" => nil, "a string" => "assets/bootstrap.css" }
+      manifests = { "an array" => "[]", "null" => "null", "a number" => "5",
+                    "a string" => JSON.generate("virtual:ruact/bootstrap css") }
+
+      {
+        "the app's own layout without the helper" => "<html><head></head><body></body></html>",
+        "the app's own layout with the helper" => "<html><head><%= ruact_head_assets %></head><body></body></html>"
+      }.each do |layout, head|
+        context "with #{layout}" do
+          before { write_head(head) }
+
+          entries.each do |name, value|
+            it "answers as without a build when the entry is #{name}" do
+              write_manifest(value)
+              result = doctor.send(:check_head_assets)
+
+              expect(result).to eq(without_build)
+            end
+          end
+
+          manifests.each do |name, text|
+            it "answers as without a build when Vite's manifest is #{name}" do
+              write_vite_manifest_text(text)
+              result = doctor.send(:check_head_assets)
+
+              expect(result).to eq(without_build)
+            end
+          end
+        end
+      end
+
+      context "when the manifest check reads the same entry" do
+        around do |example|
+          original = Rails.env.to_s
+          example.run
+        ensure
+          Rails.env = ActiveSupport::StringInquirer.new(original)
+        end
+
+        before { make_manifest }
+
+        entries.each do |name, value|
+          it "reports the entry as incomplete in production when it is #{name}", :aggregate_failures do
+            Rails.env = ActiveSupport::StringInquirer.new("production")
+            write_manifest(value)
+            status, message = doctor.send(:check_manifest)
+
+            expect(status).to eq(:fail)
+            expect(message).to include("the file of the virtual:ruact/bootstrap entry in " \
+                                       "public/assets/.vite/manifest.json is missing")
+            expect(message).to end_with("— run bin/rails ruact:build")
+          end
+
+          it "reports the entry as incomplete in development when it is #{name}", :aggregate_failures do
+            Rails.env = ActiveSupport::StringInquirer.new("development")
+            write_manifest(value)
+            status, message = doctor.send(:check_manifest)
+
+            expect(status).to eq(:fail)
+            expect(message).to include("the file of the virtual:ruact/bootstrap entry")
+            expect(message).not_to include("ruact:build")
+          end
+        end
       end
     end
 

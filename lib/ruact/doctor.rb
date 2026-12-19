@@ -592,11 +592,19 @@ module Ruact
 
     # The bootstrap manifest entry, or nil when there is no build to read. Kept
     # here rather than reaching into the view helper's private lookup.
+    #
+    # Issue #107 — only an object is an entry: one that is not (an array, a
+    # number, `true`, a string), or a Vite manifest that is not an object,
+    # gives nil, as no entry does, so the check reads no CSS from it instead
+    # of raising and stopping the whole report. The manifest check reports
+    # such an entry as incomplete ({ClientBuild.missing_bootstrap_files}).
     def doctor_manifest_entry
       manifest_path = ClientBuild.vite_manifest_path(Pathname(Rails.root))
       return nil unless File.exist?(manifest_path)
 
-      JSON.parse(File.read(manifest_path))[Ruact.bootstrap_virtual_id]
+      manifest = JSON.parse(File.read(manifest_path))
+      entry = manifest[Ruact.bootstrap_virtual_id] if manifest.is_a?(Hash)
+      entry if entry.is_a?(Hash)
     rescue JSON::ParserError
       :unreadable
     end

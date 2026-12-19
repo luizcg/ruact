@@ -340,6 +340,51 @@ RSpec.describe "ruact:doctor on a booted app (issue #107)", :story_21_107 do
       end
     end
 
+    # Issue #107 — a bootstrap entry in Vite's manifest that is not an object
+    # leaves the head-assets check no CSS to read: the report is printed, and
+    # the manifest check fails with the command, with or without a client
+    # manifest.
+    {
+      "a valid client manifest" => "The built bootstrap entry is incomplete: the file of the " \
+                                   "virtual:ruact/bootstrap entry in public/assets/.vite/manifest.json is missing",
+      "no client manifest" => "Manifest not found at "
+    }.each do |name, reported|
+      context "with a bootstrap entry that is not an object and #{name}" do
+        before do
+          write("public/assets/.vite/manifest.json", JSON.generate("virtual:ruact/bootstrap" => []))
+          FileUtils.rm_f(manifest) if name == "no client manifest"
+        end
+
+        it "prints the report with the manifest check failed and exits 1, in text", :aggregate_failures do
+          out, err, status = doctor_text("production")
+
+          expect(status.exitstatus).to eq(1), "#{out}\n#{err}"
+          line = out.lines.find { |each| each.start_with?("✗ Manifest", "✗ The built bootstrap entry") }
+          expect(line).to include(reported, "— run bin/rails ruact:build")
+          expect(out).to include("✓ no client-component CSS in the build (nothing to link)",
+                                 "Run rails ruact:doctor -- --json for how to fix each failure")
+          expect(err).not_to include("aborted")
+          expect(err).not_to match(/TypeError|NoMethodError/)
+        end
+
+        it "reports it in the JSON document and exits 1", :aggregate_failures do
+          report, err, status = doctor_json("production")
+
+          expect(status.exitstatus).to eq(1)
+          expect(report["status"]).to eq("fail")
+          expect(report["checks"].map { |c| c["name"] }).to eq(Ruact::Doctor::CHECKS.map(&:to_s))
+          expect(check(report, "manifest")).to include(
+            "status" => "fail",
+            "message" => a_string_including(reported, "— run bin/rails ruact:build"),
+            "remediation" => a_string_including("bin/rails ruact:build")
+          )
+          expect(check(report, "head_assets")["status"]).to eq("pass")
+          expect(err).not_to include("aborted")
+          expect(err).not_to match(/TypeError|NoMethodError/)
+        end
+      end
+    end
+
     # Issue #107 — Rake runs `rake:ruact:doctor` as `ruact:doctor`, so the
     # doctor's boot and its JSON stream are the same under that name.
     it "runs as rake:ruact:doctor with only the JSON document on standard output", :aggregate_failures do
