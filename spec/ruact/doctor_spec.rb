@@ -136,6 +136,21 @@ RSpec.describe Ruact::Doctor do
     context "when the manifest is missing or cannot be loaded (issue #107)", :story_21_107 do
       let(:path) { tmpdir.join("public", "react-client-manifest.json") }
 
+      # Answers File.read of the client manifest, given as a String or a
+      # Pathname, with the block; other files are read as usual. Returns the
+      # list of those reads.
+      def stub_manifest_reads
+        reads = []
+        original = File.method(:read)
+        allow(File).to receive(:read) do |file, *args, **options|
+          next original.call(file, *args, **options) unless file.to_s == path.to_s
+
+          reads << file
+          yield
+        end
+        reads
+      end
+
       around do |example|
         original = Rails.env.to_s
         example.run
@@ -176,12 +191,64 @@ RSpec.describe Ruact::Doctor do
 
         it "fails a manifest it cannot read with bin/rails ruact:build", :aggregate_failures do
           make_manifest
-          allow(File).to receive(:read).and_call_original
-          allow(File).to receive(:read).with(path).and_raise(Errno::EACCES, path.to_s)
+          stub_manifest_reads { raise Errno::EACCES, path.to_s }
           status, message, remediation = doctor.send(:check_manifest)
 
           expect(status).to eq(:fail)
           expect(message).to start_with("Manifest at #{path} could not be loaded (Errno::EACCES")
+          expect(remediation).to include("bin/rails ruact:build")
+        end
+
+        # Issue #107 — the check reads the manifest once and checks that
+        # copy: a build replacing the file between two reads cannot combine
+        # the shape of one document with the components of another. Each of
+        # the two documents fails alone (the loader rejects an entry that is
+        # not a component; the other has the dev server's shape), on a build
+        # whose bootstrap entry is complete.
+        def replaced_manifest_documents
+          vite = tmpdir.join("public", "assets", ".vite")
+          FileUtils.mkdir_p(vite)
+          File.write(vite.join("manifest.json"),
+                     JSON.generate(Ruact.bootstrap_virtual_id => { "file" => "assets/bootstrap-abc.js" }))
+          FileUtils.mkdir_p(tmpdir.join("public", "assets", "assets"))
+          File.write(tmpdir.join("public", "assets", "assets", "bootstrap-abc.js"), "")
+
+          version = { "__ruact__" => { "version" => Ruact::VERSION } }
+          dev_entry = { "id" => "/LikeButton.jsx", "name" => "LikeButton", "chunks" => [],
+                        "_sourceFile" => "/app/LikeButton.jsx" }
+          [JSON.generate(version.merge("LikeButton" => nil)), JSON.generate(version.merge("LikeButton" => dev_entry))]
+        end
+
+        it "fails each of two documents alone", :aggregate_failures do
+          rejected, dev_shaped = replaced_manifest_documents
+
+          make_manifest(rejected)
+          expect(doctor.send(:check_manifest)).to match([:fail, a_string_including("could not be loaded"), anything])
+
+          make_manifest(dev_shaped)
+          expect(doctor.send(:check_manifest)).to match([:fail, a_string_including("_sourceFile"), anything])
+        end
+
+        it "does not pass when two reads return the two documents", :aggregate_failures do
+          rejected, dev_shaped = replaced_manifest_documents
+          make_manifest(dev_shaped)
+          documents = [rejected, dev_shaped]
+          reads = stub_manifest_reads { documents.shift || dev_shaped }
+
+          expect(doctor.send(:check_manifest).first).to eq(:fail)
+          expect(reads.size).to eq(1)
+        end
+
+        # Issue #107 — the #106 diagnosis comes first: a manifest in the
+        # dev server's shape says so, even when the loader would also reject it.
+        it "names the dev server's shape before a loader failure", :aggregate_failures do
+          make_manifest(JSON.generate("__ruact__" => { "version" => Ruact::VERSION }, "Broken" => nil,
+                                      "LikeButton" => { "id" => "/LikeButton.jsx", "name" => "LikeButton",
+                                                        "_sourceFile" => "/app/LikeButton.jsx" }))
+          status, message, remediation = doctor.send(:check_manifest)
+
+          expect(status).to eq(:fail)
+          expect(message).to include("has the Vite dev server's shape (_sourceFile keys)")
           expect(remediation).to include("bin/rails ruact:build")
         end
 

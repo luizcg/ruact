@@ -48,6 +48,7 @@ module Ruact
       # the stream is the captured $stdout, so the real one is never touched.
       before do
         stub_const("ARGV", %w[ruact:doctor -- --json])
+        allow(Rake.application).to receive(:top_level_tasks).and_return(%w[ruact:doctor])
         allow(Ruact::Doctor).to receive(:divert_stdout!) { $stdout }
       end
 
@@ -89,8 +90,12 @@ module Ruact
     describe "ruact:doctor_mode (issue #107)", :story_21_107 do
       let(:document) { StringIO.new }
 
+      # What `bin/rails ruact:doctor -- --json` leaves in Rake: `--` ends the
+      # options and `--json` is not a task, so the command's only task is
+      # `ruact:doctor`.
       before do
         stub_const("ARGV", %w[ruact:doctor -- --json])
+        allow(Rake.application).to receive(:top_level_tasks).and_return(%w[ruact:doctor])
         allow(Ruact::Doctor).to receive(:divert_stdout!).and_return(document)
       end
 
@@ -110,6 +115,26 @@ module Ruact
 
         expect(Ruact.doctor_mode?).to be(true)
         expect(Ruact.build_mode?).to be(false)
+      end
+
+      # Issue #107 — the mode is the doctor's alone: named in
+      # front of another task, the internal task leaves that boot's manifest
+      # check (and standard output) as they are.
+      it "does nothing when the command does not run ruact:doctor", :aggregate_failures do
+        allow(Rake.application).to receive(:top_level_tasks).and_return(%w[ruact:doctor_mode environment])
+
+        invoke!("ruact:doctor_mode")
+
+        expect(Ruact.doctor_mode?).to be(false)
+        expect(Ruact::Doctor).not_to have_received(:divert_stdout!)
+      end
+
+      it "takes effect when ruact:doctor is one of the command's tasks" do
+        allow(Rake.application).to receive(:top_level_tasks).and_return(%w[about ruact:doctor])
+
+        invoke!("ruact:doctor_mode")
+
+        expect(Ruact.doctor_mode?).to be(true)
       end
 
       it "writes the JSON document to the stream it kept, and nothing else to $stdout", :aggregate_failures do

@@ -148,13 +148,25 @@ module Ruact
     # @return [String, nil]
     attr_reader :build_version
 
-    # Load from a file path (JSON).
+    # Load from a file path (JSON): reads the file and {.parse}s its text.
+    def self.load(path)
+      parse(File.read(path))
+    end
+
+    # Parse the manifest file's text (JSON) and check it as a boot does.
     # Pre-warms the reference cache and freezes the manifest so it cannot be
     # mutated at runtime (AC#5). Pre-warming is required because Ruby's freeze
     # is shallow: instance variable assignment on a frozen object raises
     # FrozenError, so @reference_cache must already be set before freeze.
-    def self.load(path)
-      raw      = File.read(path)
+    #
+    # Issue #107 — split from {.load} so `ruact:doctor` checks the one copy of
+    # the manifest it read, exactly as the server's boot checks the file.
+    #
+    # @param raw [String] the manifest's JSON text
+    # @return [ClientManifest] frozen
+    # @raise [JSON::ParserError] when +raw+ is not JSON
+    # @raise [Ruact::ManifestError] when an entry is not a component
+    def self.parse(raw)
       data     = JSON.parse(raw)
       manifest = from_hash(data)
       data.each_key { |name| manifest.reference_for(name) unless name == BUILD_KEY }

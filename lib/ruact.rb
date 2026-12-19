@@ -72,7 +72,7 @@ module Ruact
 
     # Issue #107 — set to true by the `ruact:doctor_mode` rake task, the
     # prerequisite of `ruact:doctor`, before Rails' `:environment` task boots
-    # the app. See {.doctor_mode?}.
+    # the app, when the command runs `ruact:doctor`. See {.doctor_mode?}.
     #
     # @return [Boolean]
     attr_writer :doctor_mode

@@ -13,13 +13,27 @@ namespace :ruact do
   # Issue #107 — the stream `ruact:doctor_mode` keeps for the JSON document.
   json_document = nil
 
+  # Issue #107 — whether the command runs `ruact:doctor` itself: one of the
+  # tasks Rake was given (`bin/rails ruact:doctor -- --json` gives
+  # `ruact:doctor` alone; `--` and `--json` are not tasks).
+  doctor_command = lambda do
+    Rake.application.top_level_tasks.any? { |name| name[/[^\[]+/] == "ruact:doctor" }
+  end
+
   # Issue #107 — runs before `:environment` boots the app. The doctor reports
   # a missing or unloadable client manifest, so its boot must not stop on one
   # (`Ruact.doctor_mode?`); a server boot never runs this task. With `--json`,
-  # standard output is diverted to standard error before anything boots, so
-  # the log lines and notices the boot writes there do not precede the
-  # document. No `desc` — it is not a command.
+  # standard output is diverted to standard error here, so what the boot
+  # writes there from now on — log lines, other gems' notices — does not
+  # precede the document. What the Rakefile printed while it loaded the app's
+  # configuration (`config/application.rb`, `Bundler.require`) came before any
+  # task ran, and is not diverted. Effective only when the command runs
+  # `ruact:doctor`: named by hand in front of another task
+  # (`rake ruact:doctor_mode environment`), it changes nothing. Rake's
+  # `--multitask` is not supported. No `desc` — it is not a command.
   task :doctor_mode do
+    next unless doctor_command.call
+
     Ruact.doctor_mode = true
     if json_mode.call
       require "ruact/doctor"

@@ -116,6 +116,45 @@ module Ruact
       end
     end
 
+    # Issue #107 — `.load` reads the file and hands its text to `.parse`, the
+    # check `ruact:doctor` runs on the one copy of the manifest it read. Both
+    # build the same manifest and raise the same errors.
+    describe ".parse", :story_21_107 do
+      def load_text(text)
+        Tempfile.create(["manifest", ".json"]) do |f|
+          f.write(text)
+          f.flush
+          described_class.load(f.path)
+        end
+      end
+
+      def outcome
+        manifest = yield
+        [:ok, manifest.frozen?, manifest.build_version, manifest.reference_for("LikeButton").module_id]
+      rescue StandardError => e
+        [e.class, e.message]
+      end
+
+      [
+        { "LikeButton" => { "id" => "/LikeButton.jsx", "name" => "LikeButton", "chunks" => [] },
+          "__ruact__" => { "version" => "1.2.3" } }.to_json,
+        "{ not json",
+        "[]",
+        '{"LikeButton": null}'
+      ].each do |text|
+        it "behaves as .load on #{text[0, 30].inspect}" do
+          expect(outcome { described_class.parse(text) }).to eq(outcome { load_text(text) })
+        end
+      end
+
+      it "returns the frozen manifest .load returns", :aggregate_failures do
+        manifest = described_class.parse(manifest_data.to_json)
+
+        expect(manifest).to be_frozen
+        expect(manifest.reference_for("LikeButton").module_id).to eq("/LikeButton.jsx")
+      end
+    end
+
     # Story 18-3: one file exporting several components, as shadcn/ui's
     # components/ui/dialog.tsx does. Each tag must import its own export; the
     # import row used to carry the file's first export for every one of them.

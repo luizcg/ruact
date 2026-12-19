@@ -6,6 +6,7 @@ require "open3"
 require "rbconfig"
 require "tmpdir"
 require "fileutils"
+require "socket"
 require "ruact/doctor"
 
 # Issue #107 — `bin/rails ruact:doctor` diagnoses a production build: it needs
@@ -131,6 +132,49 @@ RSpec.describe "ruact:doctor on a booted app (issue #107)", :story_21_107 do
     run_in_app(env, "-e", 'require "./config/environment"; puts "booted"')
   end
 
+  # Listens on every address of localhost:5173 (where the doctor and the
+  # Railtie's boot check look for the dev server) while the block runs, and
+  # returns how many connections it accepted. Skips when the port is taken:
+  # the count would then miss connections made to the other listener.
+  def connections_to_vite_port
+    servers = listen_on_vite_port
+    accepted = 0
+    done = false
+    watcher = Thread.new do
+      until done
+        ready, = IO.select(servers, nil, nil, 0.05)
+        Array(ready).each do |server|
+          connection = server.accept_nonblock(exception: false)
+          next if connection == :wait_readable
+
+          accepted += 1
+          connection.first.close
+        end
+      end
+    end
+    yield
+    sleep 0.2
+    done = true
+    watcher.join
+    accepted
+  ensure
+    Array(servers).each(&:close)
+  end
+
+  def listen_on_vite_port
+    servers = []
+    Addrinfo.foreach("localhost", 5173, nil, :STREAM, nil, Socket::AI_PASSIVE) do |address|
+      servers << address.listen
+    rescue Errno::EADDRNOTAVAIL, Errno::EAFNOSUPPORT
+      next
+    end
+    skip "localhost:5173 answers no address here" if servers.empty?
+    servers
+  rescue Errno::EADDRINUSE => e
+    servers.each(&:close)
+    skip "localhost:5173 is in use (#{e.message}), so connections to it cannot be counted"
+  end
+
   describe "in production" do
     context "with a valid build and no Vite dev server" do
       it "passes and exits 0 (BUG-01, BUG-02), in text", :aggregate_failures do
@@ -152,6 +196,25 @@ RSpec.describe "ruact:doctor on a booted app (issue #107)", :story_21_107 do
         expect(err).to include("[ruact] codegen: exposing createPost", "[ruact] streaming:",
                                "another gem's notice", "a child process's line")
       end
+    end
+
+    # BUG-01 — with something listening where the dev server
+    # would be, neither the doctor's Vite check nor the Railtie's boot check
+    # connects to it. The development run is the control: the same listener
+    # sees its connections.
+    it "opens no connection to the Vite dev server port, in text and JSON", :aggregate_failures do
+      text = json = nil
+      production = connections_to_vite_port do
+        text = doctor_text("production")
+        json = doctor_json("production")
+      end
+      development = connections_to_vite_port { doctor_json("development") }
+
+      expect(production).to eq(0)
+      expect(text[2].exitstatus).to eq(0), text.first(2).join("\n")
+      expect(json[2].exitstatus).to eq(0)
+      expect([text[0], text[1], json[1]].join).not_to include("Vite dev server not detected")
+      expect(development).to be > 0
     end
 
     context "without a client manifest" do
@@ -201,15 +264,42 @@ RSpec.describe "ruact:doctor on a booted app (issue #107)", :story_21_107 do
       end
     end
 
-    context "with valid JSON that is not a client manifest" do
-      before { File.write(manifest, "[]") }
+    # BUG-04 — a manifest that cannot be loaded: JSON of another shape, JSON
+    # the server's loader rejects (an entry that is not a component), and a
+    # file the system cannot read (a directory at its path).
+    {
+      "valid JSON that is not a client manifest" => [-> { File.write(manifest, "[]") }, "NoMethodError"],
+      "JSON the server's loader rejects" => [-> { File.write(manifest, '{"LikeButton": null}') },
+                                             "Ruact::ManifestError"],
+      "a directory at the manifest's path" => [-> { FileUtils.mkdir_p(manifest) }, "Errno::EISDIR"]
+    }.each do |name, (setup, error)|
+      context "with #{name}" do
+        before do
+          FileUtils.rm_f(manifest)
+          instance_exec(&setup)
+        end
 
-      it "reports that it could not be loaded and exits 1 (BUG-04)", :aggregate_failures do
-        report, _err, status = doctor_json("production")
+        it "reports that it could not be loaded with bin/rails ruact:build and exits 1, in text (BUG-04, BUG-05)",
+           :aggregate_failures do
+          out, err, status = doctor_text("production")
 
-        expect(status.exitstatus).to eq(1)
-        expect(check(report, "manifest")).to include("status" => "fail",
-                                                     "message" => a_string_including("could not be loaded"))
+          expect(status.exitstatus).to eq(1), "#{out}\n#{err}"
+          reported = %r{✗ Manifest at .* could not be loaded \(#{Regexp.escape(error)}.* — run bin/rails ruact:build}
+          expect(out).to match(reported)
+          expect(err).not_to include("aborted")
+        end
+
+        it "reports it in the JSON document and exits 1", :aggregate_failures do
+          report, _err, status = doctor_json("production")
+
+          expect(status.exitstatus).to eq(1)
+          expect(report["status"]).to eq("fail")
+          expect(check(report, "manifest")).to include(
+            "status" => "fail",
+            "message" => a_string_including("could not be loaded (#{error}", "— run bin/rails ruact:build"),
+            "remediation" => a_string_including("bin/rails ruact:build")
+          )
+        end
       end
     end
 
@@ -247,19 +337,41 @@ RSpec.describe "ruact:doctor on a booted app (issue #107)", :story_21_107 do
       expect(status).not_to be_success
       expect(err).to include("Ruact::ManifestError")
     end
+
+    it "keeps raising on an unloadable manifest for another rake task's boot", :aggregate_failures do
+      File.write(manifest, "{ not json")
+      _out, err, status = rake("production", "environment")
+
+      expect(status).not_to be_success
+      expect(err).to include("JSON::ParserError")
+    end
+
+    # Issue #107 — the doctor's internal task, run by hand in
+    # front of another task, does not let that boot through.
+    it "keeps the manifest check when ruact:doctor_mode runs without ruact:doctor", :aggregate_failures do
+      FileUtils.rm_f(manifest)
+      _out, err, status = rake("production", "ruact:doctor_mode", "environment")
+
+      expect(status).not_to be_success
+      expect(err).to include("Ruact::ManifestError")
+    end
   end
 
   # BUG-07 — outside production the doctor asks the dev server; whether one
   # listens on localhost:5173 depends on the machine, so the exit status is
   # checked against what the report says.
   describe "in development" do
+    # The status agrees with the message: pass when the dev server answered.
     def expect_vite_checked(report)
-      expect(check(report, "vite")["message"]).to match(/\AVite (not )?accessible at localhost:5173/)
+      vite = check(report, "vite")
+      expect(vite["message"]).to match(/\AVite (not )?accessible at localhost:5173/)
+      expect(vite["status"]).to eq(vite["message"].start_with?("Vite accessible") ? "pass" : "fail")
     end
 
     it "checks the dev server, in text and JSON, on a valid build", :aggregate_failures do
-      out, = doctor_text("development")
+      out, _err, status = doctor_text("development")
       expect(out).to match(/[✓✗] Vite (not )?accessible at localhost:5173/)
+      expect(status.exitstatus).to eq(out.include?("✗") ? 1 : 0)
 
       report, _err, status = doctor_json("development")
       expect_vite_checked(report)
@@ -276,6 +388,22 @@ RSpec.describe "ruact:doctor on a booted app (issue #107)", :story_21_107 do
       report, _err, status = doctor_json("development")
       expect(status.exitstatus).to eq(1)
       expect(check(report, "manifest")["status"]).to eq("fail")
+      expect_vite_checked(report)
+    end
+
+    it "reports a directory at the manifest's path instead of stopping at boot, in text and JSON",
+       :aggregate_failures do
+      FileUtils.rm_f(manifest)
+      FileUtils.mkdir_p(manifest)
+      out, err, status = doctor_text("development")
+      expect(status.exitstatus).to eq(1), "#{out}\n#{err}"
+      expect(out).to match(/✗ Manifest at .* could not be loaded \(Errno::EISDIR/)
+      expect(err).not_to include("aborted")
+
+      report, _err, status = doctor_json("development")
+      expect(status.exitstatus).to eq(1)
+      expect(check(report, "manifest")).to include("status" => "fail",
+                                                   "message" => a_string_including("could not be loaded (Errno::EISDIR"))
       expect_vite_checked(report)
     end
 

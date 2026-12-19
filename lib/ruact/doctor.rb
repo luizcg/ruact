@@ -89,11 +89,15 @@ module Ruact
 
     # Issue #107 — `ruact:doctor -- --json` promises the JSON document alone
     # on standard output, but the app it boots may write there first: Rails 8
-    # logs to STDOUT in production, and other gems print notices. Called
-    # before the app boots, this keeps a stream on the real standard output
-    # for the document and points file descriptor 1 at standard error, so
-    # whatever writes to it afterwards — a logger created before or after, a
-    # child process — lands on standard error. Changes the whole process.
+    # logs to STDOUT in production, and other gems print notices. Called by
+    # the doctor's first task, before `:environment` boots the app, this keeps
+    # a stream on the real standard output for the document and points file
+    # descriptor 1 at standard error, so whatever writes to it afterwards — a
+    # logger created before or after, a child process — lands on standard
+    # error. What was written before the call stays on standard output: with
+    # Rake, that is what the Rakefile printed while it loaded the app's
+    # configuration (`config/application.rb`, gems printing when
+    # `Bundler.require` loads them). Changes the whole process.
     #
     # @param stdout [IO] the standard output to divert
     # @param stderr [IO] where everything else goes
@@ -180,14 +184,19 @@ module Ruact
     # loaded, names the production build as the fix, in the message too (the
     # text report prints only the message). The manifest is loaded the way
     # the server loads it ({ClientManifest.load}): what the server's boot
-    # cannot load fails here, rather than stopping the doctor.
+    # cannot load fails here, rather than stopping the doctor. The file is read
+    # once, and that one copy is checked ({ClientManifest.parse}), so a build
+    # writing it meanwhile cannot mix two documents into a pass. The dev
+    # server's shape is named first, before a failure of the loader.
     def check_manifest
       path = manifest_path
       return missing_manifest_result(path) unless Pathname(path).exist?
 
-      json = JSON.parse(read_manifest(path))
-      manifest = load_client_manifest(path)
+      raw = read_manifest(path)
+      json = JSON.parse(raw)
       return development_manifest_result(path) if Rails.env.production? && development_manifest?(json)
+
+      manifest = parse_client_manifest(raw)
 
       missing = ClientBuild.missing_bootstrap_files(Pathname(Rails.root), required: Rails.env.production?)
       return missing_bootstrap_files_result(missing) unless missing.empty?
@@ -225,8 +234,8 @@ module Ruact
       raise Unloadable, "#{e.class}: #{e.message}"
     end
 
-    def load_client_manifest(path)
-      ClientManifest.load(path)
+    def parse_client_manifest(raw)
+      ClientManifest.parse(raw)
     rescue StandardError => e
       raise Unloadable, "#{e.class}: #{e.message.lines.first&.strip}"
     end
