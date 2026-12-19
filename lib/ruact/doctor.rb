@@ -152,8 +152,10 @@ module Ruact
     #
     # Issue #106 — in production, a manifest in the dev server's shape (with
     # `_sourceFile` keys) fails: no finished production build writes one. And
-    # the built bootstrap entry's files must be on disk, the check `ruact:build`
-    # runs after the build ({ClientBuild.missing_bootstrap_files}).
+    # the built bootstrap entry must be complete, the check `ruact:build` runs
+    # after the build ({ClientBuild.missing_bootstrap_files}): in production
+    # Vite's manifest and the entry are required; in development the dev
+    # server serves the bootstrap, so only a build that is there is checked.
     def check_manifest
       path = manifest_path
       unless Pathname(path).exist?
@@ -164,7 +166,7 @@ module Ruact
       json = JSON.parse(File.read(path))
       return development_manifest_result(path) if Rails.env.production? && development_manifest?(json)
 
-      missing = ClientBuild.missing_bootstrap_files(Pathname(Rails.root))
+      missing = ClientBuild.missing_bootstrap_files(Pathname(Rails.root), required: Rails.env.production?)
       return missing_bootstrap_files_result(missing) unless missing.empty?
 
       built = ClientManifest.from_hash(json).build_version
@@ -198,9 +200,7 @@ module Ruact
     end
 
     def missing_bootstrap_files_result(missing)
-      [:fail, "The built bootstrap entry is incomplete: #{missing.join(', ')} " \
-              "#{missing.one? ? 'is' : 'are'} missing",
-       REBUILD]
+      [:fail, ClientBuild.incomplete_bootstrap(missing).sub(/\A./, &:upcase), REBUILD]
     end
 
     def check_vite

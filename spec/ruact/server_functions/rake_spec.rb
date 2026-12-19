@@ -83,16 +83,24 @@ module Ruact
         end
 
         # A stand-in for `npm run build`: records the command and, for the
-        # build itself, writes the manifest as Vite does.
+        # build itself, writes the manifest and the bootstrap entry as Vite does.
         def record_commands_into(commands)
           allow(Ruact::ClientBuild).to receive(:succeeded?) do |cmd, root|
             commands << [cmd, root.to_s]
             if cmd == "npm run build"
               FileUtils.mkdir_p(File.join(@tmpdir, "public"))
               File.write(File.join(@tmpdir, "public/react-client-manifest.json"), "{}")
+              write_vite_build!
             end
             true
           end
+        end
+
+        # Issue #106 — what `vite build` writes for the bootstrap entry: Vite's
+        # manifest naming it, and its files. Vite 6 writes only `file` for it.
+        def write_vite_build!(entry = { "file" => "assets/bootstrap-abc.js" })
+          write_file!("public/assets/.vite/manifest.json", JSON.generate(Ruact.bootstrap_virtual_id => entry))
+          [entry["file"], *entry["css"]].each { |file| write_file!("public/assets/#{file}") }
         end
 
         def write_file!(relative, body = "")
@@ -213,6 +221,7 @@ module Ruact
 
           it "accepts a manifest the build wrote where there was none" do
             write_manifest!
+            write_vite_build!
 
             expect { verify!(before: nil, since: Time.now) }.not_to raise_error
           end
@@ -243,6 +252,7 @@ module Ruact
             write_manifest!(mtime: within_start_second(200_000_000))
             before = Ruact::ClientBuild.manifest_state(default_manifest)
             write_manifest!(mtime: within_start_second(600_000_000))
+            write_vite_build!
 
             expect { verify!(before:, since: started) }.not_to raise_error
           end
@@ -252,6 +262,7 @@ module Ruact
           it "accepts an unchanged whole-second mtime from the second the build started (coarse filesystem)" do
             write_manifest!(mtime: Time.at(start_second))
             before = Ruact::ClientBuild.manifest_state(default_manifest)
+            write_vite_build!
 
             expect { verify!(before:, since: started) }.not_to raise_error
           end
@@ -296,34 +307,72 @@ module Ruact
               expect(Ruact::ClientBuild.vite_manifest_path(root)).to eq(root.join("public/assets/.vite/manifest.json"))
             end
 
-            it "are none missing when there is no Vite build" do
-              expect(Ruact::ClientBuild.missing_bootstrap_files(root)).to eq([])
+            # Review round 1 — required in production (the doctor there, and
+            # ruact:build); the development server serves the bootstrap itself.
+            it "names Vite's manifest when there is none and a build is required", :aggregate_failures do
+              expect(Ruact::ClientBuild.missing_bootstrap_files(root, required: true))
+                .to eq(["public/assets/.vite/manifest.json"])
+              expect(Ruact::ClientBuild.missing_bootstrap_files(root, required: false)).to eq([])
             end
 
-            it "are none missing when Vite's manifest has no bootstrap entry" do
+            it "names the bootstrap entry when Vite's manifest has none and a build is required",
+               :aggregate_failures do
               write_vite_manifest!("other.js" => { "file" => "assets/other.js" })
 
-              expect(Ruact::ClientBuild.missing_bootstrap_files(root)).to eq([])
+              expect(Ruact::ClientBuild.missing_bootstrap_files(root, required: true))
+                .to eq(["the virtual:ruact/bootstrap entry in public/assets/.vite/manifest.json"])
+              expect(Ruact::ClientBuild.missing_bootstrap_files(root, required: false)).to eq([])
+            end
+
+            # Review round 1, C1 — an entry without its script is incomplete.
+            [{ "isEntry" => true, "css" => [] }, { "file" => nil }, { "file" => 3 }, { "file" => "" }].each do |bad|
+              it "names the entry's script when the entry has no usable `file` (#{bad.inspect})", :aggregate_failures do
+                write_vite_manifest!(Ruact.bootstrap_virtual_id => bad)
+
+                named = ["the file of the virtual:ruact/bootstrap entry in public/assets/.vite/manifest.json"]
+                expect(Ruact::ClientBuild.missing_bootstrap_files(root, required: true)).to eq(named)
+                expect(Ruact::ClientBuild.missing_bootstrap_files(root, required: false)).to eq(named)
+              end
             end
 
             it "names each file of the entry that is not on disk, its script and its stylesheets",
                :aggregate_failures do
               write_vite_manifest!(Ruact.bootstrap_virtual_id => entry)
-              expect(Ruact::ClientBuild.missing_bootstrap_files(root))
+              expect(Ruact::ClientBuild.missing_bootstrap_files(root, required: true))
                 .to eq(["public/assets/assets/bootstrap-abc.js", "public/assets/assets/bootstrap-def.css"])
 
               write_file!("public/assets/assets/bootstrap-abc.js")
-              expect(Ruact::ClientBuild.missing_bootstrap_files(root)).to eq(["public/assets/assets/bootstrap-def.css"])
+              expect(Ruact::ClientBuild.missing_bootstrap_files(root, required: true))
+                .to eq(["public/assets/assets/bootstrap-def.css"])
 
               write_file!("public/assets/assets/bootstrap-def.css")
-              expect(Ruact::ClientBuild.missing_bootstrap_files(root)).to eq([])
+              expect(Ruact::ClientBuild.missing_bootstrap_files(root, required: true)).to eq([])
+            end
+
+            # Review round 1, C3 — the shape Vite 6 writes: `file` only.
+            it "checks a CSS-less entry's script", :aggregate_failures do
+              write_vite_manifest!(Ruact.bootstrap_virtual_id => { "file" => "assets/bootstrap-abc.js" })
+              expect(Ruact::ClientBuild.missing_bootstrap_files(root, required: true))
+                .to eq(["public/assets/assets/bootstrap-abc.js"])
+
+              write_file!("public/assets/assets/bootstrap-abc.js")
+              expect(Ruact::ClientBuild.missing_bootstrap_files(root, required: true)).to eq([])
             end
 
             it "raises when Vite's manifest is not JSON" do
               write_vite_manifest!("{")
 
-              expect { Ruact::ClientBuild.missing_bootstrap_files(root) }
+              expect { Ruact::ClientBuild.missing_bootstrap_files(root, required: true) }
                 .to raise_error(Ruact::ClientBuild::Error, %r{public/assets/\.vite/manifest\.json is not valid JSON})
+            end
+
+            it "makes the verification fail naming Vite's manifest when the build wrote none" do
+              write_manifest!
+
+              expect { verify!(before: nil, since: Time.now - 1) }
+                .to raise_error(Ruact::ClientBuild::Error) { |e|
+                  expect(e.message).to include("public/assets/.vite/manifest.json", "build.manifest")
+                }
             end
 
             it "makes the verification fail naming the missing file" do
@@ -333,6 +382,18 @@ module Ruact
 
               expect { verify!(before: nil, since: Time.now - 1) }
                 .to raise_error(Ruact::ClientBuild::Error, %r{public/assets/assets/bootstrap-def\.css})
+            end
+
+            it "exits 1 from ruact:build when npm run build writes the client manifest but no Vite manifest",
+               :aggregate_failures do
+              allow(Ruact::ClientBuild).to receive(:succeeded?) do |cmd, _root|
+                write_manifest! if cmd == "npm run build"
+                true
+              end
+
+              expect { build! }
+                .to raise_error(SystemExit) { |e| expect(e.status).to eq(1) }
+                .and output(%r{\[ruact\] error: .*public/assets/\.vite/manifest\.json}).to_stderr
             end
 
             it "exits 1 from ruact:build when npm run build leaves one out", :aggregate_failures do

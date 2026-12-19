@@ -229,6 +229,65 @@ RSpec.describe Ruact::Doctor do
       it "passes when there is no Vite build at all" do
         expect(doctor.send(:check_manifest).first).to eq(:pass)
       end
+
+      # Review round 1, C1 — an entry without its script is incomplete.
+      it "fails naming the entry's script when the entry has no `file`", :aggregate_failures do
+        write_vite_manifest("isEntry" => true, "css" => [])
+
+        status, message = doctor.send(:check_manifest)
+        expect(status).to eq(:fail)
+        expect(message).to include("the file of the virtual:ruact/bootstrap entry in public/assets/.vite/manifest.json")
+      end
+
+      # Review round 1 (decision) — in production the doctor requires the
+      # build: Vite's manifest, the bootstrap entry in it, and its files.
+      context "when it runs in production" do
+        around do |example|
+          original = Rails.env.to_s
+          Rails.env = ActiveSupport::StringInquirer.new("production")
+          example.run
+        ensure
+          Rails.env = ActiveSupport::StringInquirer.new(original)
+        end
+
+        it "passes on a clean manifest of this ruact with the bootstrap entry's files there", :aggregate_failures do
+          write_vite_manifest(entry)
+          write_asset("assets/bootstrap-abc.js")
+          write_asset("assets/bootstrap-def.css")
+
+          status, message = doctor.send(:check_manifest)
+          expect(status).to eq(:pass)
+          expect(message).to include("built by ruact #{Ruact::VERSION}")
+        end
+
+        # The shape Vite 6 writes for the bootstrap entry: `file` only.
+        it "checks a CSS-less entry's script", :aggregate_failures do
+          write_vite_manifest("file" => "assets/bootstrap-abc.js")
+          status, message = doctor.send(:check_manifest)
+          expect([status, message]).to match([:fail, a_string_including("public/assets/assets/bootstrap-abc.js")])
+
+          write_asset("assets/bootstrap-abc.js")
+          expect(doctor.send(:check_manifest).first).to eq(:pass)
+        end
+
+        it "fails naming Vite's manifest when there is none", :aggregate_failures do
+          status, message, remediation = doctor.send(:check_manifest)
+
+          expect(status).to eq(:fail)
+          expect(message).to include("public/assets/.vite/manifest.json")
+          expect(remediation).to include("bin/rails ruact:build")
+        end
+
+        it "fails naming the bootstrap entry when Vite's manifest has none", :aggregate_failures do
+          FileUtils.mkdir_p(tmpdir.join("public", "assets", ".vite"))
+          File.write(tmpdir.join("public", "assets", ".vite", "manifest.json"),
+                     JSON.generate("other.js" => { "file" => "assets/other.js" }))
+
+          status, message = doctor.send(:check_manifest)
+          expect(status).to eq(:fail)
+          expect(message).to include("the virtual:ruact/bootstrap entry in public/assets/.vite/manifest.json")
+        end
+      end
     end
   end
 
