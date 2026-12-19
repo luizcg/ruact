@@ -87,6 +87,25 @@ module Ruact
       new.run
     end
 
+    # Issue #107 — `ruact:doctor -- --json` promises the JSON document alone
+    # on standard output, but the app it boots may write there first: Rails 8
+    # logs to STDOUT in production, and other gems print notices. Called
+    # before the app boots, this keeps a stream on the real standard output
+    # for the document and points file descriptor 1 at standard error, so
+    # whatever writes to it afterwards — a logger created before or after, a
+    # child process — lands on standard error. Changes the whole process.
+    #
+    # @param stdout [IO] the standard output to divert
+    # @param stderr [IO] where everything else goes
+    # @return [IO] a stream on the original standard output, for the document
+    def self.divert_stdout!(stdout: STDOUT, stderr: STDERR) # rubocop:disable Style/GlobalStdStream
+      stdout.flush
+      document = stdout.dup
+      document.sync = true
+      stdout.reopen(stderr)
+      document
+    end
+
     def run
       puts "[ruact] Health check"
       computed = results
@@ -156,28 +175,33 @@ module Ruact
     # after the build ({ClientBuild.missing_bootstrap_files}): in production
     # Vite's manifest and the entry are required; in development the dev
     # server serves the bootstrap, so only a build that is there is checked.
+    #
+    # Issue #107 — in production a missing manifest, or one that cannot be
+    # loaded, names the production build as the fix, in the message too (the
+    # text report prints only the message). The manifest is loaded the way
+    # the server loads it ({ClientManifest.load}): what the server's boot
+    # cannot load fails here, rather than stopping the doctor.
     def check_manifest
       path = manifest_path
-      unless Pathname(path).exist?
-        return [:fail, "Manifest not found — run vite build",
-                "Run vite build (or bin/dev) to generate the client manifest."]
-      end
+      return missing_manifest_result(path) unless Pathname(path).exist?
 
-      json = JSON.parse(File.read(path))
+      json = JSON.parse(read_manifest(path))
+      manifest = load_client_manifest(path)
       return development_manifest_result(path) if Rails.env.production? && development_manifest?(json)
 
       missing = ClientBuild.missing_bootstrap_files(Pathname(Rails.root), required: Rails.env.production?)
       return missing_bootstrap_files_result(missing) unless missing.empty?
 
-      built = ClientManifest.from_hash(json).build_version
+      built = manifest.build_version
       return [:pass, "Manifest found at #{path} (built by ruact #{built})"] unless BuildSkew.skewed?(built)
 
       by = built ? "ruact #{built}" : "a ruact that did not record its version (0.0.21 or before)"
       [:fail, "Manifest at #{path} was built by #{by}; this app runs ruact #{Ruact::VERSION}",
        BuildSkew.remedy(Rails.root)]
     rescue JSON::ParserError => e
-      [:fail, "Manifest at #{path} is not valid JSON (#{e.message.lines.first.strip})",
-       "Rebuild it: run vite build (or bin/dev)."]
+      unloadable_manifest_result(path, "is not valid JSON (#{e.message.lines.first.strip})")
+    rescue Unloadable => e
+      unloadable_manifest_result(path, "could not be loaded (#{e.message})")
     rescue ClientBuild::Error => e
       [:fail, e.message, REBUILD]
     end
@@ -186,6 +210,40 @@ module Ruact
     REBUILD = "Rebuild the client for production: bin/rails ruact:build (assets:precompile runs it), " \
               "and fix what made the last build fail."
     private_constant :REBUILD
+
+    # Issue #107 — the fix for a production app with no manifest at all.
+    BUILD = "Build the client for production: bin/rails ruact:build (assets:precompile runs it)."
+    private_constant :BUILD
+
+    # Issue #107 — a manifest the server's loader rejects.
+    class Unloadable < StandardError; end
+    private_constant :Unloadable
+
+    def read_manifest(path)
+      File.read(path)
+    rescue SystemCallError => e
+      raise Unloadable, "#{e.class}: #{e.message}"
+    end
+
+    def load_client_manifest(path)
+      ClientManifest.load(path)
+    rescue StandardError => e
+      raise Unloadable, "#{e.class}: #{e.message.lines.first&.strip}"
+    end
+
+    def missing_manifest_result(path)
+      return [:fail, "Manifest not found at #{path} — run bin/rails ruact:build", BUILD] if Rails.env.production?
+
+      [:fail, "Manifest not found — run vite build", "Run vite build (or bin/dev) to generate the client manifest."]
+    end
+
+    def unloadable_manifest_result(path, problem)
+      if Rails.env.production?
+        [:fail, "Manifest at #{path} #{problem} — run bin/rails ruact:build", REBUILD]
+      else
+        [:fail, "Manifest at #{path} #{problem}", "Rebuild it: run vite build (or bin/dev)."]
+      end
+    end
 
     # The dev server's manifest: some component entry still carries its
     # absolute source path under `_sourceFile`.
@@ -203,7 +261,13 @@ module Ruact
       [:fail, ClientBuild.incomplete_bootstrap(missing).sub(/\A./, &:upcase), REBUILD]
     end
 
+    # Issue #107 — a production app serves its compiled build and never uses
+    # the dev server, so in production the check passes without connecting.
+    # The entry stays, so the report lists the same checks everywhere.
     def check_vite
+      return [:pass, "Vite dev server not needed: a production app serves its compiled build"] if
+        Rails.env.production?
+
       TCPSocket.new("localhost", 5173).close
       [:pass, "Vite accessible at localhost:5173"]
     rescue Errno::ECONNREFUSED, Errno::EHOSTUNREACH

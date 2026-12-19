@@ -10,15 +10,34 @@ namespace :ruact do
   # an isolated Rake::Application — does not warn about constant redefinition.
   json_mode = -> { ARGV.include?("--json") }
 
+  # Issue #107 — the stream `ruact:doctor_mode` keeps for the JSON document.
+  json_document = nil
+
+  # Issue #107 — runs before `:environment` boots the app. The doctor reports
+  # a missing or unloadable client manifest, so its boot must not stop on one
+  # (`Ruact.doctor_mode?`); a server boot never runs this task. With `--json`,
+  # standard output is diverted to standard error before anything boots, so
+  # the log lines and notices the boot writes there do not precede the
+  # document. No `desc` — it is not a command.
+  task :doctor_mode do
+    Ruact.doctor_mode = true
+    if json_mode.call
+      require "ruact/doctor"
+      json_document = Ruact::Doctor.divert_stdout!
+    end
+  end
+
   desc "Check ruact installation and configuration (FR27). Append `-- --json` " \
        "for a machine-readable report (EXPERIMENTAL shape — gate on schema_version)."
-  task doctor: :environment do
+  task doctor: ["ruact:doctor_mode", :environment] do
     require "ruact/doctor"
 
     if json_mode.call
       require "json"
       report = Ruact::Doctor.new.as_json
-      puts JSON.pretty_generate(report)
+      out = json_document || $stdout
+      out.puts JSON.pretty_generate(report)
+      out.flush
       exit 1 unless report["status"] == "pass"
     else
       exit 1 unless Ruact::Doctor.run

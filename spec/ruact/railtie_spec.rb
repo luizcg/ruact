@@ -142,6 +142,31 @@ RSpec.describe Ruact::Railtie do
         expect { described_class.check_manifest!(missing_path) }.to raise_error(Ruact::ManifestError)
       end
     end
+
+    # Issue #107 — `ruact:doctor` boots the app to report on it, a missing
+    # manifest included, so its boot logs instead of raising.
+    context "with missing manifest in production under ruact:doctor (issue #107)", :story_21_107 do
+      before do
+        Rails.env = ActiveSupport::StringInquirer.new("production")
+        Ruact.doctor_mode = true
+      end
+
+      after { Rails.env = ActiveSupport::StringInquirer.new("development") }
+
+      it "does not raise, and says why in the log", :aggregate_failures do
+        expect { described_class.check_manifest!(missing_path) }.not_to raise_error
+        expect(fake_logger).to have_received(:info).with(
+          a_string_including(missing_path.to_s, "ruact:doctor is running and reports it")
+            .and(satisfy { |line| !line.include?("a build task") })
+        )
+      end
+
+      it "raises again once the doctor mode is off (a server boot)" do
+        Ruact.doctor_mode = false
+
+        expect { described_class.check_manifest!(missing_path) }.to raise_error(Ruact::ManifestError)
+      end
+    end
   end
 
   # Issue #105, review finding D — an existing manifest that does not parse
@@ -196,6 +221,24 @@ RSpec.describe Ruact::Railtie do
       described_class.load_manifest!(truncated)
 
       expect(Ruact.manifest).to be_nil
+    end
+
+    # Issue #107 — the doctor reports an unloadable manifest instead of
+    # stopping at boot, in every environment.
+    %w[production development].each do |env|
+      it "does not raise under ruact:doctor in #{env}, and says why in the log", :aggregate_failures,
+         :story_21_107 do
+        Rails.env = ActiveSupport::StringInquirer.new(env)
+        Ruact.manifest = Ruact::ClientManifest.from_hash({})
+        Ruact.doctor_mode = true
+
+        expect { described_class.load_manifest!(truncated) }.not_to raise_error
+        expect(Ruact.manifest).to be_nil
+        expect(fake_logger).to have_received(:warn).with(
+          a_string_including("JSON::ParserError", "ruact:doctor is running and reports it")
+            .and(satisfy { |line| !line.include?("a build task") })
+        )
+      end
     end
 
     # Valid JSON of the wrong shape: as unusable as a truncated file.

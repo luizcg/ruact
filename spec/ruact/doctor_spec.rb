@@ -4,6 +4,8 @@ require "spec_helper"
 require "tmpdir"
 require "fileutils"
 require "socket"
+require "open3"
+require "rbconfig"
 
 # The Rails stub (including Rails.root) is provided by spec/support/rails_stub.rb.
 require "ruact/doctor"
@@ -123,6 +125,95 @@ RSpec.describe Ruact::Doctor do
       it "message is 'Manifest not found — run vite build'" do
         _, msg = doctor.send(:check_manifest)
         expect(msg).to eq("Manifest not found — run vite build")
+      end
+    end
+
+    # Issue #107 — in production a missing manifest, or one that cannot be
+    # loaded, fails the check with the production build as the fix, in the
+    # message (the text report prints only that) and in the remediation. The
+    # manifest is loaded the way the server loads it (ClientManifest.load), so
+    # valid JSON of another shape fails here instead of stopping the doctor.
+    context "when the manifest is missing or cannot be loaded (issue #107)", :story_21_107 do
+      let(:path) { tmpdir.join("public", "react-client-manifest.json") }
+
+      around do |example|
+        original = Rails.env.to_s
+        example.run
+      ensure
+        Rails.env = ActiveSupport::StringInquirer.new(original)
+      end
+
+      context "when it runs in production" do
+        before { Rails.env = ActiveSupport::StringInquirer.new("production") }
+
+        it "fails a missing manifest with bin/rails ruact:build", :aggregate_failures do
+          status, message, remediation = doctor.send(:check_manifest)
+
+          expect(status).to eq(:fail)
+          expect(message).to eq("Manifest not found at #{path} — run bin/rails ruact:build")
+          expect(remediation).to include("bin/rails ruact:build")
+        end
+
+        it "fails a manifest that is not JSON with bin/rails ruact:build", :aggregate_failures do
+          make_manifest("{ not json")
+          status, message, remediation = doctor.send(:check_manifest)
+
+          expect(status).to eq(:fail)
+          expect(message).to start_with("Manifest at #{path} is not valid JSON")
+          expect(message).to end_with("— run bin/rails ruact:build")
+          expect(remediation).to include("bin/rails ruact:build")
+        end
+
+        it "fails valid JSON that is not a manifest with bin/rails ruact:build", :aggregate_failures do
+          make_manifest("[]")
+          status, message, remediation = doctor.send(:check_manifest)
+
+          expect(status).to eq(:fail)
+          expect(message).to start_with("Manifest at #{path} could not be loaded (NoMethodError")
+          expect(message).to end_with("— run bin/rails ruact:build")
+          expect(remediation).to include("bin/rails ruact:build")
+        end
+
+        it "fails a manifest it cannot read with bin/rails ruact:build", :aggregate_failures do
+          make_manifest
+          allow(File).to receive(:read).and_call_original
+          allow(File).to receive(:read).with(path).and_raise(Errno::EACCES, path.to_s)
+          status, message, remediation = doctor.send(:check_manifest)
+
+          expect(status).to eq(:fail)
+          expect(message).to start_with("Manifest at #{path} could not be loaded (Errno::EACCES")
+          expect(remediation).to include("bin/rails ruact:build")
+        end
+
+        it "fails the --json report with the same check", :aggregate_failures do
+          check = doctor.as_json["checks"].find { |c| c["name"] == "manifest" }
+
+          expect(check["status"]).to eq("fail")
+          expect(check["message"]).to include("bin/rails ruact:build")
+          expect(check["remediation"]).to include("bin/rails ruact:build")
+        end
+      end
+
+      %w[development test].each do |env|
+        context "when it runs in #{env}" do
+          before { Rails.env = ActiveSupport::StringInquirer.new(env) }
+
+          it "keeps the development fix for a missing manifest", :aggregate_failures do
+            status, message, remediation = doctor.send(:check_manifest)
+
+            expect([status, message]).to eq([:fail, "Manifest not found — run vite build"])
+            expect(remediation).not_to include("ruact:build")
+          end
+
+          it "fails valid JSON that is not a manifest instead of raising", :aggregate_failures do
+            make_manifest("[]")
+            status, message, remediation = doctor.send(:check_manifest)
+
+            expect(status).to eq(:fail)
+            expect(message).to start_with("Manifest at #{path} could not be loaded (NoMethodError")
+            expect(remediation).to include("vite build")
+          end
+        end
       end
     end
 
@@ -321,6 +412,39 @@ RSpec.describe Ruact::Doctor do
     end
   end
 
+  # --- divert_stdout! (issue #107) ---
+
+  # `ruact:doctor -- --json` calls it before the app boots. In a separate Ruby
+  # process, since it changes that process's file descriptor 1.
+  describe ".divert_stdout!", :story_21_107 do
+    def run_ruby(script)
+      Open3.capture3(RbConfig.ruby, "-I", File.expand_path("../../lib", __dir__), "-e", script)
+    end
+
+    it "keeps the real standard output for the document and sends everything else to standard error",
+       :aggregate_failures do
+      out, err, status = run_ruby(<<~RUBY)
+        require "logger"
+        require "ruact/doctor"
+        print "before\\n"
+        early_logger = Logger.new(STDOUT)
+        document = Ruact::Doctor.divert_stdout!
+        puts "puts after"
+        STDOUT.write("STDOUT after\\n")
+        early_logger.info("logger created before")
+        Logger.new(STDOUT).info("logger created after")
+        system("echo", "child process after")
+        document.puts('{"ok":true}')
+        exit 3
+      RUBY
+
+      expect(out).to eq("before\n{\"ok\":true}\n")
+      expect(err).to include("puts after", "STDOUT after", "logger created before", "logger created after",
+                             "child process after")
+      expect(status.exitstatus).to eq(3)
+    end
+  end
+
   # --- check_flight_client (Story 18-1) ---
 
   describe "#check_flight_client" do
@@ -420,6 +544,55 @@ RSpec.describe Ruact::Doctor do
       it "message is 'Vite not accessible at localhost:5173 — run npm run dev'" do
         _, msg = doctor.send(:check_vite)
         expect(msg).to eq("Vite not accessible at localhost:5173 — run npm run dev")
+      end
+    end
+
+    # Issue #107 — a production app serves its compiled build and never talks
+    # to the dev server: the check passes there without connecting. The entry
+    # stays in the report, so the list of checks is the same everywhere. The
+    # test environment connects, like development.
+    context "when it runs in production (issue #107)", :story_21_107 do
+      around do |example|
+        original = Rails.env.to_s
+        Rails.env = ActiveSupport::StringInquirer.new("production")
+        example.run
+      ensure
+        Rails.env = ActiveSupport::StringInquirer.new(original)
+      end
+
+      before { allow(TCPSocket).to receive(:new).and_raise(Errno::ECONNREFUSED) }
+
+      it "passes without opening a connection", :aggregate_failures do
+        status, message = doctor.send(:check_vite)
+
+        expect(status).to eq(:pass)
+        expect(message).to eq("Vite dev server not needed: a production app serves its compiled build")
+        expect(TCPSocket).not_to have_received(:new)
+      end
+
+      it "keeps the vite entry in the --json report" do
+        names = doctor.as_json["checks"].map { |c| c["name"] }
+
+        expect(names).to eq(described_class::CHECKS.map(&:to_s))
+      end
+    end
+
+    %w[development test].each do |env|
+      context "when it runs in #{env} (issue #107)", :story_21_107 do
+        around do |example|
+          original = Rails.env.to_s
+          Rails.env = ActiveSupport::StringInquirer.new(env)
+          example.run
+        ensure
+          Rails.env = ActiveSupport::StringInquirer.new(original)
+        end
+
+        it "connects to localhost:5173", :aggregate_failures do
+          allow(TCPSocket).to receive(:new).and_raise(Errno::ECONNREFUSED)
+
+          expect(doctor.send(:check_vite).first).to eq(:fail)
+          expect(TCPSocket).to have_received(:new).with("localhost", 5173)
+        end
       end
     end
   end

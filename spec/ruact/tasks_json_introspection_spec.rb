@@ -43,7 +43,13 @@ module Ruact
     # ---- ruact:doctor -- --json (AC1: JSON-only stdout + preserved exit) ----
 
     describe "ruact:doctor -- --json" do
-      before { stub_const("ARGV", %w[ruact:doctor -- --json]) }
+      # Issue #107 — the task's prerequisite diverts the process's standard
+      # output before the app boots and keeps a stream for the document. Here
+      # the stream is the captured $stdout, so the real one is never touched.
+      before do
+        stub_const("ARGV", %w[ruact:doctor -- --json])
+        allow(Ruact::Doctor).to receive(:divert_stdout!) { $stdout }
+      end
 
       def stub_doctor(status:)
         report = {
@@ -72,6 +78,63 @@ module Ruact
         expect do
           expect { invoke!("ruact:doctor") }.to raise_error(SystemExit) { |e| expect(e.status).to eq(1) }
         end.to output(/"status": "fail"/).to_stdout
+      end
+    end
+
+    # Issue #107 — `ruact:doctor_mode` runs before `:environment` boots the
+    # app: the doctor's boot reports a missing or unloadable manifest instead
+    # of raising (Ruact::Railtie), and with `--json` standard output is
+    # diverted to standard error before anything boots, keeping a stream on the
+    # real one for the document alone.
+    describe "ruact:doctor_mode (issue #107)", :story_21_107 do
+      let(:document) { StringIO.new }
+
+      before do
+        stub_const("ARGV", %w[ruact:doctor -- --json])
+        allow(Ruact::Doctor).to receive(:divert_stdout!).and_return(document)
+      end
+
+      it "runs before :environment", :aggregate_failures do
+        prerequisites = Rake::Task["ruact:doctor"].prerequisites
+
+        expect(prerequisites.first).to eq("ruact:doctor_mode")
+        expect(prerequisites.index("ruact:doctor_mode")).to be < prerequisites.index("environment")
+      end
+
+      it "is not a listed command" do
+        expect(Rake::Task["ruact:doctor_mode"].comment).to be_nil
+      end
+
+      it "switches the doctor mode on, and not the build mode", :aggregate_failures do
+        invoke!("ruact:doctor_mode")
+
+        expect(Ruact.doctor_mode?).to be(true)
+        expect(Ruact.build_mode?).to be(false)
+      end
+
+      it "writes the JSON document to the stream it kept, and nothing else to $stdout", :aggregate_failures do
+        report = { "schema_version" => 0, "status" => "pass", "checks" => [] }
+        allow(Ruact::Doctor).to receive(:new).and_return(instance_double(Ruact::Doctor, as_json: report))
+
+        expect { invoke!("ruact:doctor") }.not_to output.to_stdout
+        expect(JSON.parse(document.string)).to eq(report)
+      end
+
+      it "keeps the exit status 1 on a failure after writing the document", :aggregate_failures do
+        report = { "schema_version" => 0, "status" => "fail", "checks" => [] }
+        allow(Ruact::Doctor).to receive(:new).and_return(instance_double(Ruact::Doctor, as_json: report))
+
+        expect { invoke!("ruact:doctor") }.to raise_error(SystemExit) { |e| expect(e.status).to eq(1) }
+        expect(JSON.parse(document.string)["status"]).to eq("fail")
+      end
+
+      it "does not divert standard output for the text report" do
+        stub_const("ARGV", %w[ruact:doctor])
+        allow(Ruact::Doctor).to receive(:run).and_return(true)
+
+        invoke!("ruact:doctor")
+
+        expect(Ruact::Doctor).not_to have_received(:divert_stdout!)
       end
     end
 

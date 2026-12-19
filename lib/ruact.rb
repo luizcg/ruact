@@ -70,6 +70,26 @@ module Ruact
       @build_mode == true
     end
 
+    # Issue #107 — set to true by the `ruact:doctor_mode` rake task, the
+    # prerequisite of `ruact:doctor`, before Rails' `:environment` task boots
+    # the app. See {.doctor_mode?}.
+    #
+    # @return [Boolean]
+    attr_writer :doctor_mode
+
+    # Issue #107 — true while this process runs `ruact:doctor`. The doctor
+    # boots the app to report on it, a missing or unloadable client manifest
+    # included, so its boot logs that instead of raising
+    # (`Ruact::Railtie.check_manifest!` and `.load_manifest!`) and the
+    # doctor's manifest check reports it. Set like {.build_mode?}: by a Rake
+    # prerequisite only, never from the environment, so a server boot cannot
+    # inherit it.
+    #
+    # @return [Boolean]
+    def doctor_mode?
+      @doctor_mode == true
+    end
+
     # Story 8.4 — Absolute path to the gem's `lib/` root. Used by
     # {Ruact::ServerFunctions::BacktraceCleaner} to classify backtrace frames as
     # APP or GEM. Memoised at first call so the per-frame `start_with?` check

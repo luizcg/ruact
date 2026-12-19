@@ -227,8 +227,10 @@ module Ruact
     #
     # Issue #105 — under a build task ({Ruact.build_mode?}) a manifest that
     # does not load (truncated by an interrupted build, say) is logged and
-    # left alone: the build is about to replace it. Every other boot, a
-    # production server above all, still raises as it always has.
+    # left alone: the build is about to replace it. Issue #107 — under
+    # `ruact:doctor` ({Ruact.doctor_mode?}) too: the doctor reports it. Every
+    # other boot, a production server above all, still raises as it always
+    # has.
     #
     # @param manifest_path [Pathname]
     # @return [void]
@@ -236,24 +238,33 @@ module Ruact
       Ruact.manifest = Ruact::ClientManifest.load(manifest_path)
       note_build_skew!(Ruact.manifest)
     rescue StandardError => e
-      raise unless Ruact.build_mode?
+      raise unless Ruact.build_mode? || Ruact.doctor_mode?
 
       Ruact.manifest = nil
-      Rails.logger.warn "[ruact] #{manifest_path} could not be loaded (#{e.class}: #{e.message}) — " \
-                        "a build task is running and will replace it"
+      reason = Ruact.build_mode? ? "a build task is running and will replace it" : DOCTOR_RUNNING
+      Rails.logger.warn "[ruact] #{manifest_path} could not be loaded (#{e.class}: #{e.message}) — #{reason}"
       nil
     end
+
+    # Issue #107 — what the log says when `ruact:doctor` boots without a
+    # loadable manifest.
+    DOCTOR_RUNNING = "ruact:doctor is running and reports it"
+    private_constant :DOCTOR_RUNNING
 
     # Checks whether the manifest exists and either warns (dev) or raises (prod).
     # Extracted as a class method for direct testability without a full Rails app.
     #
-    # Issue #105 — in production, a build task ({Ruact.build_mode?}) is the
-    # one boot allowed without the manifest: it is the step that writes it.
-    # Every other production boot, a server above all, still raises.
+    # Issue #105 — in production, a build task ({Ruact.build_mode?}) is a
+    # boot allowed without the manifest: it is the step that writes it.
+    # Issue #107 — so is `ruact:doctor` ({Ruact.doctor_mode?}), which reports
+    # it. Every other production boot, a server above all, still raises.
     def self.check_manifest!(manifest_path)
       if Rails.env.production? && Ruact.build_mode?
         Rails.logger.info "[ruact] react-client-manifest.json not found at #{manifest_path} — " \
                           "a build task is running; the server will require it at boot"
+      elsif Rails.env.production? && Ruact.doctor_mode?
+        Rails.logger.info "[ruact] react-client-manifest.json not found at #{manifest_path} — " \
+                          "#{DOCTOR_RUNNING}; the server will require it at boot"
       elsif Rails.env.production?
         raise ManifestError,
               "react-client-manifest.json not found — run vite build before deploying"
