@@ -103,7 +103,11 @@ export default function ruact(options = {}) {
   } = options;
 
   let root;
+  let isBuild = false;
   let manifest = {};
+  // Issue #106 — the manifest a production build publishes once Vite has
+  // written its output (`writeBundle`); null until `generateBundle` made it.
+  let pending = null;
   let flightClient; // { source: "app" | "vendored", version, mode }
   let ruactVersion = null;
 
@@ -119,6 +123,7 @@ export default function ruact(options = {}) {
 
     configResolved(config) {
       root = config.root;
+      isBuild = config.command === "build";
       flightClient = resolveFlightClient(root, config.isProduction ? "production" : "development");
       // Dev server and build alike, so a build log shows it too.
       config.logger?.info?.(`[ruact] Flight client: ${describeFlightClient(flightClient)}`);
@@ -153,13 +158,20 @@ export default function ruact(options = {}) {
       return null;
     },
 
-    // During dev: build the manifest from source files
+    // The manifest from the source files, for the registry. The dev server
+    // writes it now. A build does not (issue #106): the file it would write
+    // names components whose output does not exist yet, with their absolute
+    // source paths, and a build that then fails would leave it behind for the
+    // doctor and the server to take as built. The build publishes in
+    // `writeBundle`.
     buildStart() {
       manifest = buildManifest(path.resolve(root, componentsDir));
-      writeManifest(path.resolve(root, manifestOutput), withBuild(manifest, ruactVersion));
+      pending = null;
+      if (!isBuild) writeManifest(path.resolve(root, manifestOutput), withBuild(manifest, ruactVersion));
     },
 
-    // During build: update with hashed chunk URLs from the bundle
+    // During build: update with hashed chunk URLs from the bundle. Runs before
+    // Vite writes any file, so the result waits in `pending`.
     generateBundle(_options, bundle) {
       const updated = {};
 
@@ -208,14 +220,30 @@ export default function ruact(options = {}) {
         );
       }
 
-      // Merge: keep entries that didn't get a hashed URL (dev mode)
-      const final = { ...manifest, ...updated };
-      // Strip internal _sourceFile field
-      for (const entry of Object.values(final)) {
-        delete entry._sourceFile;
+      // Merge: keep entries that didn't get a hashed URL (dev mode), without
+      // the internal _sourceFile field — an absolute path of the build machine.
+      const final = {};
+      for (const [name, entry] of Object.entries({ ...manifest, ...updated })) {
+        const { _sourceFile, ...rest } = entry;
+        final[name] = rest;
       }
+      pending = withBuild(final, ruactVersion);
+    },
 
-      writeManifest(path.resolve(root, manifestOutput), withBuild(final, ruactVersion));
+    // Issue #106 — publish the build's manifest once Vite has written every
+    // output, and only then: `post` + `sequential` run this after every other
+    // plugin's `writeBundle` has finished, and not at all when one of them (or
+    // anything before) failed. Renamed into place, so a reader never sees a
+    // half-written file. A failed build leaves the last successful build's
+    // manifest where it was (or none); it is never deleted.
+    writeBundle: {
+      order: "post",
+      sequential: true,
+      handler() {
+        if (!pending) return;
+        writeManifestAtomically(path.resolve(root, manifestOutput), pending);
+        pending = null;
+      },
     },
 
     // Dev server: watch components dir and rebuild manifest on change. Story
@@ -624,6 +652,20 @@ function warnSkip(file) {
 function writeManifest(outputPath, manifest) {
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
   fs.writeFileSync(outputPath, JSON.stringify(manifest, null, 2));
+}
+
+// Issue #106 — the build's manifest goes through a temporary file in the same
+// directory and a rename, which replaces the old file in one step.
+function writeManifestAtomically(outputPath, manifest) {
+  fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+  const temporary = `${outputPath}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(temporary, JSON.stringify(manifest, null, 2));
+    fs.renameSync(temporary, outputPath);
+  } catch (error) {
+    fs.rmSync(temporary, { force: true });
+    throw error;
+  }
 }
 
 function walkDir(dir) {

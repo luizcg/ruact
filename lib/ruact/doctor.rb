@@ -3,6 +3,7 @@
 require "json"
 require "socket"
 require "pathname"
+require "ruact/client_build"
 
 module Ruact
   # Runs a suite of installation health checks and prints ✓/✗ per check.
@@ -148,6 +149,11 @@ module Ruact
     # Story 19-3 — the manifest also says which ruact built the JavaScript; a
     # build by another one (or by one that recorded none, 0.0.21 and before)
     # fails: the page then runs another release's runtime against this server.
+    #
+    # Issue #106 — in production, a manifest in the dev server's shape (with
+    # `_sourceFile` keys) fails: no finished production build writes one. And
+    # the built bootstrap entry's files must be on disk, the check `ruact:build`
+    # runs after the build ({ClientBuild.missing_bootstrap_files}).
     def check_manifest
       path = manifest_path
       unless Pathname(path).exist?
@@ -155,7 +161,13 @@ module Ruact
                 "Run vite build (or bin/dev) to generate the client manifest."]
       end
 
-      built = ClientManifest.from_hash(JSON.parse(File.read(path))).build_version
+      json = JSON.parse(File.read(path))
+      return development_manifest_result(path) if Rails.env.production? && development_manifest?(json)
+
+      missing = ClientBuild.missing_bootstrap_files(Pathname(Rails.root))
+      return missing_bootstrap_files_result(missing) unless missing.empty?
+
+      built = ClientManifest.from_hash(json).build_version
       return [:pass, "Manifest found at #{path} (built by ruact #{built})"] unless BuildSkew.skewed?(built)
 
       by = built ? "ruact #{built}" : "a ruact that did not record its version (0.0.21 or before)"
@@ -164,6 +176,31 @@ module Ruact
     rescue JSON::ParserError => e
       [:fail, "Manifest at #{path} is not valid JSON (#{e.message.lines.first.strip})",
        "Rebuild it: run vite build (or bin/dev)."]
+    rescue ClientBuild::Error => e
+      [:fail, e.message, REBUILD]
+    end
+
+    # Issue #106 — the fix for a manifest no finished production build wrote.
+    REBUILD = "Rebuild the client for production: bin/rails ruact:build (assets:precompile runs it), " \
+              "and fix what made the last build fail."
+    private_constant :REBUILD
+
+    # The dev server's manifest: some component entry still carries its
+    # absolute source path under `_sourceFile`.
+    def development_manifest?(json)
+      json.is_a?(Hash) && json.any? { |_name, entry| entry.is_a?(Hash) && entry.key?("_sourceFile") }
+    end
+
+    def development_manifest_result(path)
+      [:fail, "Manifest at #{path} has the Vite dev server's shape (_sourceFile keys): " \
+              "no finished production build wrote it",
+       REBUILD]
+    end
+
+    def missing_bootstrap_files_result(missing)
+      [:fail, "The built bootstrap entry is incomplete: #{missing.join(', ')} " \
+              "#{missing.one? ? 'is' : 'are'} missing",
+       REBUILD]
     end
 
     def check_vite
@@ -453,7 +490,7 @@ module Ruact
     # The bootstrap manifest entry, or nil when there is no build to read. Kept
     # here rather than reaching into the view helper's private lookup.
     def doctor_manifest_entry
-      manifest_path = Rails.root.join("public", "assets", ".vite", "manifest.json")
+      manifest_path = ClientBuild.vite_manifest_path(Pathname(Rails.root))
       return nil unless File.exist?(manifest_path)
 
       JSON.parse(File.read(manifest_path))[Ruact.bootstrap_virtual_id]
