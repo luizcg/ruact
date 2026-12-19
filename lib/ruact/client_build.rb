@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require "json"
 require "pathname"
 require "ruact/errors"
 require "ruact/client_manifest"
@@ -82,12 +83,16 @@ module Ruact
     # second on is accepted, since a coarse filesystem cannot tell it from a
     # rewrite of the same size in place.
     #
+    # Issue #106 — and the files of the built bootstrap entry are on disk
+    # ({.missing_bootstrap_files}, the check the doctor shares).
+    #
     # @param path [Pathname] {.manifest_path}.
     # @param before [Array, nil] {.manifest_state} before the build.
     # @param since [Time] when the build started.
+    # @param root [Pathname] the app root, where Vite's own manifest is.
     # @return [void]
     # @raise [Error] naming what is wrong with it.
-    def self.verify_manifest!(path, before:, since:)
+    def self.verify_manifest!(path, before:, since:, root:)
       unless path.file?
         raise Error, "`npm run build` exited 0 but wrote no client manifest at #{path} — " \
                      "the build must write it there (the vite.config.js `ruact:install` writes does)"
@@ -103,7 +108,88 @@ module Ruact
       rescue StandardError => e
         raise Error, "#{path} written by the build could not be loaded (#{e.class}: #{e.message})"
       end
-      nil
+
+      missing = missing_bootstrap_files(root, required: true)
+      return if missing.empty?
+
+      raise Error, "`npm run build` exited 0 but #{incomplete_bootstrap(missing)}"
+    end
+
+    # Where Vite writes its own manifest, relative to the app root: the file
+    # the view helper reads at render time to find the bootstrap entry's
+    # script and stylesheets.
+    VITE_MANIFEST = "public/assets/.vite/manifest.json"
+
+    # {VITE_MANIFEST} in an app.
+    #
+    # @param root [Pathname] the app root.
+    # @return [Pathname]
+    def self.vite_manifest_path(root)
+      root.join(VITE_MANIFEST)
+    end
+
+    # Issue #106 — what the built bootstrap entry lacks: each file of it not
+    # on disk (its `file` and `css`, as Vite's manifest names them under
+    # `Ruact.bootstrap_virtual_id` — the ones the view helper links), or,
+    # before those, an entry without a `file` (an entry that is not an object
+    # included). One check, shared by `ruact:build`'s verification
+    # ({.verify_manifest!}) and the doctor's manifest check.
+    #
+    # `required` says whether a build must be there: `ruact:build` (after
+    # `npm run build` exited 0) and the doctor in production require Vite's
+    # manifest and the bootstrap entry in it, and name the one that is
+    # missing. Without `required` (the doctor in development, where the dev
+    # server serves the bootstrap itself) their absence is no build to check.
+    # An entry that is there is always checked.
+    #
+    # @param root [Pathname] the app root.
+    # @param required [Boolean] whether Vite's manifest and the entry must exist.
+    # @return [Array<String>] each missing item, a file relative to the app root
+    #   or the entry that names it.
+    # @raise [Error] when Vite's manifest is not valid JSON.
+    def self.missing_bootstrap_files(root, required:)
+      found = bootstrap_entry(root)
+      if found.is_a?(String) # what is missing instead of the entry
+        return required ? [found] : []
+      end
+
+      entry = found.first
+      file = entry["file"] if entry.is_a?(Hash)
+      unless file.is_a?(String) && !file.empty?
+        return ["the file of the #{Ruact.bootstrap_virtual_id} entry in #{VITE_MANIFEST}"]
+      end
+
+      files = [file, *Array(entry["css"])].map { |each| File.join("public", "assets", each.to_s) }
+      files.reject { |each| root.join(each).file? }
+    end
+
+    # The bootstrap entry of Vite's manifest, whatever its value, or what is
+    # missing instead: Vite's manifest, or the entry in it. Wrapped in an
+    # array, so an entry that is a string is not taken for what is missing.
+    def self.bootstrap_entry(root)
+      path = vite_manifest_path(root)
+      return VITE_MANIFEST unless path.file?
+
+      manifest = JSON.parse(path.read)
+      return [manifest[Ruact.bootstrap_virtual_id]] if manifest.is_a?(Hash) && manifest.key?(Ruact.bootstrap_virtual_id)
+
+      "the #{Ruact.bootstrap_virtual_id} entry in #{VITE_MANIFEST}"
+    rescue JSON::ParserError => e
+      raise Error, "#{VITE_MANIFEST} is not valid JSON (#{e.message.lines.first.to_s.strip}) — rebuild the assets"
+    end
+    private_class_method :bootstrap_entry
+
+    # Issue #106 — the sentence that names what {.missing_bootstrap_files}
+    # found, for `ruact:build` and the doctor alike.
+    #
+    # @param missing [Array<String>] {.missing_bootstrap_files}, not empty.
+    # @return [String]
+    def self.incomplete_bootstrap(missing)
+      sentence = "the built bootstrap entry is incomplete: #{missing.join(', ')} " \
+                 "#{missing.one? ? 'is' : 'are'} missing"
+      return sentence unless missing.include?(VITE_MANIFEST)
+
+      "#{sentence} (Vite writes it with `build.manifest: true`, as in the vite.config.js `ruact:install` writes)"
     end
 
     # Whether `RUACT_SKIP_BUILD` asks `assets:precompile` to leave the client

@@ -38,6 +38,15 @@ build() {
   grep -o "Flight client: .*" tmp/build.log
 }
 
+# Issue #106 — a development run's Vite dev server rewrites
+# public/react-client-manifest.json in its own shape (component source
+# paths), which the production doctor rejects. So a production run that
+# follows a development one starts from a fresh build.
+fresh_build_for() {
+  [ "$1" = production ] && build >/dev/null
+  return 0
+}
+
 # One Playwright run, its outcome a row of results/browser.md. A failing run
 # stops the script (pipefail).
 row() {
@@ -102,6 +111,7 @@ browser() {
   echo "Written by \`./run\`: one row per Playwright run, Chromium, one worker, against the gem in this checkout." >>"$BROWSER"
   table "React $(node -p "require('react/package.json').version") — $(build)"
   for env in development production; do
+    fresh_build_for "$env"
     scenarios "the scenarios" "$env"
     perturbation "$env"
     scenarios "a CSP by nonce, without 'unsafe-inline'" "$env" HARNESS_CSP=1
@@ -132,6 +142,7 @@ other_react() {
   npm install --silent "react@$version" "react-dom@$version" "react-server-dom-webpack@$version"
   table "React $(node -p "require('react/package.json').version") — $(build)"
   for env in development production; do
+    fresh_build_for "$env"
     scenarios "the scenarios" "$env" HARNESS_VARIANT="react-$version"
   done
 }
@@ -160,6 +171,7 @@ pg() {
   export DATABASE_URL="postgres:///postgres?host=$PG_DIR&port=5498&pool=10"
   table "PostgreSQL $(pg_ctl --version | awk '{print $3}') — e2e/postgres.spec.mjs, suspense_timeout 5 s"
   for env in development production; do
+    fresh_build_for "$env"
     scenarios "PostgreSQL" "$env" HARNESS_DB=postgres HARNESS_TIMEOUT=5
     scenarios "PostgreSQL, async query executor" "$env" HARNESS_DB=postgres HARNESS_TIMEOUT=5 HARNESS_ASYNC=1
   done
@@ -181,6 +193,7 @@ other_i18n() {
   bundle install --quiet
   table "i18n $version — e2e/middleware.spec.mjs"
   for env in development production; do
+    fresh_build_for "$env"
     echo "== i18n $version, $env"
     HARNESS_VARIANT="i18n-$version" RAILS_ENV=$env npx playwright test middleware.spec.mjs 2>&1 | tee tmp/playwright.log
     row "middleware scopes" "$env" tmp/playwright.log
@@ -206,6 +219,7 @@ other_rack() {
   bundle install --quiet
   table "Rack $(bundle exec ruby -e 'require "rack"; print Rack.release') — e2e/deferred.spec.mjs, e2e/lifecycle.spec.mjs"
   for env in development production; do
+    fresh_build_for "$env"
     echo "== Rack $version, $env"
     HARNESS_VARIANT="rack-$version" RAILS_ENV=$env npx playwright test deferred.spec.mjs lifecycle.spec.mjs 2>&1 | tee tmp/playwright.log
     row "the proof and the lifecycle" "$env" tmp/playwright.log

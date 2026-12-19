@@ -98,6 +98,7 @@ RSpec.describe "a production build without a client manifest (issue #105)", :sto
                                         "scripts" => { "build" => "ruby build.rb" }))
     write("build.rb", <<~RUBY)
       require "fileutils"
+      require "json"
       ts = "app/javascript/.ruact/server-functions.ts"
       File.write("build-saw-server-functions.ts", File.exist?(ts) ? File.read(ts) : "MISSING")
       # BUILD_WRITES: where the stand-in for Vite writes the manifest, "none"
@@ -106,6 +107,22 @@ RSpec.describe "a production build without a client manifest (issue #105)", :sto
       unless out == "none"
         FileUtils.mkdir_p(File.dirname(out))
         File.write(out, ENV.fetch("BUILD_MANIFEST_BODY", "{}"))
+      end
+      # Issue #106 — BUILD_BOOTSTRAP: the files Vite's own manifest names for
+      # the bootstrap entry ("file,css,..."; by default its script only, the
+      # shape Vite 6 writes), "none" for a build that writes no Vite manifest;
+      # BUILD_SKIPS: one of them the stand-in does not write.
+      files = ENV.fetch("BUILD_BOOTSTRAP", "assets/bootstrap-abc.js")
+      unless files == "none"
+        file, *css = files.split(",")
+        entry = { "file" => file, "isEntry" => true }
+        entry["css"] = css unless css.empty?
+        FileUtils.mkdir_p("public/assets/.vite")
+        File.write("public/assets/.vite/manifest.json", JSON.generate("virtual:ruact/bootstrap" => entry))
+        (files.split(",") - [ENV["BUILD_SKIPS"]]).each do |asset|
+          FileUtils.mkdir_p(File.dirname("public/assets/\#{asset}"))
+          File.write("public/assets/\#{asset}", "")
+        end
       end
     RUBY
     # MANIFEST_PATH: the app configures `Ruact.config.manifest_path`.
@@ -323,6 +340,60 @@ RSpec.describe "a production build without a client manifest (issue #105)", :sto
         expect(status).not_to be_success
         expect(err).to include("[ruact] error:").and include("could not be loaded")
         expect(File).not_to exist(File.join(app_root, "precompile-ran"))
+      end
+    end
+
+    # Issue #106 (BUG-05) — a build that exits 0 must also have written every
+    # file of the bootstrap entry Vite's manifest names.
+    context "when the build writes the bootstrap entry's files" do
+      let(:extra_env) { { "BUILD_BOOTSTRAP" => "assets/bootstrap-abc.js,assets/bootstrap-def.css" } }
+
+      it "succeeds" do
+        expect_success(rake("production", "assets:precompile"))
+
+        expect(File).to exist(File.join(app_root, "precompile-ran"))
+      end
+    end
+
+    context "when the build exits 0 without one file of the bootstrap entry" do
+      let(:extra_env) do
+        { "BUILD_BOOTSTRAP" => "assets/bootstrap-abc.js,assets/bootstrap-def.css",
+          "BUILD_SKIPS" => "assets/bootstrap-def.css" }
+      end
+
+      it "fails naming the missing file, before the pipeline runs", :aggregate_failures do
+        _out, err, status = rake("production", "assets:precompile")
+
+        expect(status).not_to be_success
+        expect(err).to include("[ruact] error:").and include("public/assets/assets/bootstrap-def.css")
+        expect(err).not_to include("bootstrap-abc.js")
+        expect(File).not_to exist(File.join(app_root, "precompile-ran"))
+      end
+
+      it "fails the standalone ruact:build too" do
+        _out, err, status = rake("production", "ruact:build")
+
+        expect([status.success?, err]).to match([false, a_string_including("public/assets/assets/bootstrap-def.css")])
+      end
+    end
+
+    # Review round 1 (decision) — after `npm run build` exits 0, ruact:build
+    # requires Vite's manifest with the bootstrap entry.
+    context "when the build exits 0 without Vite's manifest" do
+      let(:extra_env) { { "BUILD_BOOTSTRAP" => "none" } }
+
+      it "fails naming it, before the pipeline runs", :aggregate_failures do
+        _out, err, status = rake("production", "assets:precompile")
+
+        expect(status).not_to be_success
+        expect(err).to include("[ruact] error:").and include("public/assets/.vite/manifest.json")
+        expect(File).not_to exist(File.join(app_root, "precompile-ran"))
+      end
+
+      it "fails the standalone ruact:build too" do
+        _out, err, status = rake("production", "ruact:build")
+
+        expect([status.success?, err]).to match([false, a_string_including("public/assets/.vite/manifest.json")])
       end
     end
 

@@ -1,5 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
+import { threadId } from "node:worker_threads";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { installServerFunctionsHooks } from "./server-functions-codegen.mjs";
@@ -103,11 +105,24 @@ export default function ruact(options = {}) {
   } = options;
 
   let root;
+  let isBuild = false;
   let manifest = {};
+  // Issue #106 — a production build publishes its manifest from ruact's
+  // `writeBundle`, once the build's last output is on disk. Per build, reset
+  // in `buildStart`: `pending` is the manifest `generateBundle` made and not
+  // yet published (null otherwise), `outputs` how many outputs Vite writes,
+  // `current` the outputs this build started rendering, `written` how many of
+  // them reached ruact's `writeBundle`.
+  let pending = null;
+  let outputs = 1;
+  let current = new WeakSet();
+  let written = 0;
+  let buildOptions;
+  let logger;
   let flightClient; // { source: "app" | "vendored", version, mode }
   let ruactVersion = null;
 
-  return installServerFunctionsHooks({
+  const plugin = installServerFunctionsHooks({
     name: "vite-plugin-ruact",
 
     // Story 18-1 — the runtime (and React's Flight client vendored with it) is
@@ -119,6 +134,9 @@ export default function ruact(options = {}) {
 
     configResolved(config) {
       root = config.root;
+      isBuild = config.command === "build";
+      if (isBuild) buildOptions = config.build;
+      logger = config.logger;
       flightClient = resolveFlightClient(root, config.isProduction ? "production" : "development");
       // Dev server and build alike, so a build log shows it too.
       config.logger?.info?.(`[ruact] Flight client: ${describeFlightClient(flightClient)}`);
@@ -153,14 +171,39 @@ export default function ruact(options = {}) {
       return null;
     },
 
-    // During dev: build the manifest from source files
+    // The manifest from the source files, for the registry. The dev server
+    // writes it now. A build does not (issue #106): the file it would write
+    // names components whose output does not exist yet, with their absolute
+    // source paths, and a build that then fails would leave it behind for the
+    // doctor and the server to take as built. The build publishes in
+    // `writeBundle`. Every build starts afresh, also a watch rebuild or
+    // another build reusing this plugin: a manifest an earlier build made and
+    // did not publish is dropped here.
     buildStart() {
       manifest = buildManifest(path.resolve(root, componentsDir));
-      writeManifest(path.resolve(root, manifestOutput), withBuild(manifest, ruactVersion));
+      pending = null;
+      outputs = expectedOutputs(this?.environment?.config?.build ?? buildOptions);
+      current = new WeakSet();
+      written = 0;
+      if (!isBuild) writeManifest(path.resolve(root, manifestOutput), withBuild(manifest, ruactVersion));
     },
 
-    // During build: update with hashed chunk URLs from the bundle
-    generateBundle(_options, bundle) {
+    // Issue #106 — the outputs of this build. Rollup normalizes each output's
+    // options into a new object per build and passes that same object to
+    // `renderStart`, `generateBundle` and `writeBundle` of that output. In
+    // `vite build --watch`, Rollup writes a build's outputs in parallel and
+    // reports the build failed at the first one that fails, without waiting for
+    // the others; one of those can reach `generateBundle` or `writeBundle` while
+    // the next build runs. Only an output this build started counts toward its
+    // publication. `renderStart` runs as soon as the output starts, before any
+    // other hook of that output can hold it.
+    renderStart(outputOptions) {
+      current.add(outputOptions);
+    },
+
+    // During build: update with hashed chunk URLs from the bundle. Runs before
+    // Vite writes any file, so the result waits in `pending`.
+    generateBundle(outputOptions, bundle) {
       const updated = {};
 
       for (const [chunkFileName, chunk] of Object.entries(bundle)) {
@@ -208,14 +251,68 @@ export default function ruact(options = {}) {
         );
       }
 
-      // Merge: keep entries that didn't get a hashed URL (dev mode)
-      const final = { ...manifest, ...updated };
-      // Strip internal _sourceFile field
-      for (const entry of Object.values(final)) {
-        delete entry._sourceFile;
+      // Merge: keep entries that didn't get a hashed URL (dev mode), without
+      // the internal _sourceFile field — an absolute path of the build machine.
+      const final = {};
+      for (const [name, entry] of Object.entries({ ...manifest, ...updated })) {
+        const { _sourceFile, ...rest } = entry;
+        final[name] = rest;
       }
+      // An output of an earlier build (see `renderStart`) leaves this build's
+      // manifest alone.
+      if (current.has(outputOptions)) pending = withBuild(final, ruactVersion);
+    },
 
-      writeManifest(path.resolve(root, manifestOutput), withBuild(final, ruactVersion));
+    // Issue #106 — publish the build's manifest once its last output is on
+    // disk. `post` + `sequential`: this runs after every other `writeBundle`
+    // sorted before it has finished (plain and `pre` hooks of every plugin,
+    // `post` hooks of plugins earlier in the list), and not at all when one of
+    // them failed or the output failed to render. So the manifest is published
+    // only when `generateBundle` made one (a module that does not resolve stops
+    // the build before) and every output Vite builds reached this hook. With
+    // several outputs, each `generateBundle` replaces `pending`; the last
+    // output's is published (in the shipped model components are inlined and
+    // named by source path, so the outputs agree). Renamed into place, so a
+    // reader never sees a half-written file; a failure to write it fails the
+    // build, watch rebuilds included. A failed build leaves the last
+    // successful build's manifest where it was (or none); it is never deleted.
+    // Each output of this build counts once; an output of an earlier build
+    // that arrives late (see `renderStart`) does not count.
+    //
+    // Accepted limit: a `writeBundle` sorted after this one (a `post` hook of
+    // a plugin later in the list) or any `closeBundle` runs once the manifest
+    // is published. When it fails, the build still fails, and the manifest
+    // names files already on disk — the same exposure as Vite's own
+    // `.vite/manifest.json`. When `outputs` counts more outputs than Vite
+    // writes, nothing is published and the build's checks fail closed. When
+    // it counts fewer, the manifest is published before the last output is
+    // written: a plugin whose Rollup `options` hook removes entries from
+    // `rollupOptions.output` after Vite has read them makes Vite write more
+    // outputs than this count. Builds that run at the same time on one
+    // ruact() instance share this per-build state, as they share `manifest`.
+    writeBundle: {
+      order: "post",
+      sequential: true,
+      handler(outputOptions) {
+        if (!current.delete(outputOptions)) return;
+        written += 1;
+        if (!isBuild || !pending || written !== outputs) return;
+        const published = pending;
+        pending = null;
+        writeManifestAtomically(path.resolve(root, manifestOutput), published);
+      },
+    },
+
+    // Issue #106 — Vite closes the bundle after a failed build too. A build
+    // that made a manifest and did not publish it says so once; the manifest
+    // is dropped, and the previous one (if any) stays in place.
+    closeBundle() {
+      if (!pending) return;
+      pending = null;
+      logger?.warn?.(
+        `[ruact] the client manifest was not published: ${written} of the ${outputs} expected outputs ` +
+          `were written. ${manifestOutput} is left as the last successful build wrote it (or absent).`,
+      );
     },
 
     // Dev server: watch components dir and rebuild manifest on change. Story
@@ -260,6 +357,17 @@ export default function ruact(options = {}) {
       server.watcher.on("unlink", rebuild);
     },
   }, options);
+  return plugin;
+}
+
+// Issue #106 — how many outputs Vite writes for this build, as Vite derives
+// them from the build options: one per `rollupOptions.output` entry when it is
+// an array, else one per library format (two by default), else one.
+function expectedOutputs(build) {
+  const output = build?.rollupOptions?.output;
+  if (Array.isArray(output)) return output.length;
+  if (build?.lib) return build.lib.formats?.length ?? 2;
+  return 1;
 }
 
 export function buildManifest(componentsDir) {
@@ -624,6 +732,21 @@ function warnSkip(file) {
 function writeManifest(outputPath, manifest) {
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
   fs.writeFileSync(outputPath, JSON.stringify(manifest, null, 2));
+}
+
+// Issue #106 — the build's manifest goes through a temporary file in the same
+// directory and a rename, which replaces the old file in one step.
+function writeManifestAtomically(outputPath, manifest) {
+  fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+  // Unique per writer: worker threads share the pid, builds share the thread.
+  const temporary = `${outputPath}.${process.pid}.${threadId}.${randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(temporary, JSON.stringify(manifest, null, 2));
+    fs.renameSync(temporary, outputPath);
+  } catch (error) {
+    fs.rmSync(temporary, { force: true });
+    throw error;
+  }
 }
 
 function walkDir(dir) {
