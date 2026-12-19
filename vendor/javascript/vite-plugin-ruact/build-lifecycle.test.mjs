@@ -1,7 +1,8 @@
 // Issue #106 — the client manifest of a production build is published only
-// once Vite has written every output of a build that succeeded. A build that
-// fails (a module that does not resolve, the id-match guard, a later plugin)
-// leaves the manifest of the last successful build where it was, or none.
+// once Vite has written every output of the build. A build that fails (a
+// module that does not resolve, the id-match guard, an output that fails to
+// render or to be written) leaves the manifest of the last successful build
+// where it was, or none.
 //
 // Real `vite build` runs through the plugin, on one fixture: an entry that
 // imports the auto-registry and a generated module that may be missing, the
@@ -47,26 +48,33 @@ const component = (name) => `"use client";\nexport function ${name}() { return $
 const MODULE = "app/javascript/.ruact/server-functions.js";
 const MANIFEST = "public/react-client-manifest.json";
 const VITE_MANIFEST = "public/assets/.vite/manifest.json";
+const ENTRY = "app/javascript/entry.js";
 
 const exists = (rel) => fs.existsSync(path.join(dir, rel));
 const read = (rel) => fs.readFileSync(path.join(dir, rel), "utf8");
+const writeModule = () => write(MODULE, "export const createPost = () => 'createPost';\n");
 
 // The build the generated vite.config runs, reduced to what the lifecycle
-// needs: output under public/assets, Vite's own manifest on.
-function viteBuild(extraPlugins = [], options = {}, output = undefined) {
+// needs: output under public/assets, Vite's own manifest on. `before` and
+// `after` are plugins placed before and after ruact's; `plugin` lets a test
+// reuse one ruact() instance across builds.
+function viteBuild({ before = [], after = [], plugin = ruact(), output, lib, watch, logger } = {}) {
   return build({
     root: dir,
     configFile: false,
     logLevel: "silent",
+    customLogger: logger,
     publicDir: false,
-    plugins: [ruact(options), ...extraPlugins],
+    plugins: [...before, plugin, ...after],
     build: {
       outDir: "public/assets",
       emptyOutDir: true,
       manifest: true,
       minify: false,
+      lib,
+      watch,
       rollupOptions: {
-        input: path.join(dir, "app/javascript/entry.js"),
+        input: lib ? undefined : path.join(dir, ENTRY),
         preserveEntrySignatures: "strict",
         output,
       },
@@ -77,6 +85,41 @@ function viteBuild(extraPlugins = [], options = {}, output = undefined) {
 // Two outputs of one build, told apart by their entry file names.
 const TWO_OUTPUTS = [{ entryFileNames: "a-[name].js" }, { entryFileNames: "b-[name].js" }];
 const isSecondOutput = (outputOptions) => String(outputOptions.entryFileNames).startsWith("b-");
+
+// A plugin sorted before ruact's `writeBundle` (`post`, before it in the
+// list) that records, for each output, whether the manifest was there.
+function manifestSpy(shape = { sequential: true }, wait = 0) {
+  const seen = [];
+  return {
+    seen,
+    plugin: {
+      name: "manifest-spy",
+      writeBundle: {
+        order: "post",
+        ...shape,
+        async handler(outputOptions) {
+          if (wait) await delay(wait);
+          seen.push({ format: outputOptions.format, manifest: exists(MANIFEST) });
+        },
+      },
+    },
+  };
+}
+
+// A logger Vite uses as is; keeps the warnings.
+function captureLogger() {
+  const warnings = [];
+  const keep = (message) => warnings.push(String(message));
+  return {
+    warnings,
+    logger: { info() {}, warn: keep, warnOnce: keep, error() {}, clearScreen() {}, hasErrorLogged: () => false, hasWarned: false },
+  };
+}
+const notPublished = (warnings) => warnings.filter((message) => /client manifest was not published/.test(message));
+
+// Renames that put a manifest in place.
+const publications = () =>
+  fs.renameSync.mock.calls.filter(([, to]) => String(to) === path.join(dir, MANIFEST)).length;
 
 // No absolute path of the build machine: no `_sourceFile`, and the app's
 // directory appears nowhere (a component `id` is source-relative, `/X.js`).
@@ -95,7 +138,7 @@ describe("a production build's client manifest (issue #106)", () => {
 
   it("the retry, once the module exists, publishes a manifest without build-machine paths", async () => {
     await expect(viteBuild()).rejects.toThrow();
-    write(MODULE, "export const createPost = () => 'createPost';\n");
+    writeModule();
 
     await viteBuild();
 
@@ -110,7 +153,7 @@ describe("a production build's client manifest (issue #106)", () => {
   }, 30000);
 
   it("an interrupted rebuild leaves the last successful build's manifest and assets as they were", async () => {
-    write(MODULE, "export const createPost = () => 'createPost';\n");
+    writeModule();
     await viteBuild();
     const published = read(MANIFEST);
     const assets = fs.readdirSync(path.join(dir, "public/assets/assets")).sort();
@@ -126,7 +169,7 @@ describe("a production build's client manifest (issue #106)", () => {
   }, 60000);
 
   it("is published only after Vite has written every output", async () => {
-    write(MODULE, "export const createPost = () => 'createPost';\n");
+    writeModule();
     const seen = {};
     const spy = {
       name: "spy",
@@ -145,7 +188,7 @@ describe("a production build's client manifest (issue #106)", () => {
       },
     };
 
-    await viteBuild([spy]);
+    await viteBuild({ after: [spy] });
 
     expect(seen).toEqual({
       buildEnd: false,
@@ -161,21 +204,21 @@ describe("a production build's client manifest (issue #106)", () => {
   }, 30000);
 
   it("a build whose output fails to be written publishes nothing", async () => {
-    write(MODULE, "export const createPost = () => 'createPost';\n");
+    writeModule();
     const failing = {
       name: "fails-after-writing",
       writeBundle() {
-        throw new Error("a later plugin failed");
+        throw new Error("a plugin failed after writing");
       },
     };
 
-    await expect(viteBuild([failing])).rejects.toThrow(/a later plugin failed/);
+    await expect(viteBuild({ after: [failing] })).rejects.toThrow(/a plugin failed after writing/);
 
     expect(exists(MANIFEST)).toBe(false);
   }, 30000);
 
   it("a build the id-match guard stops leaves the previous manifest untouched", async () => {
-    write(MODULE, "export const createPost = () => 'createPost';\n");
+    writeModule();
     await viteBuild();
     const published = read(MANIFEST);
 
@@ -193,7 +236,7 @@ describe("a production build's client manifest (issue #106)", () => {
         minify: false,
         rollupOptions: {
           input: {
-            entry: path.join(dir, "app/javascript/entry.js"),
+            entry: path.join(dir, ENTRY),
             LikeButton: path.join(dir, "app/javascript/components/LikeButton.js"),
           },
           preserveEntrySignatures: "strict",
@@ -206,20 +249,89 @@ describe("a production build's client manifest (issue #106)", () => {
     expect(read(MANIFEST)).toBe(published);
   }, 60000);
 
-  // Review round 1 — publication waits for the whole build, not for the
-  // first output's writeBundle, and not for ruact's own place among plugins.
-  describe("publication waits for the whole build", () => {
-    beforeEach(() => write(MODULE, "export const createPost = () => 'createPost';\n"));
+  // Ruact publishes from its own writeBundle, ordered `post` and
+  // `sequential`: after every writeBundle sorted before it has finished, and
+  // not at all when one of them failed.
+  describe("the order of publication among writeBundle hooks", () => {
+    beforeEach(writeModule);
 
-    it("publishes once both outputs of a two-output build are written", async () => {
-      await viteBuild([], {}, TWO_OUTPUTS);
+    it("waits for slower writeBundle hooks sorted before ruact's, sequential or parallel", async () => {
+      const sequential = manifestSpy({ sequential: true }, 50);
+      const parallel = manifestSpy({}, 50);
 
+      await viteBuild({ before: [sequential.plugin, parallel.plugin] });
+
+      expect(sequential.seen.map((each) => each.manifest)).toEqual([false]);
+      expect(parallel.seen.map((each) => each.manifest)).toEqual([false]);
+      expect(exists(MANIFEST)).toBe(true);
+    }, 30000);
+
+    const earlyFailures = {
+      "post + sequential, before ruact": { order: "post", sequential: true },
+      "post, parallel, before ruact": { order: "post" },
+      "a plain hook, after ruact in the list": {},
+    };
+    for (const [shape, hook] of Object.entries(earlyFailures)) {
+      it(`publishes nothing when a writeBundle sorted before ruact's fails after a timer (${shape})`, async () => {
+        const failing = {
+          name: "fails-before-ruact",
+          writeBundle: {
+            ...hook,
+            async handler() {
+              await delay(50);
+              throw new Error("an earlier writeBundle failed");
+            },
+          },
+        };
+        const placement = shape.includes("after ruact") ? { after: [failing] } : { before: [failing] };
+
+        await expect(viteBuild(placement)).rejects.toThrow(/an earlier writeBundle failed/);
+
+        expect(exists(MANIFEST)).toBe(false);
+      }, 30000);
+    }
+
+    // Accepted limit: a writeBundle sorted after ruact's (a `post` hook of a
+    // plugin later in the list) runs once the manifest is published. When it
+    // fails, the build fails and the manifest names files already on disk.
+    it("a writeBundle sorted after ruact's that fails leaves the new manifest, and the build fails", async () => {
+      const late = {
+        name: "late",
+        writeBundle: {
+          order: "post",
+          sequential: true,
+          handler() {
+            throw new Error("a later plugin failed");
+          },
+        },
+      };
+
+      await expect(viteBuild({ after: [late] })).rejects.toThrow(/a later plugin failed/);
+
+      expect(exists(MANIFEST)).toBe(true);
+      for (const entry of Object.values(JSON.parse(read(VITE_MANIFEST)))) {
+        expect(exists(path.join("public/assets", entry.file))).toBe(true);
+      }
+    }, 30000);
+  });
+
+  describe("a build with several outputs", () => {
+    beforeEach(writeModule);
+
+    it("publishes exactly once, after both outputs of a two-output build are written", async () => {
+      vi.spyOn(fs, "renameSync");
+      const spy = manifestSpy();
+
+      await viteBuild({ before: [spy.plugin], output: TWO_OUTPUTS });
+
+      expect(spy.seen.map((each) => each.manifest)).toEqual([false, false]);
+      expect(publications()).toBe(1);
       expect(exists("public/assets/a-entry.js")).toBe(true);
       expect(exists("public/assets/b-entry.js")).toBe(true);
       expectNoBuildMachinePath(read(MANIFEST));
     }, 30000);
 
-    it("publishes nothing when the second output fails after the first was written", async () => {
+    it("publishes nothing when the second output fails after ruact's generateBundle", async () => {
       const failing = {
         name: "fails-on-the-second-output",
         generateBundle(outputOptions) {
@@ -227,7 +339,7 @@ describe("a production build's client manifest (issue #106)", () => {
         },
       };
 
-      await expect(viteBuild([failing], {}, TWO_OUTPUTS)).rejects.toThrow(/the second output failed/);
+      await expect(viteBuild({ after: [failing], output: TWO_OUTPUTS })).rejects.toThrow(/the second output failed/);
 
       expect(exists("public/assets/a-entry.js")).toBe(true);
       expect(exists(MANIFEST)).toBe(false);
@@ -244,146 +356,200 @@ describe("a production build's client manifest (issue #106)", () => {
         },
       };
 
-      await expect(viteBuild([failing], {}, TWO_OUTPUTS)).rejects.toThrow(/the second output failed early/);
+      await expect(viteBuild({ after: [failing], output: TWO_OUTPUTS })).rejects.toThrow(
+        /the second output failed early/,
+      );
 
       expect(exists(MANIFEST)).toBe(false);
     }, 30000);
 
-    // A plugin after ruact whose writeBundle runs after ruact's, in every
-    // shape a hook can take: ordered last and sequential, ordered last and
-    // parallel, plain; synchronous or awaiting a timer first.
-    const lateFailures = {
-      "post + sequential, synchronous": {
-        order: "post",
-        sequential: true,
-        handler() {
-          throw new Error("a later plugin failed");
+    it("publishes nothing when the second output fails to be written", async () => {
+      const failing = {
+        name: "fails-writing-the-second-output",
+        writeBundle(outputOptions) {
+          if (isSecondOutput(outputOptions)) throw new Error("the second output failed to be written");
         },
-      },
-      "post + sequential, after a timer": {
-        order: "post",
-        sequential: true,
-        async handler() {
-          await delay(50);
-          throw new Error("a later plugin failed");
-        },
-      },
-      "post, parallel, after a timer": {
-        order: "post",
-        async handler() {
-          await delay(50);
-          throw new Error("a later plugin failed");
-        },
-      },
-      "a plain hook, after a timer": async () => {
-        await delay(50);
-        throw new Error("a later plugin failed");
-      },
-    };
-    for (const [shape, writeBundle] of Object.entries(lateFailures)) {
-      it(`publishes nothing when a later plugin's writeBundle fails (${shape})`, async () => {
-        await expect(viteBuild([{ name: "late", writeBundle }])).rejects.toThrow(/a later plugin failed/);
+      };
 
-        expect(exists(MANIFEST)).toBe(false);
+      await expect(viteBuild({ after: [failing], output: TWO_OUTPUTS })).rejects.toThrow(
+        /the second output failed to be written/,
+      );
+
+      expect(exists("public/assets/b-entry.js")).toBe(true);
+      expect(exists(MANIFEST)).toBe(false);
+    }, 30000);
+
+    // Vite builds one output per library format: two by default, else the
+    // formats given.
+    const libraries = {
+      "default formats": { formats: undefined, written: ["es", "umd"] },
+      "one format": { formats: ["es"], written: ["es"] },
+      "three formats": { formats: ["es", "cjs", "umd"], written: ["es", "cjs", "umd"] },
+    };
+    for (const [label, { formats, written }] of Object.entries(libraries)) {
+      it(`counts a library build's outputs (${label}) and publishes after the last`, async () => {
+        vi.spyOn(fs, "renameSync");
+        const spy = manifestSpy();
+        const lib = { entry: path.join(dir, ENTRY), name: "App", fileName: "app", formats };
+
+        await viteBuild({ before: [spy.plugin], lib });
+
+        expect(spy.seen).toEqual(written.map((format) => ({ format, manifest: false })));
+        expect(publications()).toBe(1);
+        expectNoBuildMachinePath(read(MANIFEST));
       }, 30000);
     }
+  });
 
-    it("publishes nothing when an output plugin's writeBundle fails after ruact's", async () => {
-      const outputPlugin = {
-        name: "output-plugin",
-        writeBundle: {
-          order: "post",
-          sequential: true,
-          handler() {
-            throw new Error("an output plugin failed");
-          },
+  // One ruact() instance reused by several builds starts each build afresh.
+  describe("a plugin instance reused across builds", () => {
+    beforeEach(writeModule);
+
+    it("a failed two-output build does not make the next build publish early", async () => {
+      const plugin = ruact();
+      const failing = {
+        name: "fails-writing-the-second-output",
+        writeBundle(outputOptions) {
+          if (isSecondOutput(outputOptions)) throw new Error("the second output failed to be written");
         },
       };
-
-      await expect(viteBuild([], {}, { plugins: [outputPlugin] })).rejects.toThrow(/an output plugin failed/);
-
+      await expect(viteBuild({ plugin, after: [failing], output: TWO_OUTPUTS })).rejects.toThrow(/failed to be written/);
       expect(exists(MANIFEST)).toBe(false);
-    }, 30000);
 
-    it("watches a plugin reused by a second build once, for that build too", async () => {
-      const late = {
-        name: "late",
-        writeBundle: {
-          order: "post",
-          sequential: true,
-          handler() {
-            throw new Error("a later plugin failed");
-          },
-        },
-      };
+      const spy = manifestSpy();
+      await viteBuild({ plugin, before: [spy.plugin], output: TWO_OUTPUTS });
 
-      await expect(viteBuild([late])).rejects.toThrow(/a later plugin failed/);
-      const wrapped = late.writeBundle.handler;
-      await expect(viteBuild([late])).rejects.toThrow(/a later plugin failed/);
-
-      expect(late.writeBundle.handler).toBe(wrapped);
-      expect(late.writeBundle).toMatchObject({ order: "post", sequential: true });
-      expect(exists(MANIFEST)).toBe(false);
-    }, 30000);
-
-    it("keeps the previous manifest when a later plugin's writeBundle fails on a rebuild", async () => {
-      await viteBuild();
-      const published = read(MANIFEST);
-      write("app/javascript/components/CommentBox.js", component("CommentBox"));
-      const late = {
-        name: "late",
-        writeBundle: {
-          order: "post",
-          sequential: true,
-          async handler() {
-            await delay(20);
-            throw new Error("a later plugin failed");
-          },
-        },
-      };
-
-      await expect(viteBuild([late])).rejects.toThrow(/a later plugin failed/);
-
-      expect(read(MANIFEST)).toBe(published);
+      expect(spy.seen.map((each) => each.manifest)).toEqual([false, false]);
+      expect(exists(MANIFEST)).toBe(true);
     }, 60000);
 
-    it("is not there while slower writeBundle and closeBundle hooks are still running", async () => {
-      const seen = {};
-      const slow = {
-        name: "slow-spy",
-        writeBundle: {
-          order: "post",
-          sequential: true,
-          async handler() {
-            await delay(50);
-            seen.writeBundle = exists(MANIFEST);
-          },
-        },
-        async closeBundle() {
-          await delay(50);
-          seen.closeBundle = exists(MANIFEST);
-        },
-      };
+    it("a successful build, then failed rebuilds, keep the published manifest; the next success replaces it", async () => {
+      const plugin = ruact();
+      await viteBuild({ plugin });
+      const published = read(MANIFEST);
 
-      await viteBuild([slow]);
-
-      expect(seen).toEqual({ writeBundle: false, closeBundle: false });
-      expect(exists(MANIFEST)).toBe(true);
-    }, 30000);
-
-    it("publishes nothing when another plugin's closeBundle fails first", async () => {
+      // The rebuild generates a manifest with CommentBox, then fails to write.
+      write("app/javascript/components/CommentBox.js", component("CommentBox"));
       const failing = {
-        name: "fails-on-close",
-        async closeBundle() {
-          await delay(50);
-          throw new Error("closing failed");
+        name: "fails-after-writing",
+        writeBundle() {
+          throw new Error("a plugin failed after writing");
+        },
+      };
+      await expect(viteBuild({ plugin, after: [failing] })).rejects.toThrow(/failed after writing/);
+      expect(read(MANIFEST)).toBe(published);
+
+      // A rebuild that stops before generating anything publishes nothing,
+      // not the manifest the failed rebuild generated.
+      fs.rmSync(path.join(dir, MODULE));
+      await expect(viteBuild({ plugin })).rejects.toThrow(/server-functions/);
+      expect(read(MANIFEST)).toBe(published);
+
+      writeModule();
+      await viteBuild({ plugin });
+      expect(Object.keys(JSON.parse(read(MANIFEST)))).toEqual([BUILD_KEY, "CommentBox", "LikeButton"]);
+    }, 90000);
+  });
+
+  describe("a build that generated a manifest it did not publish", () => {
+    beforeEach(writeModule);
+
+    it("logs one warning saying so, with the outputs written", async () => {
+      const { warnings, logger } = captureLogger();
+      const failing = {
+        name: "fails-writing-the-second-output",
+        writeBundle(outputOptions) {
+          if (isSecondOutput(outputOptions)) throw new Error("the second output failed to be written");
         },
       };
 
-      await expect(viteBuild([failing])).rejects.toThrow(/closing failed/);
+      await expect(viteBuild({ after: [failing], output: TWO_OUTPUTS, logger })).rejects.toThrow();
 
-      expect(exists(MANIFEST)).toBe(false);
+      expect(notPublished(warnings)).toHaveLength(1);
+      expect(notPublished(warnings)[0]).toMatch(/1 of the 2 expected outputs/);
     }, 30000);
+
+    it("logs nothing about it after a successful build", async () => {
+      const { warnings, logger } = captureLogger();
+
+      await viteBuild({ logger });
+
+      expect(exists(MANIFEST)).toBe(true);
+      expect(notPublished(warnings)).toEqual([]);
+    }, 30000);
+  });
+
+  // `vite build --watch`: Rollup reports a rebuild that throws as an ERROR
+  // event, and Vite logs it as a build error.
+  describe("watch mode", () => {
+    beforeEach(writeModule);
+
+    function events(watcher) {
+      const all = [];
+      const waiters = [];
+      watcher.on("event", (event) => {
+        if (event.code === "BUNDLE_END") event.manifestAtBundleEnd = exists(MANIFEST);
+        all.push(event);
+        for (const waiter of [...waiters]) waiter();
+      });
+      // The next event with one of these codes, after `from` events.
+      const next = (codes, from) =>
+        new Promise((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error(`no ${codes.join("/")} event`)), 15000);
+          const check = () => {
+            const found = all.slice(from).find((event) => codes.includes(event.code));
+            if (!found) return;
+            clearTimeout(timer);
+            waiters.splice(waiters.indexOf(check), 1);
+            resolve(found);
+          };
+          waiters.push(check);
+          check();
+        });
+      return { all, next };
+    }
+
+    const watching = () => viteBuild({ watch: { chokidar: { usePolling: true, interval: 20 } } });
+
+    it("publishes the manifest before it reports the build done", async () => {
+      const watcher = await watching();
+      try {
+        const { next } = events(watcher);
+
+        const first = await next(["BUNDLE_END", "ERROR"], 0);
+
+        expect(first.code).toBe("BUNDLE_END");
+        expect(first.manifestAtBundleEnd).toBe(true);
+      } finally {
+        await watcher.close();
+      }
+    }, 60000);
+
+    it("reports a rebuild whose publication fails as a build error, and keeps the previous manifest", async () => {
+      const watcher = await watching();
+      try {
+        const { all, next } = events(watcher);
+        await next(["END"], 0);
+        await delay(100); // the first build's bundle closes after its BUNDLE_END
+        const published = read(MANIFEST);
+
+        const rename = fs.renameSync;
+        vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+          if (String(to) === path.join(dir, MANIFEST)) throw new Error("rename refused");
+          return rename(from, to);
+        });
+        const from = all.length;
+        await delay(200);
+        write("app/javascript/components/LikeButton.js", component("LikeButton") + "// changed\n");
+
+        const rebuild = await next(["BUNDLE_END", "ERROR"], from);
+        expect(rebuild.code).toBe("ERROR");
+        expect(rebuild.error.message).toMatch(/rename refused/);
+        expect(read(MANIFEST)).toBe(published);
+      } finally {
+        await watcher.close();
+      }
+    }, 60000);
   });
 
   // Review round 1, finding B — Vite empties its output directory before it
@@ -391,10 +557,12 @@ describe("a production build's client manifest (issue #106)", () => {
   // (outside that directory) and loses the assets it names: the production
   // checks have to require Vite's manifest and the bootstrap entry.
   it("a rebuild that fails after Vite emptied public/assets keeps the manifest and loses the assets", async () => {
-    write(MODULE, "export const createPost = () => 'createPost';\n");
+    writeModule();
     await viteBuild();
     const published = read(MANIFEST);
-    expect(exists(VITE_MANIFEST)).toBe(true);
+    const built = Object.values(JSON.parse(read(VITE_MANIFEST))).map((entry) => path.join("public/assets", entry.file));
+    expect(built.length).toBeGreaterThan(0);
+    for (const file of [VITE_MANIFEST, ...built]) expect(exists(file)).toBe(true);
 
     const failing = {
       name: "fails-in-generate-bundle",
@@ -402,17 +570,16 @@ describe("a production build's client manifest (issue #106)", () => {
         throw new Error("generateBundle failed");
       },
     };
-    await expect(viteBuild([failing])).rejects.toThrow(/generateBundle failed/);
+    await expect(viteBuild({ after: [failing] })).rejects.toThrow(/generateBundle failed/);
 
     expect(read(MANIFEST)).toBe(published);
-    expect(exists(VITE_MANIFEST)).toBe(false);
-    expect(exists("public/assets/entry.js")).toBe(false);
+    for (const file of [VITE_MANIFEST, ...built]) expect(exists(file)).toBe(false);
   }, 60000);
 
   // Review round 1, finding C2 — two builds in one process (worker threads
   // share the pid) must not write the same temporary file.
   describe("the atomic write", () => {
-    beforeEach(() => write(MODULE, "export const createPost = () => 'createPost';\n"));
+    beforeEach(writeModule);
 
     const temporaryFiles = () =>
       fs.writeFileSync.mock.calls.map(([file]) => String(file)).filter((file) => file.endsWith(".tmp"));
@@ -430,7 +597,7 @@ describe("a production build's client manifest (issue #106)", () => {
       expect(first).toContain(`.${process.pid}.`);
     }, 60000);
 
-    it("removes its temporary file when the rename fails, and publishes nothing", async () => {
+    it("removes its temporary file when the rename fails, publishes nothing, and fails the build", async () => {
       const rename = fs.renameSync;
       vi.spyOn(fs, "writeFileSync");
       vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {

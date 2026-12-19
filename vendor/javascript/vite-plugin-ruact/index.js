@@ -107,16 +107,16 @@ export default function ruact(options = {}) {
   let root;
   let isBuild = false;
   let manifest = {};
-  // Issue #106 — a production build publishes its manifest in `closeBundle`,
-  // once every output is written, and only when nothing failed. Per build:
-  // `pending` is the manifest `generateBundle` made (null until then),
-  // `outputs` how many outputs Vite writes, `written` how many reached
-  // ruact's `writeBundle`, `failed` whether a failure was seen.
+  // Issue #106 — a production build publishes its manifest from ruact's
+  // `writeBundle`, once the build's last output is on disk. Per build, reset
+  // in `buildStart`: `pending` is the manifest `generateBundle` made and not
+  // yet published (null otherwise), `outputs` how many outputs Vite writes,
+  // `written` how many reached ruact's `writeBundle`.
   let pending = null;
   let outputs = 1;
   let written = 0;
-  let failed = false;
   let buildOptions;
+  let logger;
   let flightClient; // { source: "app" | "vendored", version, mode }
   let ruactVersion = null;
 
@@ -133,15 +133,8 @@ export default function ruact(options = {}) {
     configResolved(config) {
       root = config.root;
       isBuild = config.command === "build";
-      if (isBuild) {
-        buildOptions = config.build;
-        // Issue #106 — a plugin whose `writeBundle` runs after ruact's can
-        // still fail the build; no Rollup hook reports that, so ruact watches
-        // those hooks itself.
-        observeWriteBundleFailures([...(config.plugins ?? []), ...outputPlugins(config.build)], plugin, () => {
-          failed = true;
-        });
-      }
+      if (isBuild) buildOptions = config.build;
+      logger = config.logger;
       flightClient = resolveFlightClient(root, config.isProduction ? "production" : "development");
       // Dev server and build alike, so a build log shows it too.
       config.logger?.info?.(`[ruact] Flight client: ${describeFlightClient(flightClient)}`);
@@ -181,13 +174,14 @@ export default function ruact(options = {}) {
     // names components whose output does not exist yet, with their absolute
     // source paths, and a build that then fails would leave it behind for the
     // doctor and the server to take as built. The build publishes in
-    // `closeBundle`.
+    // `writeBundle`. Every build starts afresh, also a watch rebuild or
+    // another build reusing this plugin: a manifest an earlier build made and
+    // did not publish is dropped here.
     buildStart() {
       manifest = buildManifest(path.resolve(root, componentsDir));
       pending = null;
       outputs = expectedOutputs(this?.environment?.config?.build ?? buildOptions);
       written = 0;
-      failed = false;
       if (!isBuild) writeManifest(path.resolve(root, manifestOutput), withBuild(manifest, ruactVersion));
     },
 
@@ -251,38 +245,50 @@ export default function ruact(options = {}) {
       pending = withBuild(final, ruactVersion);
     },
 
-    // Issue #106 — counts the outputs written: `post` + `sequential` run
-    // this once the output's files are on disk and every `writeBundle` sorted
-    // before it has finished, and not at all when one of them failed.
+    // Issue #106 — publish the build's manifest once its last output is on
+    // disk. `post` + `sequential`: this runs after every other `writeBundle`
+    // sorted before it has finished (plain and `pre` hooks of every plugin,
+    // `post` hooks of plugins earlier in the list), and not at all when one of
+    // them failed or the output failed to render. So the manifest is published
+    // only when `generateBundle` made one (a module that does not resolve stops
+    // the build before) and every output Vite builds reached this hook. With
+    // several outputs, each `generateBundle` replaces `pending`; the last
+    // output's is published (in the shipped model components are inlined and
+    // named by source path, so the outputs agree). Renamed into place, so a
+    // reader never sees a half-written file; a failure to write it fails the
+    // build, watch rebuilds included. A failed build leaves the last
+    // successful build's manifest where it was (or none); it is never deleted.
+    //
+    // Accepted limit: a `writeBundle` sorted after this one (a `post` hook of
+    // a plugin later in the list) or any `closeBundle` runs once the manifest
+    // is published. When it fails, the build still fails, and the manifest
+    // names files already on disk — the same exposure as Vite's own
+    // `.vite/manifest.json`. When `outputs` counts more outputs than Vite
+    // writes, nothing is published and the build's checks fail closed.
+    // Builds that run at the same time on one ruact() instance share this
+    // per-build state, as they share `manifest`.
     writeBundle: {
       order: "post",
       sequential: true,
       handler() {
         written += 1;
+        if (!isBuild || !pending || written !== outputs) return;
+        const published = pending;
+        pending = null;
+        writeManifestAtomically(path.resolve(root, manifestOutput), published);
       },
     },
 
-    // Issue #106 — publish the build's manifest at the end of the build, and
-    // only when it succeeded. Vite closes the bundle after a failed build
-    // too, so the build must have: generated the manifest (a module that does
-    // not resolve stops it before `generateBundle`), written every output (a
-    // failure while rendering or writing one, or in a hook sorted before
-    // ruact's `writeBundle`, leaves it uncounted), and no watched
-    // `writeBundle` sorted after ruact's may have failed. `post` +
-    // `sequential`: after every other `closeBundle` sorted before it, and not
-    // at all when one of them failed. Renamed into place, so a reader never
-    // sees a half-written file. A failed build leaves the last successful
-    // build's manifest where it was (or none); it is never deleted. The dev
-    // server never publishes here: it writes as it goes.
-    closeBundle: {
-      order: "post",
-      sequential: true,
-      handler() {
-        const succeeded = isBuild && pending && !failed && written === outputs;
-        const published = pending;
-        pending = null;
-        if (succeeded) writeManifestAtomically(path.resolve(root, manifestOutput), published);
-      },
+    // Issue #106 — Vite closes the bundle after a failed build too. A build
+    // that made a manifest and did not publish it says so once; the manifest
+    // is dropped, and the previous one (if any) stays in place.
+    closeBundle() {
+      if (!pending) return;
+      pending = null;
+      logger?.warn?.(
+        `[ruact] the client manifest was not published: ${written} of the ${outputs} expected outputs ` +
+          `were written. ${manifestOutput} is left as the last successful build wrote it (or absent).`,
+      );
     },
 
     // Dev server: watch components dir and rebuild manifest on change. Story
@@ -338,54 +344,6 @@ function expectedOutputs(build) {
   if (Array.isArray(output)) return output.length;
   if (build?.lib) return build.lib.formats?.length ?? 2;
   return 1;
-}
-
-// The output plugins (`rollupOptions.output.plugins`), which run their
-// `writeBundle` like any other plugin.
-function outputPlugins(build) {
-  const output = build?.rollupOptions?.output;
-  return [output ?? []].flat().flatMap((each) => [each?.plugins ?? []].flat(Infinity));
-}
-
-// Issue #106 — no Rollup hook reports a `writeBundle` that fails after
-// ruact's has run (a plugin later in the list, ordered `post`), and the build
-// then fails after ruact counted the output. So ruact wraps every other
-// plugin's `writeBundle`: the wrapper calls the hook as before, and on a
-// failure tells each ruact plugin watching it, then rethrows. It wraps a hook
-// once; a later build that reuses the plugin adds its listener to the same
-// set. A plugin object that cannot be changed (frozen) is left as it is.
-const WRITE_BUNDLE_LISTENERS = Symbol.for("vite-plugin-ruact.writeBundleFailures");
-
-function observeWriteBundleFailures(plugins, self, onFailure) {
-  for (const other of plugins) {
-    if (!other || typeof other !== "object" || other === self || !other.writeBundle) continue;
-    let listeners = other[WRITE_BUNDLE_LISTENERS];
-    if (!listeners) {
-      listeners = new Set();
-      const hook = other.writeBundle;
-      const original = typeof hook === "function" ? hook : hook.handler;
-      if (typeof original !== "function") continue;
-      const handler = async function (...args) {
-        try {
-          return await original.apply(this, args);
-        } catch (error) {
-          for (const listener of listeners) listener(error);
-          throw error;
-        }
-      };
-      try {
-        other.writeBundle = typeof hook === "function" ? handler : { ...hook, handler };
-      } catch {
-        continue; // frozen: left as it is
-      }
-      try {
-        Object.defineProperty(other, WRITE_BUNDLE_LISTENERS, { value: listeners });
-      } catch {
-        // Not extensible: a later build wraps the wrapper again.
-      }
-    }
-    listeners.add(onFailure);
-  }
 }
 
 export function buildManifest(componentsDir) {
