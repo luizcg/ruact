@@ -6,6 +6,7 @@ require "open3"
 require "rbconfig"
 require "tmpdir"
 require "fileutils"
+require "ruact/doctor"
 
 # Issue #107 — `bin/rails ruact:doctor` diagnoses a production build: it needs
 # no Vite dev server there, it reports a missing or unloadable client manifest
