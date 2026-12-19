@@ -187,7 +187,11 @@ module Ruact
     # cannot load fails here, rather than stopping the doctor. The file is read
     # once, and that one copy is checked ({ClientManifest.parse}), so a build
     # writing it meanwhile cannot mix two documents into a pass. The dev
-    # server's shape is named first, before a failure of the loader.
+    # server's shape is named first, before a failure of the loader. Every
+    # failure in production names `bin/rails ruact:build` in its message, the
+    # line the text report prints; for a build of another ruact, after a
+    # vite.config import of another installation's plugin, since a rebuild
+    # alone would build with that plugin again.
     def check_manifest
       path = manifest_path
       return missing_manifest_result(path) unless Pathname(path).exist?
@@ -205,14 +209,40 @@ module Ruact
       return [:pass, "Manifest found at #{path} (built by ruact #{built})"] unless BuildSkew.skewed?(built)
 
       by = built ? "ruact #{built}" : "a ruact that did not record its version (0.0.21 or before)"
-      [:fail, "Manifest at #{path} was built by #{by}; this app runs ruact #{Ruact::VERSION}",
-       BuildSkew.remedy(Rails.root)]
+      message = "Manifest at #{path} was built by #{by}; this app runs ruact #{Ruact::VERSION}"
+      [:fail, in_production(message) { skew_fix }, BuildSkew.remedy(Rails.root)]
     rescue JSON::ParserError => e
       unloadable_manifest_result(path, "is not valid JSON (#{e.message.lines.first.strip})")
     rescue Unloadable => e
       unloadable_manifest_result(path, "could not be loaded (#{e.message})")
     rescue ClientBuild::Error => e
-      [:fail, e.message, REBUILD]
+      # Vite's manifest is not JSON: in production the command replaces the
+      # generic "rebuild the assets" that `ruact:build` itself prints.
+      message = Rails.env.production? ? e.message.delete_suffix(" — rebuild the assets") : e.message
+      [:fail, in_production(message), REBUILD]
+    end
+
+    # Issue #107 — the command that rebuilds a production app's client.
+    BUILD_COMMAND = "bin/rails ruact:build"
+    private_constant :BUILD_COMMAND
+
+    # Issue #107 — a failed manifest result's message, with the fix in it in
+    # production, where the text report prints only the message: the block's
+    # sentence, or the command. Elsewhere the message stays as it was.
+    def in_production(message)
+      return message unless Rails.env.production?
+
+      "#{message} — #{block_given? ? yield : "run #{BUILD_COMMAND}"}"
+    end
+
+    # The build skew's fix in a sentence: the rebuild, after the vite.config
+    # import of another installation's plugin when there is one
+    # ({BuildSkew.remedy} says how to change it).
+    def skew_fix
+      imported = BuildSkew.foreign_plugin_import(Rails.root)
+      return "run #{BUILD_COMMAND}" unless imported
+
+      "#{imported[:config]} imports another ruact's Vite plugin: fix that import, then run #{BUILD_COMMAND}"
     end
 
     # Issue #106 — the fix for a manifest no finished production build wrote.
@@ -241,14 +271,14 @@ module Ruact
     end
 
     def missing_manifest_result(path)
-      return [:fail, "Manifest not found at #{path} — run bin/rails ruact:build", BUILD] if Rails.env.production?
+      return [:fail, in_production("Manifest not found at #{path}"), BUILD] if Rails.env.production?
 
       [:fail, "Manifest not found — run vite build", "Run vite build (or bin/dev) to generate the client manifest."]
     end
 
     def unloadable_manifest_result(path, problem)
       if Rails.env.production?
-        [:fail, "Manifest at #{path} #{problem} — run bin/rails ruact:build", REBUILD]
+        [:fail, in_production("Manifest at #{path} #{problem}"), REBUILD]
       else
         [:fail, "Manifest at #{path} #{problem}", "Rebuild it: run vite build (or bin/dev)."]
       end
@@ -261,13 +291,13 @@ module Ruact
     end
 
     def development_manifest_result(path)
-      [:fail, "Manifest at #{path} has the Vite dev server's shape (_sourceFile keys): " \
-              "no finished production build wrote it",
+      [:fail, in_production("Manifest at #{path} has the Vite dev server's shape (_sourceFile keys): " \
+                            "no finished production build wrote it"),
        REBUILD]
     end
 
     def missing_bootstrap_files_result(missing)
-      [:fail, ClientBuild.incomplete_bootstrap(missing).sub(/\A./, &:upcase), REBUILD]
+      [:fail, in_production(ClientBuild.incomplete_bootstrap(missing).sub(/\A./, &:upcase)), REBUILD]
     end
 
     # Issue #107 — a production app serves its compiled build and never uses

@@ -15,9 +15,11 @@ namespace :ruact do
 
   # Issue #107 — whether the command runs `ruact:doctor` itself: one of the
   # tasks Rake was given (`bin/rails ruact:doctor -- --json` gives
-  # `ruact:doctor` alone; `--` and `--json` are not tasks).
+  # `ruact:doctor` alone; `--` and `--json` are not tasks). Compared without
+  # its `[args]`, and without a leading `rake:` (the root scope), which Rake's
+  # task lookup strips: `rake rake:ruact:doctor` runs the doctor too.
   doctor_command = lambda do
-    Rake.application.top_level_tasks.any? { |name| name[/[^\[]+/] == "ruact:doctor" }
+    Rake.application.top_level_tasks.any? { |name| name[/[^\[]+/].to_s.delete_prefix("rake:") == "ruact:doctor" }
   end
 
   # Issue #107 — runs before `:environment` boots the app. The doctor reports

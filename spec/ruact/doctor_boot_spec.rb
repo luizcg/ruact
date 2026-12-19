@@ -116,8 +116,8 @@ RSpec.describe "ruact:doctor on a booted app (issue #107)", :story_21_107 do
   def doctor_text(env) = rake(env, "ruact:doctor")
 
   # Standard output must parse as JSON on its own.
-  def doctor_json(env)
-    out, err, status = rake(env, "ruact:doctor", "--", "--json")
+  def doctor_json(env, task = "ruact:doctor")
+    out, err, status = rake(env, task, "--", "--json")
     report = begin
       JSON.parse(out)
     rescue JSON::ParserError => e
@@ -301,6 +301,55 @@ RSpec.describe "ruact:doctor on a booted app (issue #107)", :story_21_107 do
           )
         end
       end
+    end
+
+    # Issue #107 — a manifest in the Vite dev server's shape (#106): the text
+    # report prints only the message, so the message names the build command,
+    # also when the server's loader would reject the manifest too.
+    {
+      "a manifest in the dev server's shape" => {},
+      "a manifest in the dev server's shape the loader also rejects" => { "Broken" => nil }
+    }.each do |name, extra|
+      context "with #{name}" do
+        before do
+          dev_entry = { "id" => "/LikeButton.jsx", "name" => "LikeButton", "chunks" => [],
+                        "_sourceFile" => "/app/LikeButton.jsx" }
+          File.write(manifest, JSON.generate({ "__ruact__" => { "version" => Ruact::VERSION } }
+                                               .merge(extra, "LikeButton" => dev_entry)))
+        end
+
+        it "names the dev server's shape and bin/rails ruact:build on one line, in text", :aggregate_failures do
+          out, err, status = doctor_text("production")
+
+          expect(status.exitstatus).to eq(1), "#{out}\n#{err}"
+          line = out.lines.find { |each| each.start_with?("✗ Manifest") }
+          expect(line).to include("has the Vite dev server's shape (_sourceFile keys)", "bin/rails ruact:build")
+          expect(err).not_to include("aborted")
+        end
+
+        it "names them in the JSON document and exits 1", :aggregate_failures do
+          report, _err, status = doctor_json("production")
+
+          expect(status.exitstatus).to eq(1)
+          expect(check(report, "manifest")).to include(
+            "status" => "fail",
+            "message" => a_string_including("_sourceFile", "— run bin/rails ruact:build"),
+            "remediation" => a_string_including("bin/rails ruact:build")
+          )
+        end
+      end
+    end
+
+    # Issue #107 — Rake runs `rake:ruact:doctor` as `ruact:doctor`, so the
+    # doctor's boot and its JSON stream are the same under that name.
+    it "runs as rake:ruact:doctor with only the JSON document on standard output", :aggregate_failures do
+      FileUtils.rm_f(manifest)
+      report, err, status = doctor_json("production", "rake:ruact:doctor")
+
+      expect(status.exitstatus).to eq(1)
+      expect(check(report, "manifest")).to include("status" => "fail",
+                                                   "message" => a_string_including("— run bin/rails ruact:build"))
+      expect(err).not_to include("aborted")
     end
 
     # BUG-06 — only the doctor's own boot tolerates it.

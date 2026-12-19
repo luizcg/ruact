@@ -261,6 +261,97 @@ RSpec.describe Ruact::Doctor do
         end
       end
 
+      # Issue #107 — the text report prints only each check's message, so in
+      # production every failed manifest result names the build command
+      # there, not only in the JSON remediation.
+      context "with every way the manifest check fails in production" do
+        before { Rails.env = ActiveSupport::StringInquirer.new("production") }
+
+        # Each way it fails: what to write (the client manifest, Vite's
+        # manifest, the bootstrap script) for {#write_build}.
+        def self.failures
+          dev_entry = { "id" => "/LikeButton.jsx", "name" => "LikeButton", "chunks" => [],
+                        "_sourceFile" => "/app/LikeButton.jsx" }
+          this_ruact = JSON.generate("__ruact__" => { "version" => Ruact::VERSION })
+          with = ->(entries) { JSON.generate(JSON.parse(this_ruact).merge(entries)) }
+          bootstrap = { "file" => "assets/bootstrap-abc.js" }
+          {
+            "no manifest" => {},
+            "a manifest that is not JSON" => { manifest: "{ not json" },
+            "JSON that is not a manifest" => { manifest: "[]" },
+            "an entry the loader rejects" => { manifest: with.call("Broken" => nil) },
+            "the dev server's shape" => { manifest: with.call("LikeButton" => dev_entry) },
+            "the dev server's shape the loader also rejects" =>
+              { manifest: with.call("Broken" => nil, "LikeButton" => dev_entry) },
+            "no Vite manifest" => { manifest: this_ruact, vite: nil },
+            "a Vite manifest that is not JSON" => { manifest: this_ruact, vite: "{" },
+            "no bootstrap entry in Vite's manifest" =>
+              { manifest: this_ruact, vite: JSON.generate("other.js" => { "file" => "assets/o.js" }) },
+            "a missing bootstrap script" =>
+              { manifest: this_ruact, vite: JSON.generate(Ruact.bootstrap_virtual_id => bootstrap) },
+            "a build of another ruact" =>
+              { manifest: JSON.generate("__ruact__" => { "version" => "0.0.19" }), script: true },
+            "a build that recorded no version" => { manifest: "{}", script: true }
+          }
+        end
+
+        def build_for(name) = self.class.failures.fetch(name)
+
+        def write_build(manifest: nil, vite: :complete, script: false)
+          make_manifest(manifest) if manifest
+          vite = JSON.generate(Ruact.bootstrap_virtual_id => { "file" => "assets/bootstrap-abc.js" }) if
+            vite == :complete || script
+          dir = tmpdir.join("public", "assets", ".vite")
+          FileUtils.mkdir_p(dir)
+          vite ? File.write(dir.join("manifest.json"), vite) : FileUtils.rm_f(dir.join("manifest.json"))
+          return unless script
+
+          FileUtils.mkdir_p(tmpdir.join("public", "assets", "assets"))
+          File.write(tmpdir.join("public", "assets", "assets", "bootstrap-abc.js"), "")
+        end
+
+        failures.each_key do |name|
+          it "names bin/rails ruact:build in the message on #{name}", :aggregate_failures do
+            write_build(**build_for(name))
+            status, message, remediation = doctor.send(:check_manifest)
+
+            expect(status).to eq(:fail)
+            expect(message).to end_with("— run bin/rails ruact:build")
+            expect(remediation).not_to be_nil
+          end
+        end
+
+        it "keeps the dev server's diagnosis in front of the command" do
+          write_build(**build_for("the dev server's shape the loader also rejects"))
+
+          expect(doctor.send(:check_manifest)[1])
+            .to eq("Manifest at #{path} has the Vite dev server's shape (_sourceFile keys): " \
+                   "no finished production build wrote it — run bin/rails ruact:build")
+        end
+
+        it "replaces the generic fix of a Vite manifest that is not JSON with the command", :aggregate_failures do
+          write_build(**build_for("a Vite manifest that is not JSON"))
+          message = doctor.send(:check_manifest)[1]
+
+          expect(message).to start_with("public/assets/.vite/manifest.json is not valid JSON (")
+          expect(message).not_to include("rebuild the assets")
+        end
+
+        # The build skew's fix (Story 19-3) starts at vite.config when it
+        # imports another installation's plugin: a rebuild alone would build
+        # with that plugin again.
+        it "names the vite.config import of another ruact's plugin before the command", :aggregate_failures do
+          write_build(manifest: "{}", script: true)
+          File.write(tmpdir.join("vite.config.js"),
+                     "import ruact from '/gems/ruact-0.0.6/vendor/javascript/vite-plugin-ruact/index.js';\n")
+          _, message, remediation = doctor.send(:check_manifest)
+
+          expect(message).to end_with("— vite.config.js imports another ruact's Vite plugin: " \
+                                      "fix that import, then run bin/rails ruact:build")
+          expect(remediation).to include("run `rails generate ruact:install`")
+        end
+      end
+
       %w[development test].each do |env|
         context "when it runs in #{env}" do
           before { Rails.env = ActiveSupport::StringInquirer.new(env) }
@@ -279,6 +370,18 @@ RSpec.describe Ruact::Doctor do
             expect(status).to eq(:fail)
             expect(message).to start_with("Manifest at #{path} could not be loaded (NoMethodError")
             expect(remediation).to include("vite build")
+          end
+
+          # The production build command is production's fix: elsewhere the
+          # messages of the build skew and of Vite's manifest stay as they were.
+          it "keeps the other messages without the production build command", :aggregate_failures do
+            make_manifest("{}")
+            expect(doctor.send(:check_manifest)[1]).to end_with("this app runs ruact #{Ruact::VERSION}")
+
+            make_manifest
+            FileUtils.mkdir_p(tmpdir.join("public", "assets", ".vite"))
+            File.write(tmpdir.join("public", "assets", ".vite", "manifest.json"), "{")
+            expect(doctor.send(:check_manifest)[1]).to end_with("— rebuild the assets")
           end
         end
       end

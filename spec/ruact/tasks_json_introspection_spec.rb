@@ -137,6 +137,29 @@ module Ruact
         expect(Ruact.doctor_mode?).to be(true)
       end
 
+      # Issue #107 — Rake's task lookup strips a leading `rake:` (the root
+      # scope), so `rake rake:ruact:doctor -- --json` runs the doctor too.
+      %w[rake:ruact:doctor rake:ruact:doctor[x]].each do |name|
+        it "takes effect when the command names the doctor as #{name}", :aggregate_failures do
+          allow(Rake.application).to receive(:top_level_tasks).and_return([name])
+
+          invoke!("ruact:doctor_mode")
+
+          expect(Ruact.doctor_mode?).to be(true)
+          expect(Ruact::Doctor).to have_received(:divert_stdout!)
+        end
+      end
+
+      it "does nothing for a task whose name only ends like the doctor's", :aggregate_failures do
+        Rake.application.define_task(Rake::Task, "app:ruact:doctor")
+        allow(Rake.application).to receive(:top_level_tasks).and_return(%w[app:ruact:doctor rake:ruact:doctor_mode])
+
+        invoke!("ruact:doctor_mode")
+
+        expect(Ruact.doctor_mode?).to be(false)
+        expect(Ruact::Doctor).not_to have_received(:divert_stdout!)
+      end
+
       it "writes the JSON document to the stream it kept, and nothing else to $stdout", :aggregate_failures do
         report = { "schema_version" => 0, "status" => "pass", "checks" => [] }
         allow(Ruact::Doctor).to receive(:new).and_return(instance_double(Ruact::Doctor, as_json: report))
