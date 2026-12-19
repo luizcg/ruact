@@ -239,6 +239,36 @@ RSpec.describe Ruact::Doctor do
         expect(message).to include("the file of the virtual:ruact/bootstrap entry in public/assets/.vite/manifest.json")
       end
 
+      # An entry that is there but is not an object fails like an entry without
+      # a `file`, in development too; an absent entry passes there (no build).
+      context "when it runs in development" do
+        around do |example|
+          original = Rails.env.to_s
+          Rails.env = ActiveSupport::StringInquirer.new("development")
+          example.run
+        ensure
+          Rails.env = ActiveSupport::StringInquirer.new(original)
+        end
+
+        it "fails naming the entry's script when the entry is not an object", :aggregate_failures do
+          write_vite_manifest("assets/bootstrap.js")
+
+          status, message, remediation = doctor.send(:check_manifest)
+          expect(status).to eq(:fail)
+          expect(message)
+            .to include("the file of the virtual:ruact/bootstrap entry in public/assets/.vite/manifest.json")
+          expect(remediation).to include("bin/rails ruact:build")
+        end
+
+        it "passes when Vite's manifest has no bootstrap entry" do
+          dir = tmpdir.join("public", "assets", ".vite")
+          FileUtils.mkdir_p(dir)
+          File.write(dir.join("manifest.json"), JSON.generate("other.js" => { "file" => "assets/other.js" }))
+
+          expect(doctor.send(:check_manifest).first).to eq(:pass)
+        end
+      end
+
       # Review round 1 (decision) — in production the doctor requires the
       # build: Vite's manifest, the bootstrap entry in it, and its files.
       context "when it runs in production" do

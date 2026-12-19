@@ -111,9 +111,11 @@ export default function ruact(options = {}) {
   // `writeBundle`, once the build's last output is on disk. Per build, reset
   // in `buildStart`: `pending` is the manifest `generateBundle` made and not
   // yet published (null otherwise), `outputs` how many outputs Vite writes,
-  // `written` how many reached ruact's `writeBundle`.
+  // `current` the outputs this build started rendering, `written` how many of
+  // them reached ruact's `writeBundle`.
   let pending = null;
   let outputs = 1;
+  let current = new WeakSet();
   let written = 0;
   let buildOptions;
   let logger;
@@ -181,13 +183,27 @@ export default function ruact(options = {}) {
       manifest = buildManifest(path.resolve(root, componentsDir));
       pending = null;
       outputs = expectedOutputs(this?.environment?.config?.build ?? buildOptions);
+      current = new WeakSet();
       written = 0;
       if (!isBuild) writeManifest(path.resolve(root, manifestOutput), withBuild(manifest, ruactVersion));
     },
 
+    // Issue #106 — the outputs of this build. Rollup normalizes each output's
+    // options into a new object per build and passes that same object to
+    // `renderStart`, `generateBundle` and `writeBundle` of that output. In
+    // `vite build --watch`, Rollup writes a build's outputs in parallel and
+    // reports the build failed at the first one that fails, without waiting for
+    // the others; one of those can reach `generateBundle` or `writeBundle` while
+    // the next build runs. Only an output this build started counts toward its
+    // publication. `renderStart` runs as soon as the output starts, before any
+    // other hook of that output can hold it.
+    renderStart(outputOptions) {
+      current.add(outputOptions);
+    },
+
     // During build: update with hashed chunk URLs from the bundle. Runs before
     // Vite writes any file, so the result waits in `pending`.
-    generateBundle(_options, bundle) {
+    generateBundle(outputOptions, bundle) {
       const updated = {};
 
       for (const [chunkFileName, chunk] of Object.entries(bundle)) {
@@ -242,7 +258,9 @@ export default function ruact(options = {}) {
         const { _sourceFile, ...rest } = entry;
         final[name] = rest;
       }
-      pending = withBuild(final, ruactVersion);
+      // An output of an earlier build (see `renderStart`) leaves this build's
+      // manifest alone.
+      if (current.has(outputOptions)) pending = withBuild(final, ruactVersion);
     },
 
     // Issue #106 — publish the build's manifest once its last output is on
@@ -258,19 +276,25 @@ export default function ruact(options = {}) {
     // reader never sees a half-written file; a failure to write it fails the
     // build, watch rebuilds included. A failed build leaves the last
     // successful build's manifest where it was (or none); it is never deleted.
+    // Each output of this build counts once; an output of an earlier build
+    // that arrives late (see `renderStart`) does not count.
     //
     // Accepted limit: a `writeBundle` sorted after this one (a `post` hook of
     // a plugin later in the list) or any `closeBundle` runs once the manifest
     // is published. When it fails, the build still fails, and the manifest
     // names files already on disk — the same exposure as Vite's own
     // `.vite/manifest.json`. When `outputs` counts more outputs than Vite
-    // writes, nothing is published and the build's checks fail closed.
-    // Builds that run at the same time on one ruact() instance share this
-    // per-build state, as they share `manifest`.
+    // writes, nothing is published and the build's checks fail closed. When
+    // it counts fewer, the manifest is published before the last output is
+    // written: a plugin whose Rollup `options` hook removes entries from
+    // `rollupOptions.output` after Vite has read them makes Vite write more
+    // outputs than this count. Builds that run at the same time on one
+    // ruact() instance share this per-build state, as they share `manifest`.
     writeBundle: {
       order: "post",
       sequential: true,
-      handler() {
+      handler(outputOptions) {
+        if (!current.delete(outputOptions)) return;
         written += 1;
         if (!isBuild || !pending || written !== outputs) return;
         const published = pending;

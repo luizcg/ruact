@@ -550,6 +550,110 @@ describe("a production build's client manifest (issue #106)", () => {
         await watcher.close();
       }
     }, 60000);
+
+    // Rollup's watcher writes a build's outputs in parallel and reports the
+    // build failed at the first output that fails, without waiting for the
+    // others. An output of the failed build that is still running then reaches
+    // ruact while the next build runs. It must not count toward that build.
+    function gate() {
+      let resolve;
+      let reject;
+      const promise = new Promise((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    }
+
+    // Two outputs. Build 1: the second output fails in `generateBundle`; the
+    // first is held in `holdIn` (a hook of a plugin sorted before ruact's)
+    // until `held` opens. Build 2: the second output waits in `generateBundle`
+    // until `second` settles. `counted` opens once build 2's first output has
+    // passed ruact's `writeBundle`, `late` once build 1's first output has.
+    function lateOutputOfAFailedBuild(holdIn) {
+      let build = 0;
+      const buildOf = new WeakMap();
+      const held = gate();
+      const second = gate();
+      const counted = gate();
+      const late = gate();
+      const holder = {
+        name: "holds-outputs",
+        buildStart() {
+          build += 1;
+        },
+        async generateBundle(outputOptions) {
+          buildOf.set(outputOptions, build);
+          if (build === 1 && isSecondOutput(outputOptions)) throw new Error("the second output failed in build 1");
+          if (build === 1 && holdIn === "generateBundle") await held.promise;
+          if (build === 2 && isSecondOutput(outputOptions)) await second.promise;
+        },
+        async writeBundle(outputOptions) {
+          if (buildOf.get(outputOptions) === 1 && holdIn === "writeBundle") await held.promise;
+        },
+      };
+      const observer = {
+        name: "after-ruact",
+        writeBundle: {
+          order: "post",
+          sequential: true,
+          handler(outputOptions) {
+            if (buildOf.get(outputOptions) === 2 && !isSecondOutput(outputOptions)) counted.resolve();
+            if (buildOf.get(outputOptions) === 1) late.resolve();
+          },
+        },
+      };
+      return { holder, observer, held, second, counted, late };
+    }
+
+    for (const holdIn of ["writeBundle", "generateBundle"]) {
+      it(`does not count an output of an earlier failed build that reaches ruact late (held in ${holdIn})`, async () => {
+        const race = lateOutputOfAFailedBuild(holdIn);
+        const watcher = await viteBuild({
+          before: [race.holder],
+          after: [race.observer],
+          output: TWO_OUTPUTS,
+          watch: { chokidar: { usePolling: true, interval: 20 } },
+        });
+        try {
+          const { all, next } = events(watcher);
+          const first = await next(["BUNDLE_END", "ERROR"], 0);
+          expect(first.code).toBe("ERROR");
+          await next(["END"], 0);
+          expect(exists(MANIFEST)).toBe(false);
+
+          // Build 2: its first output is written and counted; its second waits.
+          const from = all.length;
+          await delay(200);
+          write("app/javascript/components/LikeButton.js", component("LikeButton") + "// changed\n");
+          await race.counted.promise;
+
+          // Build 1's first output now reaches ruact.
+          race.held.resolve();
+          await race.late.promise;
+          expect(exists(MANIFEST)).toBe(false);
+
+          // Build 2's second output fails: both builds failed, nothing published.
+          race.second.reject(new Error("the second output failed in build 2"));
+          const rebuild = await next(["BUNDLE_END", "ERROR"], from);
+          expect(rebuild.code).toBe("ERROR");
+          await next(["END"], from);
+          expect(exists(MANIFEST)).toBe(false);
+
+          // Build 3 succeeds and publishes.
+          const again = all.length;
+          await delay(200);
+          write("app/javascript/components/LikeButton.js", component("LikeButton") + "// changed again\n");
+          const third = await next(["BUNDLE_END", "ERROR"], again);
+          expect(third.code).toBe("BUNDLE_END");
+          expect(third.manifestAtBundleEnd).toBe(true);
+        } finally {
+          race.held.resolve();
+          race.second.resolve();
+          await watcher.close();
+        }
+      }, 60000);
+    }
   });
 
   // Review round 1, finding B — Vite empties its output directory before it

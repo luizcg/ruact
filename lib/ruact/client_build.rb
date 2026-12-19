@@ -131,15 +131,16 @@ module Ruact
     # Issue #106 — what the built bootstrap entry lacks: each file of it not
     # on disk (its `file` and `css`, as Vite's manifest names them under
     # `Ruact.bootstrap_virtual_id` — the ones the view helper links), or,
-    # before those, an entry without a `file`. One check, shared by
-    # `ruact:build`'s verification ({.verify_manifest!}) and the doctor's
-    # manifest check.
+    # before those, an entry without a `file` (an entry that is not an object
+    # included). One check, shared by `ruact:build`'s verification
+    # ({.verify_manifest!}) and the doctor's manifest check.
     #
     # `required` says whether a build must be there: `ruact:build` (after
     # `npm run build` exited 0) and the doctor in production require Vite's
     # manifest and the bootstrap entry in it, and name the one that is
     # missing. Without `required` (the doctor in development, where the dev
     # server serves the bootstrap itself) their absence is no build to check.
+    # An entry that is there is always checked.
     #
     # @param root [Pathname] the app root.
     # @param required [Boolean] whether Vite's manifest and the entry must exist.
@@ -147,12 +148,13 @@ module Ruact
     #   or the entry that names it.
     # @raise [Error] when Vite's manifest is not valid JSON.
     def self.missing_bootstrap_files(root, required:)
-      entry = bootstrap_entry(root)
-      if entry.is_a?(String) # what is missing instead of the entry
-        return required ? [entry] : []
+      found = bootstrap_entry(root)
+      if found.is_a?(String) # what is missing instead of the entry
+        return required ? [found] : []
       end
 
-      file = entry["file"]
+      entry = found.first
+      file = entry["file"] if entry.is_a?(Hash)
       unless file.is_a?(String) && !file.empty?
         return ["the file of the #{Ruact.bootstrap_virtual_id} entry in #{VITE_MANIFEST}"]
       end
@@ -161,15 +163,17 @@ module Ruact
       files.reject { |each| root.join(each).file? }
     end
 
-    # The bootstrap entry of Vite's manifest, or what is missing instead:
-    # Vite's manifest, or the entry in it.
+    # The bootstrap entry of Vite's manifest, whatever its value, or what is
+    # missing instead: Vite's manifest, or the entry in it. Wrapped in an
+    # array, so an entry that is a string is not taken for what is missing.
     def self.bootstrap_entry(root)
       path = vite_manifest_path(root)
       return VITE_MANIFEST unless path.file?
 
       manifest = JSON.parse(path.read)
-      entry = manifest[Ruact.bootstrap_virtual_id] if manifest.is_a?(Hash)
-      entry.is_a?(Hash) ? entry : "the #{Ruact.bootstrap_virtual_id} entry in #{VITE_MANIFEST}"
+      return [manifest[Ruact.bootstrap_virtual_id]] if manifest.is_a?(Hash) && manifest.key?(Ruact.bootstrap_virtual_id)
+
+      "the #{Ruact.bootstrap_virtual_id} entry in #{VITE_MANIFEST}"
     rescue JSON::ParserError => e
       raise Error, "#{VITE_MANIFEST} is not valid JSON (#{e.message.lines.first.to_s.strip}) — rebuild the assets"
     end

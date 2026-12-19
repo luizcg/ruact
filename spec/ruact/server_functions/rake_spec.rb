@@ -324,8 +324,11 @@ module Ruact
               expect(Ruact::ClientBuild.missing_bootstrap_files(root, required: false)).to eq([])
             end
 
-            # Review round 1, C1 — an entry without its script is incomplete.
-            [{ "isEntry" => true, "css" => [] }, { "file" => nil }, { "file" => 3 }, { "file" => "" }].each do |bad|
+            # Review round 1, C1 — an entry without its script is incomplete. An
+            # entry that is there but is not an object has no `file` either: it
+            # fails in every environment, unlike an entry that is absent.
+            [{ "isEntry" => true, "css" => [] }, { "file" => nil }, { "file" => 3 }, { "file" => "" },
+             "assets/bootstrap.js", nil, 3, ["assets/bootstrap.js"], true].each do |bad|
               it "names the entry's script when the entry has no usable `file` (#{bad.inspect})", :aggregate_failures do
                 write_vite_manifest!(Ruact.bootstrap_virtual_id => bad)
 
