@@ -51,6 +51,15 @@ POST_TITLE="Built from a clean checkout $(date +%s)"
 
 # The app is generated and run on its own bundle, never this shell's.
 unset BUNDLE_GEMFILE BUNDLE_BIN_PATH RUBYOPT
+# ... and on its own Git repository. A Git hook, or any shell that exported
+# them, hands this script GIT_DIR, GIT_WORK_TREE or GIT_INDEX_FILE: they survive
+# every `cd`, so `git init`, `git config` and `git add -A` below would write
+# that other repository. Git lists its repository-local variables itself; the
+# discovery ones are added.
+# shellcheck disable=SC2046
+unset $(git rev-parse --local-env-vars) GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
+  GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE GIT_CEILING_DIRECTORIES \
+  GIT_DISCOVERY_ACROSS_FILESYSTEM
 
 for port in $PORT 5173; do
   if lsof -ti "tcp:$port" >/dev/null 2>&1; then

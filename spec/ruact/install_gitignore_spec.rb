@@ -58,6 +58,17 @@ RSpec.describe "ruact:install .gitignore rules (issue #109)", :story_21_109 do
     IGNORE
   end
 
+  # Git's repository-locating variables (`git rev-parse --local-env-vars`, and
+  # the discovery ones), unset for every Git these examples run.
+  let(:git_isolation) do
+    %w[
+      GIT_DIR GIT_WORK_TREE GIT_IMPLICIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY
+      GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_PREFIX GIT_GRAFT_FILE GIT_SHALLOW_FILE
+      GIT_NO_REPLACE_OBJECTS GIT_REPLACE_REF_BASE GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT
+      GIT_NAMESPACE GIT_CEILING_DIRECTORIES GIT_DISCOVERY_ACROSS_FILESYSTEM
+    ].to_h { |name| [name, nil] }
+  end
+
   after { FileUtils.rm_rf(app_root) }
 
   def run_step(options = {})
@@ -79,7 +90,7 @@ RSpec.describe "ruact:install .gitignore rules (issue #109)", :story_21_109 do
   end
 
   def git(*args)
-    Open3.capture2e("git", *args, chdir: app_root)
+    Open3.capture2e(git_isolation, "git", *args, chdir: app_root)
   end
 
   # A repository of its own, blind to the developer's global ignore file: a
@@ -360,6 +371,53 @@ RSpec.describe "ruact:install .gitignore rules (issue #109)", :story_21_109 do
 
     expect(File.binread(File.join(app_root, ".git/index"))).to eq(index_before)
     expect(git("ls-files", "public/react-client-manifest.json").first).to eq("public/react-client-manifest.json\n")
+  end
+
+  # A Git hook, or any shell that exported them, hands these examples GIT_DIR,
+  # GIT_WORK_TREE and GIT_INDEX_FILE: Git would then init, configure and stage
+  # in that repository, whatever directory it runs in.
+  describe "a caller that exported another repository's Git variables" do
+    let(:outer) { Dir.mktmpdir("ruact_install_gitignore_outer") }
+    let(:outer_dot_git) { File.join(outer, ".git") }
+
+    after { FileUtils.rm_rf(outer) }
+
+    def with_env(values)
+      saved = values.keys.to_h { |name| [name, ENV.fetch(name, nil)] }
+      values.each { |name, value| ENV[name] = value }
+      yield
+    ensure
+      saved.each { |name, value| ENV[name] = value }
+    end
+
+    {
+      "GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE" => %w[GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE],
+      "GIT_INDEX_FILE alone" => %w[GIT_INDEX_FILE]
+    }.each do |label, names|
+      it "leaves that repository's config and index byte-identical with #{label}", :aggregate_failures do
+        File.write(File.join(outer, "staged.txt"), "staged\n")
+        Open3.capture2e(git_isolation, "git", "init", "--quiet", chdir: outer)
+        Open3.capture2e(git_isolation, "git", "add", "staged.txt", chdir: outer)
+        config_before = File.binread(File.join(outer_dot_git, "config"))
+        index_before = File.binread(File.join(outer_dot_git, "index"))
+        exported = { "GIT_DIR" => outer_dot_git, "GIT_WORK_TREE" => outer,
+                     "GIT_INDEX_FILE" => File.join(outer_dot_git, "index") }.slice(*names)
+
+        with_env(exported) do
+          git_repo!
+          File.write(gitignore, rails_gitignore)
+          run_step
+          touch("node_modules/react/index.js")
+          git("add", ".gitignore")
+
+          expect(ignored?("node_modules/react/index.js")).to be(true)
+          expect(git("ls-files").first).to eq(".gitignore\n")
+        end
+
+        expect(File.binread(File.join(outer_dot_git, "config"))).to eq(config_before)
+        expect(File.binread(File.join(outer_dot_git, "index"))).to eq(index_before)
+      end
+    end
   end
 
   it "creates no .gitignore in an app without one (out of scope)" do
