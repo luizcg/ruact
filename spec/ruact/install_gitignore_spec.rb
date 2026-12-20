@@ -82,9 +82,13 @@ RSpec.describe "ruact:install .gitignore rules (issue #109)", :story_21_109 do
     Open3.capture2e("git", *args, chdir: app_root)
   end
 
+  # A repository of its own, blind to the developer's global ignore file: a
+  # global `node_modules` rule would otherwise let these checks pass whatever
+  # the step wrote.
   def git_repo!
     _, status = git("init", "--quiet")
     skip "git is not available" unless status.success?
+    git("config", "core.excludesFile", File::NULL)
   end
 
   def ignored?(path)
@@ -125,7 +129,8 @@ RSpec.describe "ruact:install .gitignore rules (issue #109)", :story_21_109 do
       expect(ignored?("public/react-client-manifest.json")).to be(true)
       expect(ignored?("package-lock.json")).to be(false)
       expect(ignored?("package.json")).to be(false)
-      # Root paths only: a nested node_modules is out of scope.
+      # Root paths only: a nested node_modules or manifest is out of scope.
+      expect(ignored?("vendor/thing/node_modules/react/index.js")).to be(false)
       expect(ignored?("vendor/thing/public/react-client-manifest.json")).to be(false)
     end
 
@@ -167,6 +172,111 @@ RSpec.describe "ruact:install .gitignore rules (issue #109)", :story_21_109 do
       run_step
 
       expect(rules_for("node_modules")).to eq(["/node_modules/"])
+    end
+
+    # With every other rule present, the appended text is the bare rule, a
+    # suffix of the longer path's line: only a forced append writes it.
+    {
+      "node_modules" => ["/vendor/node_modules/", "/public/react-client-manifest.json", "/node_modules/"],
+      "public/react-client-manifest.json" => ["/other/public/react-client-manifest.json", "/node_modules/",
+                                              "/public/react-client-manifest.json"]
+    }.each do |path, (longer, other, rule)|
+      it "appends #{rule} alone next to #{longer} in an app with the rest of the block" do
+        before = "# ruact: generated code, JavaScript dependencies and the client build\n" \
+                 "app/javascript/.ruact/server-functions.ts\ntmp/cache/ruact/\n#{other}\n#{longer}\n"
+        File.write(gitignore, before)
+        run_step
+
+        expect(content).to eq("#{before}#{rule}\n"), "no #{path} rule was appended"
+      end
+    end
+  end
+
+  # Git keeps a pattern's leading whitespace and its trailing tabs, so such a
+  # line names another path; it drops trailing spaces and a CR before the
+  # newline.
+  describe "lines read the way Git reads them" do
+    it "adds both rules when the existing ones are indented, and Git then ignores both", :aggregate_failures do
+      git_repo!
+      before = "  /node_modules/\n  /public/react-client-manifest.json\n"
+      File.write(gitignore, before)
+      run_step
+      touch("node_modules/react/index.js")
+      touch("public/react-client-manifest.json")
+
+      expect(content).to start_with(before)
+      expect(content).to end_with("/node_modules/\n/public/react-client-manifest.json\n")
+      expect(ignored?("node_modules/react/index.js")).to be(true)
+      expect(ignored?("public/react-client-manifest.json")).to be(true)
+    end
+
+    it "adds the manifest rule after an indented negation, which Git does not read as one", :aggregate_failures do
+      git_repo!
+      File.write(gitignore, "/node_modules/\n  !/public/react-client-manifest.json\n")
+      run_step
+      touch("public/react-client-manifest.json")
+
+      expect(content).to end_with("\n/public/react-client-manifest.json\n")
+      expect(ignored?("public/react-client-manifest.json")).to be(true)
+    end
+
+    it "adds a rule whose existing line ends with a tab" do
+      File.write(gitignore, "/node_modules/\t\n")
+      run_step
+
+      expect(content).to end_with("\n/node_modules/\n/public/react-client-manifest.json\n")
+    end
+
+    it "adds ruact's own entries when the existing ones are indented" do
+      File.write(gitignore, "  app/javascript/.ruact/server-functions.ts\n  tmp/cache/ruact/\n")
+      run_step
+
+      expect(content.each_line.map(&:chomp)).to include("app/javascript/.ruact/server-functions.ts", "tmp/cache/ruact/")
+    end
+
+    it "counts rules with trailing spaces or CRLF line ends, as Git does", :aggregate_failures do
+      before = "/node_modules/   \r\n/public/react-client-manifest.json\r\n" \
+               "app/javascript/.ruact/server-functions.ts  \ntmp/cache/ruact/\r\n"
+      File.write(gitignore, before)
+      run_step
+
+      expect(content).to eq(before)
+    end
+
+    it "leaves an indented app byte-identical on the run after the first (BUG-10)" do
+      File.write(gitignore, "  /node_modules/\n  tmp/cache/ruact/\n")
+      run_step
+      first = content
+      run_step
+
+      expect(content).to eq(first)
+    end
+  end
+
+  # Git skips a UTF-8 byte order mark at the start of `.gitignore`.
+  describe "a .gitignore that starts with a byte order mark" do
+    let(:bom) { "\uFEFF" }
+
+    it "adds no manifest rule after a first-line negation, and keeps the file's bytes (BUG-07, BUG-09)",
+       :aggregate_failures do
+      git_repo!
+      before = "#{bom}!/public/react-client-manifest.json\n/node_modules/\n"
+      File.write(gitignore, before)
+      run_step
+      touch("public/react-client-manifest.json")
+
+      expect(File.binread(gitignore)).to start_with(before.b)
+      expect(content).not_to match(%r{^/?public/react-client-manifest\.json$})
+      expect(ignored?("public/react-client-manifest.json")).to be(false)
+    end
+
+    it "adds no second rule after a first-line rule (BUG-08)", :aggregate_failures do
+      before = "#{bom}/node_modules/\n"
+      File.write(gitignore, before)
+      run_step
+
+      expect(File.binread(gitignore)).to start_with(before.b)
+      expect(content.each_line.count { |line| line.include?("/node_modules/") }).to eq(1)
     end
   end
 

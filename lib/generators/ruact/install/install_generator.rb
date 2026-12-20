@@ -245,7 +245,7 @@ module Ruact
         return unless gitignore.exist?
 
         content = File.read(gitignore)
-        lines = content.each_line.map(&:strip)
+        lines = gitignore_lines(content)
         new_entries = missing_ruact_gitignore_entries(lines) + missing_root_gitignore_rules(lines)
         return if new_entries.empty?
 
@@ -464,6 +464,17 @@ module Ruact
       end
 
       private
+
+      # The lines of a `.gitignore` as Git reads them: a byte order mark at the
+      # start of the file skipped, the line end (LF or CRLF) and trailing
+      # spaces dropped unless backslash-escaped. Leading whitespace and
+      # trailing tabs stay, since Git keeps them in the pattern: an indented
+      # `/node_modules/` names another path and ignores nothing at the root.
+      def gitignore_lines(content)
+        content.delete_prefix("\uFEFF").each_line.map do |line|
+          line.delete_suffix("\n").delete_suffix("\r").sub(/\A((?:[^\\]|\\.)*?) +\z/m, '\\1')
+        end
+      end
 
       # ruact's own generated files. Matched by exact line, as before: a
       # substring match would skip "tmp/cache/ruact/" when the file already
