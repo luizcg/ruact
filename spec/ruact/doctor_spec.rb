@@ -2051,6 +2051,14 @@ end
         .to eq("The layout check could not run (CaféError: café)")
     end
 
+    it "names an error class whose name is nil as Ruby prints it" do
+      error = Class.new(StandardError) { def self.to_s = name }
+      allow(doctor).to receive(:check_layout).and_raise(error, "oops")
+
+      expect(doctor.results[index.call(:layout)][1])
+        .to match(/\AThe layout check could not run \(#<Class:0x\h+>: oops\)\z/)
+    end
+
     it "names only the class when reading the error's message raises" do
       error = ArgumentError.new("unused")
       error.define_singleton_method(:message) { raise "cannot render" }

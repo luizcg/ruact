@@ -218,7 +218,8 @@ module Ruact
     # text, and text in an encoding Ruby cannot convert, is read as UTF-8;
     # another encoding is converted; what is left invalid becomes U+FFFD.
     def utf8(text)
-      text = text.to_s
+      # Interpolated, not to_s: Ruby prints the object when its to_s is not a String.
+      text = "#{text}" # rubocop:disable Style/RedundantInterpolation
       return text.dup.force_encoding(Encoding::UTF_8).scrub if text.encoding == Encoding::BINARY
 
       text.encode(Encoding::UTF_8, invalid: :replace, undef: :replace, replace: "\uFFFD").scrub
