@@ -1947,6 +1947,168 @@ end
     end
   end
 
+  # Issue #107 — a check that raises is reported as failed, with the error's
+  # class and the first line of its message, and every other check still
+  # runs: one check cannot stop the report.
+  describe "#results when a check raises (issue #107)", :story_21_107 do
+    let(:doctor) { described_class.new }
+
+    let(:index) { ->(name) { described_class::CHECKS.index(name) } }
+
+    before do
+      make_manifest
+      make_controller(with_include: true)
+      make_layout(with_sentinel: true)
+      allow(TCPSocket).to receive(:new).and_return(instance_double(TCPSocket, close: nil))
+    end
+
+    around do |example|
+      original = Rails.env.to_s
+      example.run
+    ensure
+      Rails.env = ActiveSupport::StringInquirer.new(original)
+    end
+
+    it "fails that check with the error's class and first message line, and runs every other one",
+       :aggregate_failures do
+      expected = described_class.new.results
+      allow(TCPSocket).to receive(:new).and_return(instance_double(TCPSocket, close: nil))
+      allow(doctor).to receive(:check_controller).and_raise(ArgumentError, "string contains null byte\nmore")
+
+      computed = doctor.results
+
+      expect(computed.length).to eq(described_class::CHECKS.length)
+      status, message, remediation = computed[index.call(:controller)]
+      expect(status).to eq(:fail)
+      expect(message).to eq("The controller check could not run (ArgumentError: string contains null byte)")
+      expect(remediation).to include("stopped on an error", "ruact/issues")
+      expect(remediation).not_to include("ruact:build")
+      described_class::CHECKS.each_with_index do |name, i|
+        expect(computed[i]).to eq(expected[i]), name.to_s unless name == :controller
+      end
+    end
+
+    it "names only the class when the error has no message" do
+      allow(doctor).to receive(:check_layout).and_raise(RuntimeError, "")
+
+      expect(doctor.results[index.call(:layout)][1]).to eq("The layout check could not run (RuntimeError)")
+    end
+
+    it "keeps the JSON document valid when the error's message is not valid UTF-8" do
+      allow(doctor).to receive(:check_layout).and_raise(ArgumentError, (+"bad \xFF byte").force_encoding("UTF-8"))
+
+      expect(JSON.parse(JSON.generate(doctor.as_json))["checks"][index.call(:layout)]["message"])
+        .to eq("The layout check could not run (ArgumentError: bad \uFFFD byte)")
+    end
+
+    it "lets an Interrupt, a signal and an exit through" do
+      [Interrupt.new, SignalException.new("TERM"), SystemExit.new(1)].each do |error|
+        allow(doctor).to receive(:check_vite).and_raise(error)
+
+        expect { doctor.results }.to raise_error(error.class)
+      end
+    end
+
+    it "keeps the JSON document's shape, with the failed check in it", :aggregate_failures do
+      allow(doctor).to receive(:check_streaming).and_raise(Errno::EACCES, "app/controllers")
+
+      report = doctor.as_json
+
+      expect(JSON.parse(JSON.generate(report))).to eq(report)
+      expect(report.keys).to eq(%w[schema_version status checks])
+      expect(report["schema_version"]).to eq(described_class::SCHEMA_VERSION)
+      expect(report["status"]).to eq("fail")
+      expect(report["checks"].map { |c| c["name"] }).to eq(described_class::CHECKS.map(&:to_s))
+      report["checks"].each do |check|
+        expect(check.keys).to eq(%w[name status message remediation])
+      end
+      expect(report["checks"][index.call(:streaming)]).to include(
+        "status" => "fail",
+        "message" => "The streaming check could not run (Errno::EACCES: Permission denied - app/controllers)",
+        "remediation" => a_string_including("stopped on an error")
+      )
+    end
+
+    it "prints every check in text, the failed one with ✗, runs each check once, and fails the run",
+       :aggregate_failures do
+      allow(doctor).to receive(:check_flight_client).and_raise(ArgumentError, "bad")
+      allow(doctor).to receive(:check_layout).and_call_original
+
+      out = capture_stdout { expect(doctor.run).to be false }
+
+      expect(out.lines.length).to eq(described_class::CHECKS.length + 2)
+      expect(out).to include("✗ The flight_client check could not run (ArgumentError: bad)",
+                             "Run rails ruact:doctor -- --json for how to fix each failure")
+      expect(doctor).to have_received(:check_flight_client).once
+      expect(doctor).to have_received(:check_layout).once
+      expect(TCPSocket).to have_received(:new).once
+    end
+
+    context "when a check that reads the build raises" do
+      before { allow(doctor).to receive(:check_manifest).and_raise(ArgumentError, "string contains null byte") }
+
+      it "names bin/rails ruact:build in production, in the message and the remediation", :aggregate_failures do
+        Rails.env = ActiveSupport::StringInquirer.new("production")
+
+        _status, message, remediation = doctor.results[index.call(:manifest)]
+
+        expect(message).to eq("The manifest check could not run (ArgumentError: string contains null byte) " \
+                              "— run bin/rails ruact:build")
+        expect(remediation).to include("bin/rails ruact:build")
+      end
+
+      it "leaves the command out of the message elsewhere", :aggregate_failures do
+        Rails.env = ActiveSupport::StringInquirer.new("development")
+
+        _status, message, = doctor.results[index.call(:manifest)]
+
+        expect(message).to eq("The manifest check could not run (ArgumentError: string contains null byte)")
+      end
+    end
+
+    context "with build files the checks cannot read, in production" do
+      before { Rails.env = ActiveSupport::StringInquirer.new("production") }
+
+      it "fails the manifest check on a NUL in the bootstrap entry's file name", :aggregate_failures do
+        FileUtils.mkdir_p(tmpdir.join("public", "assets", ".vite"))
+        File.write(tmpdir.join("public", "assets", ".vite", "manifest.json"),
+                   JSON.generate("virtual:ruact/bootstrap" => { "file" => "assets/bad\u0000.js" }))
+
+        report = doctor.as_json
+
+        expect(report["checks"][index.call(:manifest)]).to include(
+          "status" => "fail",
+          "message" => a_string_including("The manifest check could not run (ArgumentError: ",
+                                          "— run bin/rails ruact:build")
+        )
+        expect(report["checks"][index.call(:head_assets)]["status"]).to eq("pass")
+      end
+
+      it "fails the head-assets check on a directory at Vite's manifest path", :aggregate_failures do
+        FileUtils.mkdir_p(tmpdir.join("public", "assets", ".vite", "manifest.json"))
+
+        report = doctor.as_json
+
+        expect(report["checks"][index.call(:head_assets)]).to include(
+          "status" => "fail",
+          "message" => a_string_including("The head_assets check could not run (Errno::EISDIR: ",
+                                          "— run bin/rails ruact:build"),
+          "remediation" => a_string_including("bin/rails ruact:build")
+        )
+        expect(report["checks"][index.call(:manifest)]["status"]).to eq("fail")
+      end
+    end
+
+    def capture_stdout
+      original = $stdout
+      $stdout = StringIO.new
+      yield
+      $stdout.string
+    ensure
+      $stdout = original
+    end
+  end
+
   describe "#run stays byte-identical after the #results refactor (Story 15.3, AC4a)", :story_15_3 do
     subject(:doctor) { described_class.new }
 

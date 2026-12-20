@@ -129,9 +129,13 @@ module Ruact
     # (human path) and {#as_json} (JSON path) so a check like `check_vite` — which
     # opens a socket — never runs twice. (Story 15.3)
     #
+    # Issue #107 — a check that raises a StandardError is reported as failed,
+    # naming the error, and the other checks still run: one check cannot stop
+    # the report. Interrupts, signals and exits are not rescued.
+    #
     # @return [Array<Array>] one tuple per check, in {CHECKS} order.
     def results
-      CHECKS.map { |check| send(:"check_#{check}") }
+      CHECKS.map { |check| run_check(check) }
     end
 
     # @param computed [Array<Array>] result tuples (defaults to a fresh {#results} run).
@@ -168,6 +172,37 @@ module Ruact
     end
 
     private
+
+    # Issue #107 — the checks that read the client build. In production a
+    # failure of theirs names the command that rebuilds it, as every failed
+    # manifest result does.
+    BUILD_CHECKS = %i[manifest head_assets].freeze
+    private_constant :BUILD_CHECKS
+
+    # Issue #107 — the start of the fix for a check that raised.
+    CHECK_RAISED = "The check stopped on an error instead of giving a result: most likely a file it reads is " \
+                   "corrupt or cannot be read (the message names the error)."
+    private_constant :CHECK_RAISED
+
+    def run_check(check)
+      send(:"check_#{check}")
+    rescue StandardError => e
+      check_raised_result(check, e)
+    end
+
+    # A failed result for a check that raised: the error's class and the
+    # first line of its message. For a check that reads the build, the fix
+    # is the rebuild (in production, in the message too); for another, what
+    # the error names, then an issue if it persists.
+    def check_raised_result(check, error)
+      detail = error.message.to_s.scrub.lines.first.to_s.strip
+      message = "The #{check} check could not run (#{detail.empty? ? error.class : "#{error.class}: #{detail}"})"
+      return [:fail, in_production(message), "#{CHECK_RAISED} #{REBUILD}"] if BUILD_CHECKS.include?(check)
+
+      [:fail, message,
+       "#{CHECK_RAISED} Fix or remove what it names, then run bin/rails ruact:doctor again; if it still fails, " \
+       "report it at https://github.com/luizcg/ruact/issues with this output."]
+    end
 
     # Story 19-3 — the manifest also says which ruact built the JavaScript; a
     # build by another one (or by one that recorded none, 0.0.21 and before)

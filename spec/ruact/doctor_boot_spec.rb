@@ -385,6 +385,60 @@ RSpec.describe "ruact:doctor on a booted app (issue #107)", :story_21_107 do
       end
     end
 
+    # Issue #107 — a check that raises is reported as failed, naming the
+    # error, and the report is printed with every other check: a NUL in the
+    # bootstrap entry's file name (the manifest check), and a directory where
+    # Vite's manifest should be (the head-assets check reads it).
+    {
+      "a NUL in the bootstrap entry's file name" => {
+        check: "manifest", error: "ArgumentError",
+        build: lambda {
+          write("public/assets/.vite/manifest.json", '{"virtual:ruact/bootstrap":{"file":"assets/bad\u0000.js"}}')
+        }
+      },
+      "a directory at Vite's manifest path" => {
+        check: "head_assets", error: "Errno::EISDIR",
+        build: lambda {
+          FileUtils.rm_f(File.join(app_root, "public/assets/.vite/manifest.json"))
+          FileUtils.mkdir_p(File.join(app_root, "public/assets/.vite/manifest.json"))
+        }
+      }
+    }.each do |name, failure|
+      context "with #{name} and a valid client manifest" do
+        before { instance_exec(&failure[:build]) }
+
+        let(:reported) { "The #{failure[:check]} check could not run (#{failure[:error]}: " }
+
+        it "prints the report with that check failed and exits 1, in text", :aggregate_failures do
+          out, err, status = doctor_text("production")
+
+          expect(status.exitstatus).to eq(1), "#{out}\n#{err}"
+          line = out.lines.find { |each| each.start_with?("✗ #{reported}") }
+          expect(line).to include("— run bin/rails ruact:build"), "#{out}\n#{err}"
+          expect(out.lines.count { |each| each.start_with?("✓", "⚠", "✗") }).to eq(Ruact::Doctor::CHECKS.length)
+          expect(out).to include("Vite dev server not needed",
+                                 "Run rails ruact:doctor -- --json for how to fix each failure")
+          expect(err).not_to include("aborted")
+        end
+
+        it "reports it in the JSON document and exits 1", :aggregate_failures do
+          report, err, status = doctor_json("production")
+
+          expect(status.exitstatus).to eq(1)
+          expect(report["schema_version"]).to eq(Ruact::Doctor::SCHEMA_VERSION)
+          expect(report["status"]).to eq("fail")
+          expect(report["checks"].map { |c| c["name"] }).to eq(Ruact::Doctor::CHECKS.map(&:to_s))
+          expect(check(report, failure[:check])).to include(
+            "status" => "fail",
+            "message" => a_string_including(reported, "— run bin/rails ruact:build"),
+            "remediation" => a_string_including("bin/rails ruact:build")
+          )
+          expect(check(report, "vite")["status"]).to eq("pass")
+          expect(err).not_to include("aborted")
+        end
+      end
+    end
+
     # Issue #107 — Rake runs `rake:ruact:doctor` as `ruact:doctor`, so the
     # doctor's boot and its JSON stream are the same under that name.
     it "runs as rake:ruact:doctor with only the JSON document on standard output", :aggregate_failures do
