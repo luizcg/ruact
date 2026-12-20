@@ -195,13 +195,26 @@ module Ruact
     # is the rebuild (in production, in the message too); for another, what
     # the error names, then an issue if it persists.
     def check_raised_result(check, error)
-      detail = error.message.to_s.scrub.lines.first.to_s.strip
+      detail = utf8(error.message).lines.first.to_s.strip
       message = "The #{check} check could not run (#{detail.empty? ? error.class : "#{error.class}: #{detail}"})"
       return [:fail, in_production(message), "#{CHECK_RAISED} #{REBUILD}"] if BUILD_CHECKS.include?(check)
 
       [:fail, message,
        "#{CHECK_RAISED} Fix or remove what it names, then run bin/rails ruact:doctor again; if it still fails, " \
        "report it at https://github.com/luizcg/ruact/issues with this output."]
+    end
+
+    # An error's message as valid UTF-8, for the report and the JSON document:
+    # a binary message is read as UTF-8, another encoding is converted, and
+    # what is left invalid becomes U+FFFD.
+    def utf8(text)
+      text = text.to_s
+      text = if text.encoding == Encoding::BINARY
+               text.dup.force_encoding(Encoding::UTF_8)
+             else
+               text.encode(Encoding::UTF_8, invalid: :replace, undef: :replace, replace: "\uFFFD")
+             end
+      text.scrub
     end
 
     # Story 19-3 — the manifest also says which ruact built the JavaScript; a

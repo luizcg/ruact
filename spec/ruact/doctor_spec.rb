@@ -2001,6 +2001,30 @@ end
         .to eq("The layout check could not run (ArgumentError: bad \uFFFD byte)")
     end
 
+    it "keeps the JSON document valid when the error's message is binary" do
+      allow(doctor).to receive(:check_layout).and_raise(ArgumentError, "bad \xFF byte".b)
+
+      expect(JSON.parse(JSON.generate(doctor.as_json))["checks"][index.call(:layout)]["message"])
+        .to eq("The layout check could not run (ArgumentError: bad \uFFFD byte)")
+    end
+
+    it "names the rebuild after a binary message from a build check in production, in text and JSON",
+       :aggregate_failures do
+      Rails.env = ActiveSupport::StringInquirer.new("production")
+      allow(doctor).to receive(:check_manifest).and_raise(ArgumentError, "bad \xFF byte".b)
+      expected = "The manifest check could not run (ArgumentError: bad \uFFFD byte) — run bin/rails ruact:build"
+
+      expect(JSON.parse(JSON.generate(doctor.as_json))["checks"][index.call(:manifest)]["message"]).to eq(expected)
+      expect(capture_stdout { expect(doctor.run).to be false }).to include("✗ #{expected}")
+    end
+
+    it "converts a message in another encoding to UTF-8" do
+      allow(doctor).to receive(:check_layout).and_raise(ArgumentError, (+"caf\xE9").force_encoding("ISO-8859-1"))
+
+      expect(JSON.parse(JSON.generate(doctor.as_json))["checks"][index.call(:layout)]["message"])
+        .to eq("The layout check could not run (ArgumentError: café)")
+    end
+
     it "lets an Interrupt, a signal and an exit through" do
       [Interrupt.new, SignalException.new("TERM"), SystemExit.new(1)].each do |error|
         allow(doctor).to receive(:check_vite).and_raise(error)
