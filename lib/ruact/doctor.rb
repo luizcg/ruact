@@ -184,8 +184,10 @@ module Ruact
                    "corrupt or cannot be read (the message names the error)."
     private_constant :CHECK_RAISED
 
+    # Each text of the result reaches the report as valid UTF-8: a check may
+    # quote bytes from a file it read, which the report and JSON cannot print.
     def run_check(check)
-      send(:"check_#{check}")
+      send(:"check_#{check}").map { |part| part.is_a?(String) ? utf8(part) : part }
     rescue StandardError => e
       check_raised_result(check, e)
     end
@@ -195,8 +197,9 @@ module Ruact
     # is the rebuild (in production, in the message too); for another, what
     # the error names, then an issue if it persists.
     def check_raised_result(check, error)
-      detail = utf8(error.message).lines.first.to_s.strip
-      message = "The #{check} check could not run (#{detail.empty? ? error.class : "#{error.class}: #{detail}"})"
+      name = utf8(error.class)
+      detail = utf8(error_message(error)).lines.first.to_s.strip
+      message = "The #{check} check could not run (#{detail.empty? ? name : "#{name}: #{detail}"})"
       return [:fail, in_production(message), "#{CHECK_RAISED} #{REBUILD}"] if BUILD_CHECKS.include?(check)
 
       [:fail, message,
@@ -204,17 +207,23 @@ module Ruact
        "report it at https://github.com/luizcg/ruact/issues with this output."]
     end
 
-    # An error's message as valid UTF-8, for the report and the JSON document:
-    # a binary message is read as UTF-8, another encoding is converted, and
-    # what is left invalid becomes U+FFFD.
+    # The error's message, or none when reading it raises too.
+    def error_message(error)
+      error.message
+    rescue StandardError
+      ""
+    end
+
+    # A text as valid UTF-8, for the report and the JSON document: binary
+    # text, and text in an encoding Ruby cannot convert, is read as UTF-8;
+    # another encoding is converted; what is left invalid becomes U+FFFD.
     def utf8(text)
       text = text.to_s
-      text = if text.encoding == Encoding::BINARY
-               text.dup.force_encoding(Encoding::UTF_8)
-             else
-               text.encode(Encoding::UTF_8, invalid: :replace, undef: :replace, replace: "\uFFFD")
-             end
-      text.scrub
+      return text.dup.force_encoding(Encoding::UTF_8).scrub if text.encoding == Encoding::BINARY
+
+      text.encode(Encoding::UTF_8, invalid: :replace, undef: :replace, replace: "\uFFFD").scrub
+    rescue EncodingError
+      text.dup.force_encoding(Encoding::UTF_8).scrub
     end
 
     # Story 19-3 — the manifest also says which ruact built the JavaScript; a

@@ -712,6 +712,17 @@ RSpec.describe Ruact::Doctor do
       File.write(File.join(dir, "package.json"), "{")
       expect(doctor.send(:check_flight_client).first).to eq(:warn)
     end
+
+    it "reports, as valid UTF-8, a package.json whose bytes are not (issue #107)", :story_21_107 do
+      declare(tmpdir, "react-server-dom-webpack" => "19.3.0")
+      dir = File.join(tmpdir, "node_modules", "react-server-dom-webpack")
+      FileUtils.mkdir_p(dir)
+      File.binwrite(File.join(dir, "package.json"), "{\"a\": \xFF}".b)
+
+      status, message, = doctor.send(:run_check, :flight_client)
+
+      expect([status, message.valid_encoding?]).to eq([:warn, true])
+    end
   end
 
   # --- check_vite ---
@@ -2023,6 +2034,39 @@ end
 
       expect(JSON.parse(JSON.generate(doctor.as_json))["checks"][index.call(:layout)]["message"])
         .to eq("The layout check could not run (ArgumentError: café)")
+    end
+
+    it "reads a message in an encoding Ruby cannot convert as UTF-8" do
+      allow(doctor).to receive(:check_layout).and_raise(ArgumentError, (+"oops").force_encoding("UTF-7"))
+
+      expect(JSON.parse(JSON.generate(doctor.as_json))["checks"][index.call(:layout)]["message"])
+        .to eq("The layout check could not run (ArgumentError: oops)")
+    end
+
+    it "converts an error class name in another encoding to UTF-8" do
+      error = Class.new(StandardError) { def self.to_s = (+"Caf\xE9Error").force_encoding("ISO-8859-1") }
+      allow(doctor).to receive(:check_layout).and_raise(error, (+"caf\xE9").force_encoding("ISO-8859-1"))
+
+      expect(JSON.parse(JSON.generate(doctor.as_json))["checks"][index.call(:layout)]["message"])
+        .to eq("The layout check could not run (CaféError: café)")
+    end
+
+    it "names only the class when reading the error's message raises" do
+      error = ArgumentError.new("unused")
+      error.define_singleton_method(:message) { raise "cannot render" }
+      allow(doctor).to receive(:check_layout).and_raise(error)
+
+      expect(doctor.results[index.call(:layout)][1]).to eq("The layout check could not run (ArgumentError)")
+    end
+
+    it "keeps the report valid when a check's own result carries invalid UTF-8", :aggregate_failures do
+      bad = (+"bad \xFF byte").force_encoding("UTF-8")
+      allow(doctor).to receive(:check_flight_client).and_return([:warn, "Flight client: #{bad}", "fix #{bad}"])
+
+      check = JSON.parse(JSON.generate(doctor.as_json))["checks"][index.call(:flight_client)]
+
+      expect(check).to include("message" => "Flight client: bad \uFFFD byte", "remediation" => "fix bad \uFFFD byte")
+      expect(capture_stdout { doctor.run }).to include("⚠ Flight client: bad \uFFFD byte")
     end
 
     it "lets an Interrupt, a signal and an exit through" do
