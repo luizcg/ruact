@@ -93,12 +93,27 @@ RSpec.describe "ruact:install .gitignore rules (issue #109)", :story_21_109 do
     Open3.capture2e(git_isolation, "git", *args, chdir: app_root)
   end
 
+  # `git init` in `dir`, which must then be the root of a repository of its
+  # own. A failure stops the example before another Git command could reach an
+  # enclosing repository (a TMPDIR inside a work tree). Only a missing `git`
+  # skips.
+  def init_repository!(dir)
+    output, status = Open3.capture2e(git_isolation, "git", "init", "--quiet", chdir: dir)
+    raise "git init failed in #{dir}: #{output}" unless status.success?
+
+    toplevel, status = Open3.capture2e(git_isolation, "git", "rev-parse", "--show-toplevel", chdir: dir)
+    return if status.success? && toplevel.chomp == File.realpath(dir)
+
+    raise "#{dir} is not the root of its own Git repository: #{toplevel}"
+  rescue Errno::ENOENT
+    skip "git is not available"
+  end
+
   # A repository of its own, blind to the developer's global ignore file: a
   # global `node_modules` rule would otherwise let these checks pass whatever
   # the step wrote.
   def git_repo!
-    _, status = git("init", "--quiet")
-    skip "git is not available" unless status.success?
+    init_repository!(app_root)
     git("config", "core.excludesFile", File::NULL)
   end
 
@@ -396,7 +411,7 @@ RSpec.describe "ruact:install .gitignore rules (issue #109)", :story_21_109 do
     }.each do |label, names|
       it "leaves that repository's config and index byte-identical with #{label}", :aggregate_failures do
         File.write(File.join(outer, "staged.txt"), "staged\n")
-        Open3.capture2e(git_isolation, "git", "init", "--quiet", chdir: outer)
+        init_repository!(outer)
         Open3.capture2e(git_isolation, "git", "add", "staged.txt", chdir: outer)
         config_before = File.binread(File.join(outer_dot_git, "config"))
         index_before = File.binread(File.join(outer_dot_git, "index"))
