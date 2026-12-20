@@ -192,8 +192,9 @@ RSpec.describe "ruact:doctor on a booted app (issue #107)", :story_21_107 do
         expect(report["status"]).to eq("pass")
         expect(check(report, "vite")["status"]).to eq("pass")
         expect(report["checks"].map { |c| c["name"] }).to eq(Ruact::Doctor::CHECKS.map(&:to_s))
-        # What the boot wrote to standard output went to standard error.
-        expect(err).to include("[ruact] codegen: exposing createPost", "[ruact] streaming:",
+        # What the boot wrote to standard output went to standard error. (What
+        # codegen exposes differs by Rails version; where its line goes does not.)
+        expect(err).to include("[ruact] codegen: exposing", "[ruact] streaming:",
                                "another gem's notice", "a child process's line")
       end
     end
