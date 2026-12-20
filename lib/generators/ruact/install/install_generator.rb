@@ -215,28 +215,44 @@ module Ruact
           File.exist?(Pathname(destination_root).join("app/javascript/.ruact/.gitkeep"))
       end
 
+      # Issue #109 — the root `node_modules/` (what `npm install` writes) and the
+      # client manifest (written by the client build and rewritten by the Vite
+      # dev server, so a build artifact, like Rails' own `/public/assets`). An
+      # app created with `--skip-javascript` or importmap has no rule for
+      # either. Root paths only; an app with a custom `manifest_path` adds its
+      # own rule.
+      ROOT_GITIGNORE_RULES = {
+        "node_modules" => "/node_modules/",
+        "public/react-client-manifest.json" => "/public/react-client-manifest.json"
+      }.freeze
+
+      # The comment above the block the step appends. The earlier header is
+      # still recognised, so an app installed by an earlier version gets the
+      # new rules under its existing block's header rather than a second one.
+      GITIGNORE_HEADER = "# ruact: generated code, JavaScript dependencies and the client build"
+      GITIGNORE_HEADERS = [
+        GITIGNORE_HEADER,
+        "# ruact (Story 8.0a — auto-generated server-functions module)"
+      ].freeze
+      private_constant :ROOT_GITIGNORE_RULES, :GITIGNORE_HEADER, :GITIGNORE_HEADERS
+
+      # Appends the missing rules to an existing `.gitignore`, in one block at
+      # its end. Every existing line stays as it is, a repeat run writes
+      # nothing, and the Git index is never touched (an app that already tracks
+      # the manifest stops with `git rm --cached`, which the guide gives).
       def append_gitignore_entries
         gitignore = Pathname(destination_root).join(".gitignore")
         return unless gitignore.exist?
 
-        entries = [
-          "app/javascript/.ruact/server-functions.ts",
-          "tmp/cache/ruact/"
-        ]
-        # The compiled stylesheet is a build artifact of globals.css, rebuilt by
-        # the Procfile's `css` process on every boot — same reasoning as the
-        # generated server-functions module above.
-        entries << "app/assets/builds/tailwind.css" if shadcn?
-        # Substring matches (`existing.include?(entry)`) were unsafe — they
-        # would skip "tmp/cache/ruact/" when the file already contained
-        # "tmp/cache/ruact/some-cache.bin", leaving the directory itself
-        # un-ignored. Match by exact normalized line instead.
-        existing_lines = File.read(gitignore).each_line.to_set { |line| line.chomp.strip }
-        new_entries = entries.reject { |e| existing_lines.include?(e) }
+        content = File.read(gitignore)
+        lines = content.each_line.map(&:strip)
+        new_entries = missing_ruact_gitignore_entries(lines) + missing_root_gitignore_rules(lines)
         return if new_entries.empty?
 
-        append_to_file ".gitignore", "\n# ruact (Story 8.0a — auto-generated server-functions module)\n"
-        new_entries.each { |entry| append_to_file ".gitignore", "#{entry}\n" }
+        # force: Thor skips text the file already contains anywhere, which
+        # would drop `/node_modules/\n` next to `/vendor/node_modules/\n`.
+        append_to_file ".gitignore", gitignore_block(content, new_entries, lines.intersect?(GITIGNORE_HEADERS)),
+                       force: true
       end
 
       # Invokes `ruact:server_functions:generate` so a fresh install completes
@@ -448,6 +464,45 @@ module Ruact
       end
 
       private
+
+      # ruact's own generated files. Matched by exact line, as before: a
+      # substring match would skip "tmp/cache/ruact/" when the file already
+      # held "tmp/cache/ruact/some-cache.bin", leaving the directory itself
+      # un-ignored.
+      def missing_ruact_gitignore_entries(lines)
+        entries = [
+          "app/javascript/.ruact/server-functions.ts",
+          "tmp/cache/ruact/"
+        ]
+        # The compiled stylesheet is a build artifact of globals.css, rebuilt by
+        # the Procfile's `css` process on every boot — same reasoning as the
+        # generated server-functions module above.
+        entries << "app/assets/builds/tailwind.css" if shadcn?
+        entries.reject { |entry| lines.include?(entry) }
+      end
+
+      # The root rules no line names yet. A line names a path whatever its
+      # leading and trailing slashes (`node_modules`, `/node_modules/`, …);
+      # a negation (`!node_modules`) is the developer's exception, so the
+      # path gets no ignore rule either.
+      def missing_root_gitignore_rules(lines)
+        named = lines.reject { |line| line.empty? || line.start_with?("#") }
+                     .to_set { |line| line.delete_prefix("!").gsub(%r{\A/+|/+\z}, "") }
+        ROOT_GITIGNORE_RULES.except(*named).values
+      end
+
+      # The text appended after `content`: the entries, under the header unless
+      # the file already has a ruact block (the rules then join it at the end),
+      # after a blank line, and after a newline that ends the file's last line.
+      def gitignore_block(content, entries, has_header)
+        block = entries.map { |entry| "#{entry}\n" }.join
+        unless has_header
+          block = "#{GITIGNORE_HEADER}\n#{block}"
+          block = "\n#{block}" unless content.empty? || content.end_with?("\n\n")
+        end
+        block = "\n#{block}" unless content.empty? || content.end_with?("\n")
+        block
+      end
 
       # The path a vite.config.js generated before Story 19.4 imports the
       # plugin from, when the file is otherwise as generated; nil for any
