@@ -4,6 +4,8 @@ require "spec_helper"
 require "tmpdir"
 require "fileutils"
 require "socket"
+require "open3"
+require "rbconfig"
 
 # The Rails stub (including Rails.root) is provided by spec/support/rails_stub.rb.
 require "ruact/doctor"
@@ -123,6 +125,290 @@ RSpec.describe Ruact::Doctor do
       it "message is 'Manifest not found — run vite build'" do
         _, msg = doctor.send(:check_manifest)
         expect(msg).to eq("Manifest not found — run vite build")
+      end
+    end
+
+    # Issue #107 — in production a missing manifest, or one that cannot be
+    # loaded, fails the check with the production build as the fix, in the
+    # message (the text report prints only that) and in the remediation. The
+    # manifest is loaded the way the server loads it (ClientManifest.load), so
+    # valid JSON of another shape fails here instead of stopping the doctor.
+    context "when the manifest is missing or cannot be loaded (issue #107)", :story_21_107 do
+      let(:path) { tmpdir.join("public", "react-client-manifest.json") }
+
+      # Answers File.read of the client manifest, given as a String or a
+      # Pathname, with the block; other files are read as usual. Returns the
+      # list of those reads.
+      def stub_manifest_reads
+        reads = []
+        original = File.method(:read)
+        allow(File).to receive(:read) do |file, *args, **options|
+          next original.call(file, *args, **options) unless file.to_s == path.to_s
+
+          reads << file
+          yield
+        end
+        reads
+      end
+
+      around do |example|
+        original = Rails.env.to_s
+        example.run
+      ensure
+        Rails.env = ActiveSupport::StringInquirer.new(original)
+      end
+
+      context "when it runs in production" do
+        before { Rails.env = ActiveSupport::StringInquirer.new("production") }
+
+        it "fails a missing manifest with bin/rails ruact:build", :aggregate_failures do
+          status, message, remediation = doctor.send(:check_manifest)
+
+          expect(status).to eq(:fail)
+          expect(message).to eq("Manifest not found at #{path} — run bin/rails ruact:build")
+          expect(remediation).to include("bin/rails ruact:build")
+        end
+
+        it "fails a manifest that is not JSON with bin/rails ruact:build", :aggregate_failures do
+          make_manifest("{ not json")
+          status, message, remediation = doctor.send(:check_manifest)
+
+          expect(status).to eq(:fail)
+          expect(message).to start_with("Manifest at #{path} is not valid JSON")
+          expect(message).to end_with("— run bin/rails ruact:build")
+          expect(remediation).to include("bin/rails ruact:build")
+        end
+
+        it "fails valid JSON that is not a manifest with bin/rails ruact:build", :aggregate_failures do
+          make_manifest("[]")
+          status, message, remediation = doctor.send(:check_manifest)
+
+          expect(status).to eq(:fail)
+          expect(message).to start_with("Manifest at #{path} could not be loaded (NoMethodError")
+          expect(message).to end_with("— run bin/rails ruact:build")
+          expect(remediation).to include("bin/rails ruact:build")
+        end
+
+        it "fails a manifest it cannot read with bin/rails ruact:build", :aggregate_failures do
+          make_manifest
+          stub_manifest_reads { raise Errno::EACCES, path.to_s }
+          status, message, remediation = doctor.send(:check_manifest)
+
+          expect(status).to eq(:fail)
+          expect(message).to start_with("Manifest at #{path} could not be loaded (Errno::EACCES")
+          expect(remediation).to include("bin/rails ruact:build")
+        end
+
+        # Issue #107 — the check reads the manifest once and checks that
+        # copy: a build replacing the file between two reads cannot combine
+        # the shape of one document with the components of another. Each of
+        # the two documents fails alone (the loader rejects an entry that is
+        # not a component; the other has the dev server's shape), on a build
+        # whose bootstrap entry is complete.
+        def replaced_manifest_documents
+          vite = tmpdir.join("public", "assets", ".vite")
+          FileUtils.mkdir_p(vite)
+          File.write(vite.join("manifest.json"),
+                     JSON.generate(Ruact.bootstrap_virtual_id => { "file" => "assets/bootstrap-abc.js" }))
+          FileUtils.mkdir_p(tmpdir.join("public", "assets", "assets"))
+          File.write(tmpdir.join("public", "assets", "assets", "bootstrap-abc.js"), "")
+
+          version = { "__ruact__" => { "version" => Ruact::VERSION } }
+          dev_entry = { "id" => "/LikeButton.jsx", "name" => "LikeButton", "chunks" => [],
+                        "_sourceFile" => "/app/LikeButton.jsx" }
+          [JSON.generate(version.merge("LikeButton" => nil)), JSON.generate(version.merge("LikeButton" => dev_entry))]
+        end
+
+        it "fails each of two documents alone", :aggregate_failures do
+          rejected, dev_shaped = replaced_manifest_documents
+
+          make_manifest(rejected)
+          expect(doctor.send(:check_manifest)).to match([:fail, a_string_including("could not be loaded"), anything])
+
+          make_manifest(dev_shaped)
+          expect(doctor.send(:check_manifest)).to match([:fail, a_string_including("_sourceFile"), anything])
+        end
+
+        it "does not pass when two reads return the two documents", :aggregate_failures do
+          rejected, dev_shaped = replaced_manifest_documents
+          make_manifest(dev_shaped)
+          documents = [rejected, dev_shaped]
+          reads = stub_manifest_reads { documents.shift || dev_shaped }
+
+          expect(doctor.send(:check_manifest).first).to eq(:fail)
+          expect(reads.size).to eq(1)
+        end
+
+        # Issue #107 — the #106 diagnosis comes first: a manifest in the
+        # dev server's shape says so, even when the loader would also reject it.
+        it "names the dev server's shape before a loader failure", :aggregate_failures do
+          make_manifest(JSON.generate("__ruact__" => { "version" => Ruact::VERSION }, "Broken" => nil,
+                                      "LikeButton" => { "id" => "/LikeButton.jsx", "name" => "LikeButton",
+                                                        "_sourceFile" => "/app/LikeButton.jsx" }))
+          status, message, remediation = doctor.send(:check_manifest)
+
+          expect(status).to eq(:fail)
+          expect(message).to include("has the Vite dev server's shape (_sourceFile keys)")
+          expect(remediation).to include("bin/rails ruact:build")
+        end
+
+        it "fails the --json report with the same check", :aggregate_failures do
+          check = doctor.as_json["checks"].find { |c| c["name"] == "manifest" }
+
+          expect(check["status"]).to eq("fail")
+          expect(check["message"]).to include("bin/rails ruact:build")
+          expect(check["remediation"]).to include("bin/rails ruact:build")
+        end
+      end
+
+      # Issue #107 — the text report prints only each check's message, so in
+      # production every failed manifest result names the build command
+      # there, not only in the JSON remediation.
+      context "with every way the manifest check fails in production" do
+        before { Rails.env = ActiveSupport::StringInquirer.new("production") }
+
+        # Each way it fails: what to write (the client manifest, Vite's
+        # manifest, the bootstrap script) for {#write_build}.
+        def self.failures
+          dev_entry = { "id" => "/LikeButton.jsx", "name" => "LikeButton", "chunks" => [],
+                        "_sourceFile" => "/app/LikeButton.jsx" }
+          this_ruact = JSON.generate("__ruact__" => { "version" => Ruact::VERSION })
+          with = ->(entries) { JSON.generate(JSON.parse(this_ruact).merge(entries)) }
+          bootstrap = { "file" => "assets/bootstrap-abc.js" }
+          {
+            "no manifest" => {},
+            "a manifest that is not JSON" => { manifest: "{ not json" },
+            "JSON that is not a manifest" => { manifest: "[]" },
+            "an entry the loader rejects" => { manifest: with.call("Broken" => nil) },
+            "the dev server's shape" => { manifest: with.call("LikeButton" => dev_entry) },
+            "the dev server's shape the loader also rejects" =>
+              { manifest: with.call("Broken" => nil, "LikeButton" => dev_entry) },
+            "no Vite manifest" => { manifest: this_ruact, vite: nil },
+            "a Vite manifest that is not JSON" => { manifest: this_ruact, vite: "{" },
+            "no bootstrap entry in Vite's manifest" =>
+              { manifest: this_ruact, vite: JSON.generate("other.js" => { "file" => "assets/o.js" }) },
+            "a missing bootstrap script" =>
+              { manifest: this_ruact, vite: JSON.generate(Ruact.bootstrap_virtual_id => bootstrap) },
+            "a build of another ruact" =>
+              { manifest: JSON.generate("__ruact__" => { "version" => "0.0.19" }), script: true },
+            "a build that recorded no version" => { manifest: "{}", script: true }
+          }
+        end
+
+        def build_for(name) = self.class.failures.fetch(name)
+
+        def write_build(manifest: nil, vite: :complete, script: false)
+          make_manifest(manifest) if manifest
+          vite = JSON.generate(Ruact.bootstrap_virtual_id => { "file" => "assets/bootstrap-abc.js" }) if
+            vite == :complete || script
+          dir = tmpdir.join("public", "assets", ".vite")
+          FileUtils.mkdir_p(dir)
+          vite ? File.write(dir.join("manifest.json"), vite) : FileUtils.rm_f(dir.join("manifest.json"))
+          return unless script
+
+          FileUtils.mkdir_p(tmpdir.join("public", "assets", "assets"))
+          File.write(tmpdir.join("public", "assets", "assets", "bootstrap-abc.js"), "")
+        end
+
+        failures.each_key do |name|
+          it "names bin/rails ruact:build in the message on #{name}", :aggregate_failures do
+            write_build(**build_for(name))
+            status, message, remediation = doctor.send(:check_manifest)
+
+            expect(status).to eq(:fail)
+            expect(message).to end_with("— run bin/rails ruact:build")
+            expect(remediation).not_to be_nil
+          end
+        end
+
+        it "keeps the dev server's diagnosis in front of the command" do
+          write_build(**build_for("the dev server's shape the loader also rejects"))
+
+          expect(doctor.send(:check_manifest)[1])
+            .to eq("Manifest at #{path} has the Vite dev server's shape (_sourceFile keys): " \
+                   "no finished production build wrote it — run bin/rails ruact:build")
+        end
+
+        it "replaces the generic fix of a Vite manifest that is not JSON with the command", :aggregate_failures do
+          write_build(**build_for("a Vite manifest that is not JSON"))
+          message = doctor.send(:check_manifest)[1]
+
+          expect(message).to start_with("public/assets/.vite/manifest.json is not valid JSON (")
+          expect(message).not_to include("rebuild the assets")
+        end
+
+        # The build skew's fix (Story 19-3) starts at vite.config when it
+        # imports another installation's plugin: a rebuild alone would build
+        # with that plugin again.
+        it "names the vite.config import of another ruact's plugin before the command", :aggregate_failures do
+          write_build(manifest: "{}", script: true)
+          File.write(tmpdir.join("vite.config.js"),
+                     "import ruact from '/gems/ruact-0.0.6/vendor/javascript/vite-plugin-ruact/index.js';\n")
+          _, message, remediation = doctor.send(:check_manifest)
+
+          expect(message).to end_with("— vite.config.js imports another ruact's Vite plugin: " \
+                                      "fix that import, then run bin/rails ruact:build")
+          expect(remediation).to include("run `rails generate ruact:install`")
+        end
+      end
+
+      %w[development test].each do |env|
+        context "when it runs in #{env}" do
+          before { Rails.env = ActiveSupport::StringInquirer.new(env) }
+
+          it "keeps the development fix for a missing manifest", :aggregate_failures do
+            status, message, remediation = doctor.send(:check_manifest)
+
+            expect([status, message]).to eq([:fail, "Manifest not found — run vite build"])
+            expect(remediation).not_to include("ruact:build")
+          end
+
+          it "fails valid JSON that is not a manifest instead of raising", :aggregate_failures do
+            make_manifest("[]")
+            status, message, remediation = doctor.send(:check_manifest)
+
+            expect(status).to eq(:fail)
+            expect(message).to start_with("Manifest at #{path} could not be loaded (NoMethodError")
+            expect(message).not_to include("ruact:build")
+            expect(remediation).to include("vite build")
+          end
+
+          it "fails a manifest that is not JSON without the production build command", :aggregate_failures do
+            make_manifest("{ not json")
+            status, message, remediation = doctor.send(:check_manifest)
+
+            expect(status).to eq(:fail)
+            expect(message).to start_with("Manifest at #{path} is not valid JSON (")
+            expect(message).not_to include("ruact:build")
+            expect(remediation).to include("vite build")
+          end
+
+          # The incomplete bootstrap entry (#106): the message names the file,
+          # not the production build command.
+          it "fails an incomplete bootstrap entry without the production build command", :aggregate_failures do
+            make_manifest
+            FileUtils.mkdir_p(tmpdir.join("public", "assets", ".vite"))
+            File.write(tmpdir.join("public", "assets", ".vite", "manifest.json"),
+                       JSON.generate(Ruact.bootstrap_virtual_id => { "file" => "assets/bootstrap-abc.js" }))
+            status, message = doctor.send(:check_manifest)
+
+            expect(status).to eq(:fail)
+            expect(message).to include("public/assets/assets/bootstrap-abc.js")
+            expect(message).not_to include("ruact:build")
+          end
+
+          # The production build command is production's fix: elsewhere the
+          # messages of the build skew and of Vite's manifest stay as they were.
+          it "keeps the other messages without the production build command", :aggregate_failures do
+            make_manifest("{}")
+            expect(doctor.send(:check_manifest)[1]).to end_with("this app runs ruact #{Ruact::VERSION}")
+
+            make_manifest
+            FileUtils.mkdir_p(tmpdir.join("public", "assets", ".vite"))
+            File.write(tmpdir.join("public", "assets", ".vite", "manifest.json"), "{")
+            expect(doctor.send(:check_manifest)[1]).to end_with("— rebuild the assets")
+          end
+        end
       end
     end
 
@@ -321,6 +607,39 @@ RSpec.describe Ruact::Doctor do
     end
   end
 
+  # --- divert_stdout! (issue #107) ---
+
+  # `ruact:doctor -- --json` calls it before the app boots. In a separate Ruby
+  # process, since it changes that process's file descriptor 1.
+  describe ".divert_stdout!", :story_21_107 do
+    def run_ruby(script)
+      Open3.capture3(RbConfig.ruby, "-I", File.expand_path("../../lib", __dir__), "-e", script)
+    end
+
+    it "keeps the real standard output for the document and sends everything else to standard error",
+       :aggregate_failures do
+      out, err, status = run_ruby(<<~RUBY)
+        require "logger"
+        require "ruact/doctor"
+        print "before\\n"
+        early_logger = Logger.new(STDOUT)
+        document = Ruact::Doctor.divert_stdout!
+        puts "puts after"
+        STDOUT.write("STDOUT after\\n")
+        early_logger.info("logger created before")
+        Logger.new(STDOUT).info("logger created after")
+        system("echo", "child process after")
+        document.puts('{"ok":true}')
+        exit 3
+      RUBY
+
+      expect(out).to eq("before\n{\"ok\":true}\n")
+      expect(err).to include("puts after", "STDOUT after", "logger created before", "logger created after",
+                             "child process after")
+      expect(status.exitstatus).to eq(3)
+    end
+  end
+
   # --- check_flight_client (Story 18-1) ---
 
   describe "#check_flight_client" do
@@ -393,6 +712,17 @@ RSpec.describe Ruact::Doctor do
       File.write(File.join(dir, "package.json"), "{")
       expect(doctor.send(:check_flight_client).first).to eq(:warn)
     end
+
+    it "reports, as valid UTF-8, a package.json whose bytes are not (issue #107)", :story_21_107 do
+      declare(tmpdir, "react-server-dom-webpack" => "19.3.0")
+      dir = File.join(tmpdir, "node_modules", "react-server-dom-webpack")
+      FileUtils.mkdir_p(dir)
+      File.binwrite(File.join(dir, "package.json"), "{\"a\": \xFF}".b)
+
+      status, message, = doctor.send(:run_check, :flight_client)
+
+      expect([status, message.valid_encoding?]).to eq([:warn, true])
+    end
   end
 
   # --- check_vite ---
@@ -420,6 +750,55 @@ RSpec.describe Ruact::Doctor do
       it "message is 'Vite not accessible at localhost:5173 — run npm run dev'" do
         _, msg = doctor.send(:check_vite)
         expect(msg).to eq("Vite not accessible at localhost:5173 — run npm run dev")
+      end
+    end
+
+    # Issue #107 — a production app serves its compiled build and never talks
+    # to the dev server: the check passes there without connecting. The entry
+    # stays in the report, so the list of checks is the same everywhere. The
+    # test environment connects, like development.
+    context "when it runs in production (issue #107)", :story_21_107 do
+      around do |example|
+        original = Rails.env.to_s
+        Rails.env = ActiveSupport::StringInquirer.new("production")
+        example.run
+      ensure
+        Rails.env = ActiveSupport::StringInquirer.new(original)
+      end
+
+      before { allow(TCPSocket).to receive(:new).and_raise(Errno::ECONNREFUSED) }
+
+      it "passes without opening a connection", :aggregate_failures do
+        status, message = doctor.send(:check_vite)
+
+        expect(status).to eq(:pass)
+        expect(message).to eq("Vite dev server not needed: a production app serves its compiled build")
+        expect(TCPSocket).not_to have_received(:new)
+      end
+
+      it "keeps the vite entry in the --json report" do
+        names = doctor.as_json["checks"].map { |c| c["name"] }
+
+        expect(names).to eq(described_class::CHECKS.map(&:to_s))
+      end
+    end
+
+    %w[development test].each do |env|
+      context "when it runs in #{env} (issue #107)", :story_21_107 do
+        around do |example|
+          original = Rails.env.to_s
+          Rails.env = ActiveSupport::StringInquirer.new(env)
+          example.run
+        ensure
+          Rails.env = ActiveSupport::StringInquirer.new(original)
+        end
+
+        it "connects to localhost:5173", :aggregate_failures do
+          allow(TCPSocket).to receive(:new).and_raise(Errno::ECONNREFUSED)
+
+          expect(doctor.send(:check_vite).first).to eq(:fail)
+          expect(TCPSocket).to have_received(:new).with("localhost", 5173)
+        end
       end
     end
   end
@@ -781,6 +1160,90 @@ end
 
         expect(status).to eq(:warn)
         expect(message).to include("application.html.erb").and include("ruact_head_assets")
+      end
+    end
+
+    # Issue #107 — a bootstrap entry that is not an object (or a Vite manifest
+    # that is not one) has no CSS to read. The check reads none and answers as
+    # it does without an entry, instead of raising and taking the whole report
+    # down with it; the manifest check reports the entry as incomplete.
+    context "when the bootstrap entry, or Vite's manifest, is not an object (issue #107)", :story_21_107 do
+      def write_vite_manifest_text(text)
+        dir = tmpdir.join("public", "assets", ".vite")
+        FileUtils.mkdir_p(dir)
+        File.write(dir.join("manifest.json"), text)
+      end
+
+      # What the check says with no Vite manifest at all, for the same layout.
+      def without_build
+        FileUtils.rm_f(tmpdir.join("public", "assets", ".vite", "manifest.json"))
+        doctor.send(:check_head_assets)
+      end
+
+      entries = { "an array" => [], "a number" => 5, "a float" => 1.5, "true" => true, "false" => false,
+                  "null" => nil, "a string" => "assets/bootstrap.css" }
+      manifests = { "an array" => "[]", "null" => "null", "a number" => "5",
+                    "a string" => JSON.generate("virtual:ruact/bootstrap css") }
+
+      {
+        "the app's own layout without the helper" => "<html><head></head><body></body></html>",
+        "the app's own layout with the helper" => "<html><head><%= ruact_head_assets %></head><body></body></html>"
+      }.each do |layout, head|
+        context "with #{layout}" do
+          before { write_head(head) }
+
+          entries.each do |name, value|
+            it "answers as without a build when the entry is #{name}" do
+              write_manifest(value)
+              result = doctor.send(:check_head_assets)
+
+              expect(result).to eq(without_build)
+            end
+          end
+
+          manifests.each do |name, text|
+            it "answers as without a build when Vite's manifest is #{name}" do
+              write_vite_manifest_text(text)
+              result = doctor.send(:check_head_assets)
+
+              expect(result).to eq(without_build)
+            end
+          end
+        end
+      end
+
+      context "when the manifest check reads the same entry" do
+        around do |example|
+          original = Rails.env.to_s
+          example.run
+        ensure
+          Rails.env = ActiveSupport::StringInquirer.new(original)
+        end
+
+        before { make_manifest }
+
+        entries.each do |name, value|
+          it "reports the entry as incomplete in production when it is #{name}", :aggregate_failures do
+            Rails.env = ActiveSupport::StringInquirer.new("production")
+            write_manifest(value)
+            status, message = doctor.send(:check_manifest)
+
+            expect(status).to eq(:fail)
+            expect(message).to include("the file of the virtual:ruact/bootstrap entry in " \
+                                       "public/assets/.vite/manifest.json is missing")
+            expect(message).to end_with("— run bin/rails ruact:build")
+          end
+
+          it "reports the entry as incomplete in development when it is #{name}", :aggregate_failures do
+            Rails.env = ActiveSupport::StringInquirer.new("development")
+            write_manifest(value)
+            status, message = doctor.send(:check_manifest)
+
+            expect(status).to eq(:fail)
+            expect(message).to include("the file of the virtual:ruact/bootstrap entry")
+            expect(message).not_to include("ruact:build")
+          end
+        end
       end
     end
 
@@ -1492,6 +1955,233 @@ end
       # exactly once — proving #results is computed once, not per consumer.
       doctor.as_json
       expect(TCPSocket).to have_received(:new).once
+    end
+  end
+
+  # Issue #107 — a check that raises is reported as failed, with the error's
+  # class and the first line of its message, and every other check still
+  # runs: one check cannot stop the report.
+  describe "#results when a check raises (issue #107)", :story_21_107 do
+    let(:doctor) { described_class.new }
+
+    let(:index) { ->(name) { described_class::CHECKS.index(name) } }
+
+    before do
+      make_manifest
+      make_controller(with_include: true)
+      make_layout(with_sentinel: true)
+      allow(TCPSocket).to receive(:new).and_return(instance_double(TCPSocket, close: nil))
+    end
+
+    around do |example|
+      original = Rails.env.to_s
+      example.run
+    ensure
+      Rails.env = ActiveSupport::StringInquirer.new(original)
+    end
+
+    it "fails that check with the error's class and first message line, and runs every other one",
+       :aggregate_failures do
+      expected = described_class.new.results
+      allow(TCPSocket).to receive(:new).and_return(instance_double(TCPSocket, close: nil))
+      allow(doctor).to receive(:check_controller).and_raise(ArgumentError, "string contains null byte\nmore")
+
+      computed = doctor.results
+
+      expect(computed.length).to eq(described_class::CHECKS.length)
+      status, message, remediation = computed[index.call(:controller)]
+      expect(status).to eq(:fail)
+      expect(message).to eq("The controller check could not run (ArgumentError: string contains null byte)")
+      expect(remediation).to include("stopped on an error", "ruact/issues")
+      expect(remediation).not_to include("ruact:build")
+      described_class::CHECKS.each_with_index do |name, i|
+        expect(computed[i]).to eq(expected[i]), name.to_s unless name == :controller
+      end
+    end
+
+    it "names only the class when the error has no message" do
+      allow(doctor).to receive(:check_layout).and_raise(RuntimeError, "")
+
+      expect(doctor.results[index.call(:layout)][1]).to eq("The layout check could not run (RuntimeError)")
+    end
+
+    it "keeps the JSON document valid when the error's message is not valid UTF-8" do
+      allow(doctor).to receive(:check_layout).and_raise(ArgumentError, (+"bad \xFF byte").force_encoding("UTF-8"))
+
+      expect(JSON.parse(JSON.generate(doctor.as_json))["checks"][index.call(:layout)]["message"])
+        .to eq("The layout check could not run (ArgumentError: bad \uFFFD byte)")
+    end
+
+    it "keeps the JSON document valid when the error's message is binary" do
+      allow(doctor).to receive(:check_layout).and_raise(ArgumentError, "bad \xFF byte".b)
+
+      expect(JSON.parse(JSON.generate(doctor.as_json))["checks"][index.call(:layout)]["message"])
+        .to eq("The layout check could not run (ArgumentError: bad \uFFFD byte)")
+    end
+
+    it "names the rebuild after a binary message from a build check in production, in text and JSON",
+       :aggregate_failures do
+      Rails.env = ActiveSupport::StringInquirer.new("production")
+      allow(doctor).to receive(:check_manifest).and_raise(ArgumentError, "bad \xFF byte".b)
+      expected = "The manifest check could not run (ArgumentError: bad \uFFFD byte) — run bin/rails ruact:build"
+
+      expect(JSON.parse(JSON.generate(doctor.as_json))["checks"][index.call(:manifest)]["message"]).to eq(expected)
+      expect(capture_stdout { expect(doctor.run).to be false }).to include("✗ #{expected}")
+    end
+
+    it "converts a message in another encoding to UTF-8" do
+      allow(doctor).to receive(:check_layout).and_raise(ArgumentError, (+"caf\xE9").force_encoding("ISO-8859-1"))
+
+      expect(JSON.parse(JSON.generate(doctor.as_json))["checks"][index.call(:layout)]["message"])
+        .to eq("The layout check could not run (ArgumentError: café)")
+    end
+
+    it "reads a message in an encoding Ruby cannot convert as UTF-8" do
+      allow(doctor).to receive(:check_layout).and_raise(ArgumentError, (+"oops").force_encoding("UTF-7"))
+
+      expect(JSON.parse(JSON.generate(doctor.as_json))["checks"][index.call(:layout)]["message"])
+        .to eq("The layout check could not run (ArgumentError: oops)")
+    end
+
+    it "converts an error class name in another encoding to UTF-8" do
+      error = Class.new(StandardError) { def self.to_s = (+"Caf\xE9Error").force_encoding("ISO-8859-1") }
+      allow(doctor).to receive(:check_layout).and_raise(error, (+"caf\xE9").force_encoding("ISO-8859-1"))
+
+      expect(JSON.parse(JSON.generate(doctor.as_json))["checks"][index.call(:layout)]["message"])
+        .to eq("The layout check could not run (CaféError: café)")
+    end
+
+    it "names an error class whose name is nil as Ruby prints it" do
+      error = Class.new(StandardError) { def self.to_s = name }
+      allow(doctor).to receive(:check_layout).and_raise(error, "oops")
+
+      expect(doctor.results[index.call(:layout)][1])
+        .to match(/\AThe layout check could not run \(#<Class:0x\h+>: oops\)\z/)
+    end
+
+    it "names only the class when reading the error's message raises" do
+      error = ArgumentError.new("unused")
+      error.define_singleton_method(:message) { raise "cannot render" }
+      allow(doctor).to receive(:check_layout).and_raise(error)
+
+      expect(doctor.results[index.call(:layout)][1]).to eq("The layout check could not run (ArgumentError)")
+    end
+
+    it "keeps the report valid when a check's own result carries invalid UTF-8", :aggregate_failures do
+      bad = (+"bad \xFF byte").force_encoding("UTF-8")
+      allow(doctor).to receive(:check_flight_client).and_return([:warn, "Flight client: #{bad}", "fix #{bad}"])
+
+      check = JSON.parse(JSON.generate(doctor.as_json))["checks"][index.call(:flight_client)]
+
+      expect(check).to include("message" => "Flight client: bad \uFFFD byte", "remediation" => "fix bad \uFFFD byte")
+      expect(capture_stdout { doctor.run }).to include("⚠ Flight client: bad \uFFFD byte")
+    end
+
+    it "lets an Interrupt, a signal and an exit through" do
+      [Interrupt.new, SignalException.new("TERM"), SystemExit.new(1)].each do |error|
+        allow(doctor).to receive(:check_vite).and_raise(error)
+
+        expect { doctor.results }.to raise_error(error.class)
+      end
+    end
+
+    it "keeps the JSON document's shape, with the failed check in it", :aggregate_failures do
+      allow(doctor).to receive(:check_streaming).and_raise(Errno::EACCES, "app/controllers")
+
+      report = doctor.as_json
+
+      expect(JSON.parse(JSON.generate(report))).to eq(report)
+      expect(report.keys).to eq(%w[schema_version status checks])
+      expect(report["schema_version"]).to eq(described_class::SCHEMA_VERSION)
+      expect(report["status"]).to eq("fail")
+      expect(report["checks"].map { |c| c["name"] }).to eq(described_class::CHECKS.map(&:to_s))
+      report["checks"].each do |check|
+        expect(check.keys).to eq(%w[name status message remediation])
+      end
+      expect(report["checks"][index.call(:streaming)]).to include(
+        "status" => "fail",
+        "message" => "The streaming check could not run (Errno::EACCES: Permission denied - app/controllers)",
+        "remediation" => a_string_including("stopped on an error")
+      )
+    end
+
+    it "prints every check in text, the failed one with ✗, runs each check once, and fails the run",
+       :aggregate_failures do
+      allow(doctor).to receive(:check_flight_client).and_raise(ArgumentError, "bad")
+      allow(doctor).to receive(:check_layout).and_call_original
+
+      out = capture_stdout { expect(doctor.run).to be false }
+
+      expect(out.lines.length).to eq(described_class::CHECKS.length + 2)
+      expect(out).to include("✗ The flight_client check could not run (ArgumentError: bad)",
+                             "Run rails ruact:doctor -- --json for how to fix each failure")
+      expect(doctor).to have_received(:check_flight_client).once
+      expect(doctor).to have_received(:check_layout).once
+      expect(TCPSocket).to have_received(:new).once
+    end
+
+    context "when a check that reads the build raises" do
+      before { allow(doctor).to receive(:check_manifest).and_raise(ArgumentError, "string contains null byte") }
+
+      it "names bin/rails ruact:build in production, in the message and the remediation", :aggregate_failures do
+        Rails.env = ActiveSupport::StringInquirer.new("production")
+
+        _status, message, remediation = doctor.results[index.call(:manifest)]
+
+        expect(message).to eq("The manifest check could not run (ArgumentError: string contains null byte) " \
+                              "— run bin/rails ruact:build")
+        expect(remediation).to include("bin/rails ruact:build")
+      end
+
+      it "leaves the command out of the message elsewhere", :aggregate_failures do
+        Rails.env = ActiveSupport::StringInquirer.new("development")
+
+        _status, message, = doctor.results[index.call(:manifest)]
+
+        expect(message).to eq("The manifest check could not run (ArgumentError: string contains null byte)")
+      end
+    end
+
+    context "with build files the checks cannot read, in production" do
+      before { Rails.env = ActiveSupport::StringInquirer.new("production") }
+
+      it "fails the manifest check on a NUL in the bootstrap entry's file name", :aggregate_failures do
+        FileUtils.mkdir_p(tmpdir.join("public", "assets", ".vite"))
+        File.write(tmpdir.join("public", "assets", ".vite", "manifest.json"),
+                   JSON.generate("virtual:ruact/bootstrap" => { "file" => "assets/bad\u0000.js" }))
+
+        report = doctor.as_json
+
+        expect(report["checks"][index.call(:manifest)]).to include(
+          "status" => "fail",
+          "message" => a_string_including("The manifest check could not run (ArgumentError: ",
+                                          "— run bin/rails ruact:build")
+        )
+        expect(report["checks"][index.call(:head_assets)]["status"]).to eq("pass")
+      end
+
+      it "fails the head-assets check on a directory at Vite's manifest path", :aggregate_failures do
+        FileUtils.mkdir_p(tmpdir.join("public", "assets", ".vite", "manifest.json"))
+
+        report = doctor.as_json
+
+        expect(report["checks"][index.call(:head_assets)]).to include(
+          "status" => "fail",
+          "message" => a_string_including("The head_assets check could not run (Errno::EISDIR: ",
+                                          "— run bin/rails ruact:build"),
+          "remediation" => a_string_including("bin/rails ruact:build")
+        )
+        expect(report["checks"][index.call(:manifest)]["status"]).to eq("fail")
+      end
+    end
+
+    def capture_stdout
+      original = $stdout
+      $stdout = StringIO.new
+      yield
+      $stdout.string
+    ensure
+      $stdout = original
     end
   end
 

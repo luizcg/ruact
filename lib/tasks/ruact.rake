@@ -10,15 +10,50 @@ namespace :ruact do
   # an isolated Rake::Application — does not warn about constant redefinition.
   json_mode = -> { ARGV.include?("--json") }
 
+  # Issue #107 — the stream `ruact:doctor_mode` keeps for the JSON document.
+  json_document = nil
+
+  # Issue #107 — whether the command runs `ruact:doctor` itself: one of the
+  # tasks Rake was given (`bin/rails ruact:doctor -- --json` gives
+  # `ruact:doctor` alone; `--` and `--json` are not tasks). Compared without
+  # its `[args]`, and without a leading `rake:` (the root scope), which Rake's
+  # task lookup strips: `rake rake:ruact:doctor` runs the doctor too.
+  doctor_command = lambda do
+    Rake.application.top_level_tasks.any? { |name| name[/[^\[]+/].to_s.delete_prefix("rake:") == "ruact:doctor" }
+  end
+
+  # Issue #107 — runs before `:environment` boots the app. The doctor reports
+  # a missing or unloadable client manifest, so its boot must not stop on one
+  # (`Ruact.doctor_mode?`); a server boot never runs this task. With `--json`,
+  # standard output is diverted to standard error here, so what the boot
+  # writes there from now on — log lines, other gems' notices — does not
+  # precede the document. What the Rakefile printed while it loaded the app's
+  # configuration (`config/application.rb`, `Bundler.require`) came before any
+  # task ran, and is not diverted. Effective only when the command runs
+  # `ruact:doctor`: named by hand in front of another task
+  # (`rake ruact:doctor_mode environment`), it changes nothing. Rake's
+  # `--multitask` is not supported. No `desc` — it is not a command.
+  task :doctor_mode do
+    next unless doctor_command.call
+
+    Ruact.doctor_mode = true
+    if json_mode.call
+      require "ruact/doctor"
+      json_document = Ruact::Doctor.divert_stdout!
+    end
+  end
+
   desc "Check ruact installation and configuration (FR27). Append `-- --json` " \
        "for a machine-readable report (EXPERIMENTAL shape — gate on schema_version)."
-  task doctor: :environment do
+  task doctor: ["ruact:doctor_mode", :environment] do
     require "ruact/doctor"
 
     if json_mode.call
       require "json"
       report = Ruact::Doctor.new.as_json
-      puts JSON.pretty_generate(report)
+      out = json_document || $stdout
+      out.puts JSON.pretty_generate(report)
+      out.flush
       exit 1 unless report["status"] == "pass"
     else
       exit 1 unless Ruact::Doctor.run

@@ -54,6 +54,8 @@ RSpec.configure do |config|
     # their `ruact:build_mode` prerequisite would switch off the production
     # manifest check for every later example.
     Ruact.build_mode = false
+    # Issue #107 — the same for `ruact:doctor`'s `ruact:doctor_mode`.
+    Ruact.doctor_mode = false
     # Story 9.3: specs that set `Rails.logger = instance_double(Logger)` (e.g.
     # railtie_spec, configuration_spec) leave a per-example double on the global
     # after they finish; rspec then refuses to call it from the NEXT example.

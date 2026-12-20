@@ -87,6 +87,29 @@ module Ruact
       new.run
     end
 
+    # Issue #107 — `ruact:doctor -- --json` promises the JSON document alone
+    # on standard output, but the app it boots may write there first: Rails 8
+    # logs to STDOUT in production, and other gems print notices. Called by
+    # the doctor's first task, before `:environment` boots the app, this keeps
+    # a stream on the real standard output for the document and points file
+    # descriptor 1 at standard error, so whatever writes to it afterwards — a
+    # logger created before or after, a child process — lands on standard
+    # error. What was written before the call stays on standard output: with
+    # Rake, that is what the Rakefile printed while it loaded the app's
+    # configuration (`config/application.rb`, gems printing when
+    # `Bundler.require` loads them). Changes the whole process.
+    #
+    # @param stdout [IO] the standard output to divert
+    # @param stderr [IO] where everything else goes
+    # @return [IO] a stream on the original standard output, for the document
+    def self.divert_stdout!(stdout: STDOUT, stderr: STDERR) # rubocop:disable Style/GlobalStdStream
+      stdout.flush
+      document = stdout.dup
+      document.sync = true
+      stdout.reopen(stderr)
+      document
+    end
+
     def run
       puts "[ruact] Health check"
       computed = results
@@ -106,9 +129,13 @@ module Ruact
     # (human path) and {#as_json} (JSON path) so a check like `check_vite` — which
     # opens a socket — never runs twice. (Story 15.3)
     #
+    # Issue #107 — a check that raises a StandardError is reported as failed,
+    # naming the error, and the other checks still run: one check cannot stop
+    # the report. Interrupts, signals and exits are not rescued.
+    #
     # @return [Array<Array>] one tuple per check, in {CHECKS} order.
     def results
-      CHECKS.map { |check| send(:"check_#{check}") }
+      CHECKS.map { |check| run_check(check) }
     end
 
     # @param computed [Array<Array>] result tuples (defaults to a fresh {#results} run).
@@ -146,6 +173,60 @@ module Ruact
 
     private
 
+    # Issue #107 — the checks that read the client build. In production a
+    # failure of theirs names the command that rebuilds it, as every failed
+    # manifest result does.
+    BUILD_CHECKS = %i[manifest head_assets].freeze
+    private_constant :BUILD_CHECKS
+
+    # Issue #107 — the start of the fix for a check that raised.
+    CHECK_RAISED = "The check stopped on an error instead of giving a result: most likely a file it reads is " \
+                   "corrupt or cannot be read (the message names the error)."
+    private_constant :CHECK_RAISED
+
+    # Each text of the result reaches the report as valid UTF-8: a check may
+    # quote bytes from a file it read, which the report and JSON cannot print.
+    def run_check(check)
+      send(:"check_#{check}").map { |part| part.is_a?(String) ? utf8(part) : part }
+    rescue StandardError => e
+      check_raised_result(check, e)
+    end
+
+    # A failed result for a check that raised: the error's class and the
+    # first line of its message. For a check that reads the build, the fix
+    # is the rebuild (in production, in the message too); for another, what
+    # the error names, then an issue if it persists.
+    def check_raised_result(check, error)
+      name = utf8(error.class)
+      detail = utf8(error_message(error)).lines.first.to_s.strip
+      message = "The #{check} check could not run (#{detail.empty? ? name : "#{name}: #{detail}"})"
+      return [:fail, in_production(message), "#{CHECK_RAISED} #{REBUILD}"] if BUILD_CHECKS.include?(check)
+
+      [:fail, message,
+       "#{CHECK_RAISED} Fix or remove what it names, then run bin/rails ruact:doctor again; if it still fails, " \
+       "report it at https://github.com/luizcg/ruact/issues with this output."]
+    end
+
+    # The error's message, or none when reading it raises too.
+    def error_message(error)
+      error.message
+    rescue StandardError
+      ""
+    end
+
+    # A text as valid UTF-8, for the report and the JSON document: binary
+    # text, and text in an encoding Ruby cannot convert, is read as UTF-8;
+    # another encoding is converted; what is left invalid becomes U+FFFD.
+    def utf8(text)
+      # Interpolated, not to_s: Ruby prints the object when its to_s is not a String.
+      text = "#{text}" # rubocop:disable Style/RedundantInterpolation
+      return text.dup.force_encoding(Encoding::UTF_8).scrub if text.encoding == Encoding::BINARY
+
+      text.encode(Encoding::UTF_8, invalid: :replace, undef: :replace, replace: "\uFFFD").scrub
+    rescue EncodingError
+      text.dup.force_encoding(Encoding::UTF_8).scrub
+    end
+
     # Story 19-3 — the manifest also says which ruact built the JavaScript; a
     # build by another one (or by one that recorded none, 0.0.21 and before)
     # fails: the page then runs another release's runtime against this server.
@@ -156,36 +237,110 @@ module Ruact
     # after the build ({ClientBuild.missing_bootstrap_files}): in production
     # Vite's manifest and the entry are required; in development the dev
     # server serves the bootstrap, so only a build that is there is checked.
+    #
+    # Issue #107 — in production a missing manifest, or one that cannot be
+    # loaded, names the production build as the fix, in the message too (the
+    # text report prints only the message). The manifest is loaded the way
+    # the server loads it ({ClientManifest.load}): what the server's boot
+    # cannot load fails here, rather than stopping the doctor. The file is read
+    # once, and that one copy is checked ({ClientManifest.parse}), so a build
+    # writing it meanwhile cannot mix two documents into a pass. The dev
+    # server's shape is named first, before a failure of the loader. Every
+    # failure in production names `bin/rails ruact:build` in its message, the
+    # line the text report prints; for a build of another ruact, after a
+    # vite.config import of another installation's plugin, since a rebuild
+    # alone would build with that plugin again.
     def check_manifest
       path = manifest_path
-      unless Pathname(path).exist?
-        return [:fail, "Manifest not found — run vite build",
-                "Run vite build (or bin/dev) to generate the client manifest."]
-      end
+      return missing_manifest_result(path) unless Pathname(path).exist?
 
-      json = JSON.parse(File.read(path))
+      raw = read_manifest(path)
+      json = JSON.parse(raw)
       return development_manifest_result(path) if Rails.env.production? && development_manifest?(json)
+
+      manifest = parse_client_manifest(raw)
 
       missing = ClientBuild.missing_bootstrap_files(Pathname(Rails.root), required: Rails.env.production?)
       return missing_bootstrap_files_result(missing) unless missing.empty?
 
-      built = ClientManifest.from_hash(json).build_version
+      built = manifest.build_version
       return [:pass, "Manifest found at #{path} (built by ruact #{built})"] unless BuildSkew.skewed?(built)
 
       by = built ? "ruact #{built}" : "a ruact that did not record its version (0.0.21 or before)"
-      [:fail, "Manifest at #{path} was built by #{by}; this app runs ruact #{Ruact::VERSION}",
-       BuildSkew.remedy(Rails.root)]
+      message = "Manifest at #{path} was built by #{by}; this app runs ruact #{Ruact::VERSION}"
+      [:fail, in_production(message) { skew_fix }, BuildSkew.remedy(Rails.root)]
     rescue JSON::ParserError => e
-      [:fail, "Manifest at #{path} is not valid JSON (#{e.message.lines.first.strip})",
-       "Rebuild it: run vite build (or bin/dev)."]
+      unloadable_manifest_result(path, "is not valid JSON (#{e.message.lines.first.strip})")
+    rescue Unloadable => e
+      unloadable_manifest_result(path, "could not be loaded (#{e.message})")
     rescue ClientBuild::Error => e
-      [:fail, e.message, REBUILD]
+      # Vite's manifest is not JSON: in production the command replaces the
+      # generic "rebuild the assets" that `ruact:build` itself prints.
+      message = Rails.env.production? ? e.message.delete_suffix(" — rebuild the assets") : e.message
+      [:fail, in_production(message), REBUILD]
+    end
+
+    # Issue #107 — the command that rebuilds a production app's client.
+    BUILD_COMMAND = "bin/rails ruact:build"
+    private_constant :BUILD_COMMAND
+
+    # Issue #107 — a failed manifest result's message, with the fix in it in
+    # production, where the text report prints only the message: the block's
+    # sentence, or the command. Elsewhere the message stays as it was.
+    def in_production(message)
+      return message unless Rails.env.production?
+
+      "#{message} — #{block_given? ? yield : "run #{BUILD_COMMAND}"}"
+    end
+
+    # The build skew's fix in a sentence: the rebuild, after the vite.config
+    # import of another installation's plugin when there is one
+    # ({BuildSkew.remedy} says how to change it).
+    def skew_fix
+      imported = BuildSkew.foreign_plugin_import(Rails.root)
+      return "run #{BUILD_COMMAND}" unless imported
+
+      "#{imported[:config]} imports another ruact's Vite plugin: fix that import, then run #{BUILD_COMMAND}"
     end
 
     # Issue #106 — the fix for a manifest no finished production build wrote.
     REBUILD = "Rebuild the client for production: bin/rails ruact:build (assets:precompile runs it), " \
               "and fix what made the last build fail."
     private_constant :REBUILD
+
+    # Issue #107 — the fix for a production app with no manifest at all.
+    BUILD = "Build the client for production: bin/rails ruact:build (assets:precompile runs it)."
+    private_constant :BUILD
+
+    # Issue #107 — a manifest the server's loader rejects.
+    class Unloadable < StandardError; end
+    private_constant :Unloadable
+
+    def read_manifest(path)
+      File.read(path)
+    rescue SystemCallError => e
+      raise Unloadable, "#{e.class}: #{e.message}"
+    end
+
+    def parse_client_manifest(raw)
+      ClientManifest.parse(raw)
+    rescue StandardError => e
+      raise Unloadable, "#{e.class}: #{e.message.lines.first&.strip}"
+    end
+
+    def missing_manifest_result(path)
+      return [:fail, in_production("Manifest not found at #{path}"), BUILD] if Rails.env.production?
+
+      [:fail, "Manifest not found — run vite build", "Run vite build (or bin/dev) to generate the client manifest."]
+    end
+
+    def unloadable_manifest_result(path, problem)
+      if Rails.env.production?
+        [:fail, in_production("Manifest at #{path} #{problem}"), REBUILD]
+      else
+        [:fail, "Manifest at #{path} #{problem}", "Rebuild it: run vite build (or bin/dev)."]
+      end
+    end
 
     # The dev server's manifest: some component entry still carries its
     # absolute source path under `_sourceFile`.
@@ -194,16 +349,22 @@ module Ruact
     end
 
     def development_manifest_result(path)
-      [:fail, "Manifest at #{path} has the Vite dev server's shape (_sourceFile keys): " \
-              "no finished production build wrote it",
+      [:fail, in_production("Manifest at #{path} has the Vite dev server's shape (_sourceFile keys): " \
+                            "no finished production build wrote it"),
        REBUILD]
     end
 
     def missing_bootstrap_files_result(missing)
-      [:fail, ClientBuild.incomplete_bootstrap(missing).sub(/\A./, &:upcase), REBUILD]
+      [:fail, in_production(ClientBuild.incomplete_bootstrap(missing).sub(/\A./, &:upcase)), REBUILD]
     end
 
+    # Issue #107 — a production app serves its compiled build and never uses
+    # the dev server, so in production the check passes without connecting.
+    # The entry stays, so the report lists the same checks everywhere.
     def check_vite
+      return [:pass, "Vite dev server not needed: a production app serves its compiled build"] if
+        Rails.env.production?
+
       TCPSocket.new("localhost", 5173).close
       [:pass, "Vite accessible at localhost:5173"]
     rescue Errno::ECONNREFUSED, Errno::EHOSTUNREACH
@@ -489,11 +650,19 @@ module Ruact
 
     # The bootstrap manifest entry, or nil when there is no build to read. Kept
     # here rather than reaching into the view helper's private lookup.
+    #
+    # Issue #107 — only an object is an entry: one that is not (an array, a
+    # number, `true`, a string), or a Vite manifest that is not an object,
+    # gives nil, as no entry does, so the check reads no CSS from it instead
+    # of raising and stopping the whole report. The manifest check reports
+    # such an entry as incomplete ({ClientBuild.missing_bootstrap_files}).
     def doctor_manifest_entry
       manifest_path = ClientBuild.vite_manifest_path(Pathname(Rails.root))
       return nil unless File.exist?(manifest_path)
 
-      JSON.parse(File.read(manifest_path))[Ruact.bootstrap_virtual_id]
+      manifest = JSON.parse(File.read(manifest_path))
+      entry = manifest[Ruact.bootstrap_virtual_id] if manifest.is_a?(Hash)
+      entry if entry.is_a?(Hash)
     rescue JSON::ParserError
       :unreadable
     end
