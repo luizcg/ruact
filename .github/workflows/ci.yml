@@ -262,7 +262,10 @@ jobs:
     # drawn only in development left no server function in its output, then
     # starts the production server with no Vite dev server, submits the
     # scaffold's form in Chromium, and reads the post back from the production
-    # database.
+    # database. Issue #109: the app keeps Git, is committed before the install,
+    # and the run fails if Git would take node_modules or the client manifest
+    # after the install, after a second install (which must also leave
+    # .gitignore and `git status` unchanged) or after the build.
     name: Clean production build (fresh scaffold)
     runs-on: ubuntu-latest
     defaults:

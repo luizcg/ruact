@@ -139,6 +139,8 @@ For agents driving the app rather than writing one component: `rails generate ru
 
 The build needs no manifest and no development boot beforehand, and replaces a manifest it cannot read. The server does: a production boot without `public/react-client-manifest.json` stops with `Ruact::ManifestError`.
 
+The manifest is a build artifact, so Git does not keep it: `rails generate ruact:install` adds `/public/react-client-manifest.json` and `/node_modules/` to `.gitignore`. An app that committed the manifest before stops tracking it with `git rm --cached public/react-client-manifest.json`; with a custom `Ruact.config.manifest_path`, add a rule for that path.
+
 In Docker, the build stage needs Node; the final image does not. In the build stage of the Dockerfile `rails new` writes, install it the way Rails' own Dockerfile does for a JavaScript bundler, before `COPY . .`:
 
 ```dockerfile

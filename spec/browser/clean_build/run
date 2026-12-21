@@ -2,8 +2,11 @@
 # Issue #105 — a clean production build, against this checkout:
 #
 #   1. a fresh app: `rails new --skip-javascript`, ruact by path to this
-#      checkout, `ruact:install`, `ruact:scaffold Post title:string body:text`,
-#      `db:migrate`
+#      checkout, committed to its own Git repository, then `ruact:install`,
+#      run twice, `ruact:scaffold Post title:string body:text`, `db:migrate`;
+#      after each install Git must ignore node_modules and keep
+#      package-lock.json, and the second install must leave .gitignore and
+#      `git status` as the first left them (issue #109)
 #   2. a development-only route to a server function (BUG-10), shown to
 #      reach a development generate
 #   3. a clean checkout of it: no node_modules, no public/assets, no client
@@ -18,6 +21,9 @@
 #      SECRET_KEY_BASE_DUMMY, and the scaffold's form submitted in Chromium
 #      (e2e/scaffold_form.spec.mjs)
 #   6. the post, read back from the production database
+#
+# Git is checked after the build too: the client manifest it writes must be
+# ignored, like node_modules (issue #109).
 #
 # Needs Ruby, Node and network access for `rails new`'s bundle. Uses port 4193
 # and requires 5173 (Vite's) to be free. Each run works in a directory of its
@@ -45,6 +51,15 @@ POST_TITLE="Built from a clean checkout $(date +%s)"
 
 # The app is generated and run on its own bundle, never this shell's.
 unset BUNDLE_GEMFILE BUNDLE_BIN_PATH RUBYOPT
+# ... and on its own Git repository. A Git hook, or any shell that exported
+# them, hands this script GIT_DIR, GIT_WORK_TREE or GIT_INDEX_FILE: they survive
+# every `cd`, so `git init`, `git config` and `git add -A` below would write
+# that other repository. Git lists its repository-local variables itself; the
+# discovery ones are added.
+# shellcheck disable=SC2046
+unset $(git rev-parse --local-env-vars) GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
+  GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE GIT_CEILING_DIRECTORIES \
+  GIT_DISCOVERY_ACROSS_FILESYSTEM
 
 for port in $PORT 5173; do
   if lsof -ti "tcp:$port" >/dev/null 2>&1; then
@@ -80,14 +95,74 @@ fi
 RAILS=$(ruby -e 'puts Gem::Specification.find_all_by_name("rails", "~> #{ARGV[0]}.0").map(&:version).max' "$RAILS_VERSION")
 echo "rails $RAILS"
 # Kamal stays: without it, Rails 8.1 leaves the production databases unnamed.
-rails "_${RAILS}_" new "$APP" --skip-javascript --skip-git --skip-thruster \
+# With Git (issue #109): its .gitignore and `git init` are what the Git checks
+# below read. --no-rc: a ~/.railsrc (a --skip-git in it, say) must not change
+# the app.
+rails "_${RAILS}_" new "$APP" --no-rc --skip-javascript --skip-thruster \
   --skip-ci --skip-brakeman --skip-rubocop >"$WORK/rails-new.log"
 
+# Issue #109 — what a first `git add -A` would take: no file under
+# node_modules/ or public/assets/ and no client manifest, while
+# package-lock.json stays listed for Git. $1 names the step just run.
+check_git() {
+  local untracked leaked
+  untracked=$(git ls-files --others --exclude-standard)
+  leaked=$(grep -E '^(node_modules/|public/assets/|public/react-client-manifest\.json$)' <<<"$untracked" || true)
+  if [ -n "$leaked" ]; then
+    head -5 <<<"$leaked" >&2
+    echo "after $1, Git would commit $(grep -c . <<<"$leaked") file(s) it must ignore" >&2
+    exit 1
+  fi
+  git check-ignore -q node_modules || { echo "after $1, Git does not ignore node_modules" >&2; exit 1; }
+  if git check-ignore -q package-lock.json; then
+    echo "after $1, Git ignores package-lock.json" >&2
+    exit 1
+  fi
+  grep -qx package-lock.json <<<"$untracked" || { echo "after $1, Git does not list package-lock.json" >&2; exit 1; }
+  echo "after $1: $(grep -c . <<<"$untracked") untracked file(s), none under node_modules/ or public/assets/, no client manifest"
+}
+
 cd "$APP"
-step "ruact from $GEM_ROOT, install, scaffold, migrate"
+# The app must be the root of its own repository before anything is staged:
+# Rails goes on when `git init` fails, and the app would then sit in whatever
+# repository encloses CLEAN_BUILD_DIR, whose files `git add -A` would commit.
+toplevel=$(git rev-parse --show-toplevel 2>/dev/null || true)
+if [ -z "$toplevel" ] || [ "$(cd "$toplevel" && pwd -P)" != "$(pwd -P)" ]; then
+  echo "the app is not the root of its own Git repository (toplevel: ${toplevel:-none}); nothing was staged" >&2
+  exit 1
+fi
+# Only the app's .gitignore counts, not the developer's global ignore file.
+git config core.excludesFile /dev/null
+
+step "ruact from $GEM_ROOT, the app committed before the install"
 echo "gem \"ruact\", path: \"$GEM_ROOT\"" >>Gemfile
 bundle install --quiet
+git add -A
+git -c user.name=clean-build -c user.email=clean-build@example.invalid commit --quiet -m "rails new, ruact by path"
+
+step "ruact:install, and Git after it (issue #109)"
 bin/rails generate ruact:install >"$WORK/install.log"
+git status --short
+check_git "the install"
+cp .gitignore "$WORK/gitignore.after-install"
+git status --porcelain --untracked-files=all >"$WORK/status.after-install"
+
+step "ruact:install again, and Git after it (issue #109)"
+bin/rails generate ruact:install </dev/null >"$WORK/install-again.log"
+cmp .gitignore "$WORK/gitignore.after-install" || {
+  diff "$WORK/gitignore.after-install" .gitignore >&2 || true
+  echo "the second install changed .gitignore" >&2
+  exit 1
+}
+git status --porcelain --untracked-files=all >"$WORK/status.after-install-again"
+cmp "$WORK/status.after-install" "$WORK/status.after-install-again" || {
+  diff "$WORK/status.after-install" "$WORK/status.after-install-again" >&2 || true
+  echo "the second install changed git status" >&2
+  exit 1
+}
+check_git "the repeat install"
+
+step "scaffold, migrate"
 bin/rails generate ruact:scaffold Post title:string body:text >"$WORK/scaffold.log"
 bin/rails db:migrate >"$WORK/migrate.log"
 
@@ -141,6 +216,11 @@ for output in app/javascript/.ruact/server-functions.ts tmp/cache/ruact/server-f
   esac
 done
 echo "no development-only server function in server-functions.ts, the snapshot or public/assets"
+
+step "Git after the client build (issue #109)"
+git check-ignore -q public/react-client-manifest.json ||
+  { echo "Git does not ignore the client manifest the build wrote" >&2; exit 1; }
+check_git "the client build"
 
 step "the production database"
 RAILS_ENV=production SECRET_KEY_BASE_DUMMY=1 bin/rails db:prepare >"$WORK/db-prepare.log"
