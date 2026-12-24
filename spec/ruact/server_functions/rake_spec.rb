@@ -147,6 +147,27 @@ module Ruact
           expect(Ruact::ClientBuild.commands(root)).to eq(["npm ci --include=dev", "npm run build"])
         end
 
+        # Issue #108 — the test build installs only when node_modules/ is absent.
+        describe "the test build's commands", :story_21_108 do
+          it "installs when node_modules/ is absent, as ruact:build does" do
+            expect(Ruact::ClientBuild.test_commands(root)).to eq(Ruact::ClientBuild.commands(root))
+          end
+
+          it "only builds when node_modules/ exists, whoever installed it", :aggregate_failures do
+            write_file!("node_modules/.keep")
+            write_file!("yarn.lock")
+
+            expect(Ruact::ClientBuild.test_commands(root)).to eq(["npm run build"])
+            expect { Ruact::ClientBuild.commands(root) }.to raise_error(Ruact::ClientBuild::Error)
+          end
+
+          it "knows whether the app has a package.json", :aggregate_failures do
+            expect(Ruact::ClientBuild.package_json?(root)).to be(false)
+            write_file!("package.json", "{}")
+            expect(Ruact::ClientBuild.package_json?(root)).to be(true)
+          end
+        end
+
         # npm only: another package manager's tree is never installed over.
         describe "the package manager guard" do
           it "installs with npm ci when package-lock.json sits beside a leftover foreign lockfile" do
@@ -447,6 +468,8 @@ module Ruact
             prerequisites = Rake::Task["assets:precompile"].prerequisites
             expect(prerequisites.first).to eq("ruact:build_mode")
             expect(prerequisites.include?("ruact:build")).to be(!skipped)
+            # Issue #108 — test:prepare reads it when it runs, not here.
+            expect(Rake::Task["test:prepare"].prerequisites).to include("ruact:test_build")
           end
         end
       end

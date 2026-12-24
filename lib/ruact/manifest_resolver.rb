@@ -10,6 +10,9 @@ module Ruact
   # the Railtie's +config.to_prepare+; the Railtie raises at boot when the file is
   # absent). No per-request I/O.
   #
+  # TEST (issue #108): the boot-loaded manifest, else the file written since the
+  # boot, else nil — see {.test_manifest}.
+  #
   # DEVELOPMENT (the fix): the boot-time +to_prepare+ read of
   # +public/react-client-manifest.json+ RACES the Vite dev server's first write —
   # on a fresh app Rails can boot (and read the missing file) BEFORE Vite writes
@@ -45,11 +48,16 @@ module Ruact
 
     # Resolve the manifest for a render. In dev, raises a clear
     # {Ruact::ManifestError} when neither the dev server nor the on-disk file is
-    # available. In any non-development environment, returns +Ruact.manifest+
-    # verbatim (production behaviour is untouched).
+    # available. In production (any environment but development and test),
+    # returns +Ruact.manifest+ verbatim (production behaviour is untouched).
+    #
+    # Issue #108 — in the test environment, the manifest the boot loaded, or
+    # one written on disk since ({.test_manifest}); nil when there is none, and
+    # a render that needs a component then raises {.missing_manifest_message}.
     #
     # @return [Ruact::ClientManifest, nil]
     def self.resolve
+      return test_manifest if test?
       return Ruact.manifest unless development?
 
       dev_manifest(soft: false)
@@ -63,9 +71,51 @@ module Ruact
     #
     # @return [Ruact::ClientManifest, nil]
     def self.resolve_soft
+      return soft_test_manifest if test?
       return Ruact.manifest unless development?
 
       dev_manifest(soft: true)
+    end
+
+    # Issue #108 — the test environment's manifest: the one the boot loaded,
+    # else the file on disk, loaded once and kept in {Ruact.manifest}. A test
+    # process can boot before the client build writes the file (`bin/rails
+    # test` boots in `test:prepare`, then builds); no file at all is nil. A
+    # file that does not load raises what {ClientManifest.load} raises, as at
+    # boot.
+    #
+    # @return [Ruact::ClientManifest, nil]
+    def self.test_manifest
+      return Ruact.manifest if Ruact.manifest
+
+      path = file_path
+      return nil unless path && File.file?(path)
+
+      Ruact.manifest = ClientManifest.load(path)
+    end
+
+    # {.test_manifest}, fail-open like {.resolve_soft}.
+    #
+    # @return [Ruact::ClientManifest, nil]
+    def self.soft_test_manifest
+      test_manifest
+    rescue StandardError
+      nil
+    end
+    private_class_method :soft_test_manifest
+
+    # Issue #108 — what a render that needs component +name+ raises when no
+    # client manifest is loaded: where the manifest should be, and the command
+    # that builds it. Before, it was `NoMethodError: undefined method
+    # 'reference_for' for nil`.
+    #
+    # @param name [String] the component's tag.
+    # @return [String]
+    def self.missing_manifest_message(name)
+      path = file_path || "public/react-client-manifest.json"
+      "[ruact] <#{name}> needs the client manifest, and none is loaded from #{path} — " \
+        "build the client with `bin/rails ruact:build` (`bin/rails test` builds it before the whole suite, " \
+        "not before a run of named test files)"
     end
 
     # @return [Ruact::ClientManifest, nil]
@@ -138,9 +188,14 @@ module Ruact
       Rails.root.join("public", "react-client-manifest.json").to_s
     end
 
+    # @return [Boolean] true only in a real Rails test environment.
+    def self.test?
+      defined?(Rails) && Rails.respond_to?(:env) && Rails.env.respond_to?(:test?) && Rails.env.test?
+    end
+
     # @return [Boolean] true only in a real Rails development environment. Any
-    #   other env (production, test, or no Rails at all) takes the untouched
-    #   +Ruact.manifest+ path.
+    #   other env (production, or no Rails at all) takes the untouched
+    #   +Ruact.manifest+ path; test takes {.test_manifest} (issue #108).
     def self.development?
       defined?(Rails) && Rails.respond_to?(:env) && Rails.env.respond_to?(:development?) &&
         Rails.env.development?

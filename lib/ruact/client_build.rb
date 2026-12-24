@@ -47,6 +47,30 @@ module Ruact
       [install_command(root), "npm run build"]
     end
 
+    # Issue #108 — the commands of the test build `test:prepare` runs: those
+    # of {.commands}, without the install when `node_modules/` exists. A test
+    # run comes often, and often beside a running Vite dev server: `npm ci`
+    # would delete the tree under it, and any install would make every run
+    # wait on npm. Whoever installed that tree, npm or another package
+    # manager, the build goes on with it.
+    #
+    # @param root [Pathname] the app root.
+    # @return [Array<String>]
+    # @raise [Error] when `node_modules/` is absent and the app's lockfile is
+    #   another package manager's.
+    def self.test_commands(root)
+      root.join("node_modules").directory? ? ["npm run build"] : commands(root)
+    end
+
+    # Issue #108 — whether the app has a `package.json`, without which there
+    # is no client to build for its tests.
+    #
+    # @param root [Pathname] the app root.
+    # @return [Boolean]
+    def self.package_json?(root)
+      root.join("package.json").file?
+    end
+
     # Where the build must write the client manifest, the file a production
     # server loads at boot: `Ruact.config.manifest_path` (relative to the app
     # root) or `public/react-client-manifest.json`.
@@ -192,8 +216,9 @@ module Ruact
       "#{sentence} (Vite writes it with `build.manifest: true`, as in the vite.config.js `ruact:install` writes)"
     end
 
-    # Whether `RUACT_SKIP_BUILD` asks `assets:precompile` to leave the client
-    # build to the app: only `1` or `true` (any case) do.
+    # Whether `RUACT_SKIP_BUILD` asks `assets:precompile` (and, issue #108,
+    # `test:prepare`) to leave the client build to the app: only `1` or
+    # `true` (any case) do.
     #
     # @param value [String, nil] the variable's value.
     # @return [Boolean]

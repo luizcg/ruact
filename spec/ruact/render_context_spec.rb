@@ -58,6 +58,23 @@ module Ruact
       end
     end
 
+    # Issue #108 — a test run before the client build has no manifest.
+    describe "#resolve without a manifest", :story_21_108 do
+      it "raises ManifestError naming the component, the manifest path and bin/rails ruact:build" do
+        ctx.register("LikeButton", {})
+
+        expect { ctx.resolve(nil) }.to raise_error(Ruact::ManifestError) { |error|
+          expect(error.message).to include("<LikeButton>")
+            .and include(Ruact::ManifestResolver.missing_manifest_message("LikeButton"))
+            .and include("bin/rails ruact:build")
+        }
+      end
+
+      it "needs none for a render without components" do
+        expect(ctx.resolve(nil)).to eq([])
+      end
+    end
+
     describe "#resolve from:" do
       let(:manifest) do
         instance_double(Ruact::ClientManifest).tap do |m|

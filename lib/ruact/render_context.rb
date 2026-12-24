@@ -83,8 +83,17 @@ module Ruact
     # `[{ token:, name:, ref:, props: }, ...]`. Raises what the manifest raises
     # for a component it does not have. +from+ skips the first components (the
     # ones a previous call resolved).
+    #
+    # Issue #108 — without a manifest (+nil+, a test run before the client
+    # build), the first component raises {ManifestError} with
+    # {ManifestResolver.missing_manifest_message}; a render without components
+    # needs none.
     def resolve(manifest, controller_path: nil, from: 0)
       entries = from.zero? ? @components : @components.drop(from)
+      if manifest.nil? && entries.any?
+        raise ManifestError, ManifestResolver.missing_manifest_message(entries.first[:name])
+      end
+
       entries.map { |entry| resolve_entry(entry, manifest, controller_path: controller_path) }
     end
 

@@ -246,13 +246,30 @@ module Ruact
       nil
     end
 
+    # Issue #108 — the test boot without a manifest. Under `ruact:test_build`
+    # (`test:prepare`, {Ruact.build_mode?}) the build is about to write it and
+    # load it for the tests. Otherwise the log says what a test that renders a
+    # component needs: the client build, not the Vite dev server.
+    def self.check_test_manifest!(manifest_path)
+      if Ruact.build_mode?
+        Rails.logger.info "[ruact] react-client-manifest.json not found at #{manifest_path} — " \
+                          "a build task is running and will write it"
+      else
+        Rails.logger.warn "[ruact] react-client-manifest.json not found at #{manifest_path} — " \
+                          "a test that renders a component fails until the client is built: " \
+                          "run `bin/rails ruact:build` (`bin/rails test` builds it before the whole suite)"
+      end
+    end
+    private_class_method :check_test_manifest!
+
     # Issue #107 — what the log says when `ruact:doctor` boots without a
     # loadable manifest.
     DOCTOR_RUNNING = "ruact:doctor is running and reports it"
     private_constant :DOCTOR_RUNNING
 
-    # Checks whether the manifest exists and either warns (dev) or raises (prod).
-    # Extracted as a class method for direct testability without a full Rails app.
+    # Checks whether the manifest exists and either warns (dev, test) or
+    # raises (prod). Extracted as a class method for direct testability
+    # without a full Rails app.
     #
     # Issue #105 — in production, a build task ({Ruact.build_mode?}) is a
     # boot allowed without the manifest: it is the step that writes it.
@@ -268,6 +285,8 @@ module Ruact
       elsif Rails.env.production?
         raise ManifestError,
               "react-client-manifest.json not found — run vite build before deploying"
+      elsif Rails.env.test?
+        check_test_manifest!(manifest_path)
       else
         Rails.logger.warn "[ruact] react-client-manifest.json not found at " \
                           "#{manifest_path} — RSC rendering will be unavailable. " \

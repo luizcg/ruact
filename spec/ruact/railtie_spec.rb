@@ -108,6 +108,29 @@ RSpec.describe Ruact::Railtie do
       end
     end
 
+    context "with missing manifest in the test environment (issue #108)", :story_21_108 do
+      before { Rails.env = ActiveSupport::StringInquirer.new("test") }
+      after { Rails.env = ActiveSupport::StringInquirer.new("development") }
+
+      it "warns with the path and bin/rails ruact:build, not the Vite dev server", :aggregate_failures do
+        expect { described_class.check_manifest!(missing_path) }.not_to raise_error
+
+        expect(fake_logger).to have_received(:warn)
+          .with(a_string_including(missing_path.to_s).and(including("bin/rails ruact:build")))
+        expect(fake_logger).not_to have_received(:warn).with(a_string_including("Vite dev server"))
+      end
+
+      it "only notes it under the test build, which writes it" do
+        Ruact.build_mode = true
+        described_class.check_manifest!(missing_path)
+
+        expect(fake_logger).to have_received(:info).with(a_string_including("a build task is running"))
+        expect(fake_logger).not_to have_received(:warn)
+      ensure
+        Ruact.build_mode = false
+      end
+    end
+
     context "with missing manifest in production (AC#6)" do
       before { Rails.env = ActiveSupport::StringInquirer.new("production") }
       after  { Rails.env = ActiveSupport::StringInquirer.new("development") }

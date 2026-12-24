@@ -191,5 +191,56 @@ module Ruact
         expect(Net::HTTP).not_to have_received(:start)
       end
     end
+
+    # Issue #108 — `bin/rails test` boots in `test:prepare`, before the client
+    # build writes the manifest.
+    describe "in the test environment", :story_21_108 do
+      around do |example|
+        boot = Ruact.manifest
+        Dir.mktmpdir do |dir|
+          @dir = dir
+          example.run
+        end
+      ensure
+        Ruact.manifest = boot
+      end
+
+      before do
+        allow(Rails).to receive(:env).and_return(ActiveSupport::StringInquirer.new("test"))
+        allow(Net::HTTP).to receive(:start)
+        allow(described_class).to receive(:file_path).and_return(path)
+        Ruact.manifest = nil
+      end
+
+      let(:path) { File.join(@dir, "react-client-manifest.json") }
+
+      it "loads the manifest written since the boot, once, and keeps it", :aggregate_failures do
+        File.write(path, manifest_json)
+
+        manifest = described_class.resolve
+
+        expect(manifest.reference_for("LikeButton")).to be_a(Flight::ClientReference)
+        expect(Ruact.manifest).to be(manifest)
+        File.delete(path)
+        expect(described_class.resolve).to be(manifest)
+        expect(Net::HTTP).not_to have_received(:start)
+      end
+
+      it "is nil without one, for the render to say what is missing" do
+        expect(described_class.resolve).to be_nil
+      end
+
+      it "raises on a file that does not load, as the boot does; resolve_soft fails open", :aggregate_failures do
+        File.write(path, '{"truncated')
+
+        expect { described_class.resolve }.to raise_error(JSON::ParserError)
+        expect(described_class.resolve_soft).to be_nil
+      end
+
+      it "names the path and bin/rails ruact:build in the missing-manifest message" do
+        expect(described_class.missing_manifest_message("LikeButton"))
+          .to include("<LikeButton>").and include(path).and include("bin/rails ruact:build")
+      end
+    end
   end
 end
