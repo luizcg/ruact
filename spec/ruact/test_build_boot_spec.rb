@@ -142,9 +142,11 @@ RSpec.describe "a Rails test without a client manifest (issue #108)", :story_21_
       end
       FileUtils.mkdir_p("public/assets/.vite")
       File.write("public/react-client-manifest.json", JSON.generate(manifest))
-      File.write("public/assets/.vite/manifest.json",
-                 JSON.generate("virtual:ruact/bootstrap" => { "file" => "bootstrap-abc.js", "isEntry" => true }))
-      File.write("public/assets/bootstrap-abc.js", "")
+      unless ENV["BUILD_NO_VITE"]
+        File.write("public/assets/.vite/manifest.json",
+                   JSON.generate("virtual:ruact/bootstrap" => { "file" => "bootstrap-abc.js", "isEntry" => true }))
+        File.write("public/assets/bootstrap-abc.js", "")
+      end
       File.write("public/react-client-manifest.json", "{") if ENV["BUILD_BAD"] == "client"
       File.write("public/assets/.vite/manifest.json", "{") if ENV["BUILD_BAD"] == "vite"
     RUBY
@@ -152,11 +154,11 @@ RSpec.describe "a Rails test without a client manifest (issue #108)", :story_21_
 
   # `bin/rails` as a developer runs it: no RAILS_ENV, the test command sets
   # it. The npm_config_* variables keep an install offline and quiet.
-  def bin_rails(*args)
+  def bin_rails(*args, env: {})
     out, err, status = Open3.capture3(
       { "BUNDLE_GEMFILE" => gemfile, "RAILS_ENV" => nil, "RACK_ENV" => nil,
         "npm_config_audit" => "false", "npm_config_fund" => "false",
-        "npm_config_update_notifier" => "false" }.merge(extra_env),
+        "npm_config_update_notifier" => "false" }.merge(extra_env, env),
       RbConfig.ruby, "-I", gem_lib, "-rbundler/setup", "bin/rails", *args,
       chdir: app_root
     )
@@ -316,6 +318,44 @@ RSpec.describe "a Rails test without a client manifest (issue #108)", :story_21_
                                 "dependencies (`npm install`)")
       expect(output).to include("yarn.lock (yarn)")
       expect(builds).to eq(0)
+    end
+  end
+
+  # An error of the app's own boot is the app's: shown as Rails shows it, with
+  # its backtrace, not blamed on the generation of the server functions.
+  describe "an error of the app's boot during the test build" do
+    { "an initializer" => ["config/initializers/typo.rb", 1, "Ruact.confgure { |config| config.layout = \"ruact\" }\n"],
+      "the routes" => ["config/routes.rb", 3,
+                       "Rails.application.routes.draw do\n  get \"home/index\"\n  gett \"plain/index\"\nend\n"] }
+      .each do |where, (file, line, body)|
+      it "in #{where} surfaces as Rails shows it, backtrace included", :aggregate_failures do
+        write(file, body)
+
+        output, status = bin_rails("test")
+
+        expect(status).not_to be_success
+        expect(output).to include("NoMethodError")
+        expect(output).to match(/#{Regexp.escape(file)}:#{line}:in /)
+        expect(output).not_to include("the test build failed")
+        expect(builds).to eq(0)
+      end
+    end
+  end
+
+  # The test build does not empty public/assets (issue #108), so Vite's
+  # manifest of an earlier build is still there: a build that does not write
+  # one must not pass on it, and its old bootstrap entry.
+  describe "a Vite manifest from an earlier build" do
+    it "is not accepted when this build wrote none", :aggregate_failures do
+      expect_passed(bin_rails("test"))
+
+      output, status = bin_rails("test", env: { "BUILD_NO_VITE" => "1", "BUILD_COMPONENTS" => "LikeButton,Counter" })
+
+      expect(status).not_to be_success
+      root = File.realpath(app_root)
+      expect(output).to include("[ruact] error: the test build failed at `npm run build` in #{root}")
+      expect(output).to include("public/assets/.vite/manifest.json was not written by this build")
+      expect(output).not_to match(/\d+ runs, /)
     end
   end
 

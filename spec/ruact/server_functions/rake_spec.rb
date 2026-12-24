@@ -166,6 +166,51 @@ module Ruact
             write_file!("package.json", "{}")
             expect(Ruact::ClientBuild.package_json?(root)).to be(true)
           end
+
+          # The Vite plugin reads this literal (vite-plugin-ruact's TEST_BUILD_ENV).
+          it "tells the Vite plugin through RUACT_TEST_BUILD=1" do
+            expect(Ruact::ClientBuild::TEST_BUILD_ENV).to eq("RUACT_TEST_BUILD" => "1")
+          end
+        end
+
+        # The app boots before the generation of the server functions, outside
+        # what the test build reports as the generation's failure.
+        describe "ruact:test_build's failures", :story_21_108 do
+          def test_build!
+            Rake::Task["ruact:test_build"].reenable
+            Rake::Task["ruact:test_build"].invoke
+          end
+
+          before { write_file!("package.json", "{}") }
+          after { Ruact.build_mode = false }
+
+          it "leaves an error of the app's boot as it was raised", :aggregate_failures do
+            boot_error = NameError.new("uninitialized constant Typo")
+            Rake::Task["environment"].enhance { raise boot_error }
+
+            expect do
+              expect { test_build! }.to(raise_error { |e| expect(e).to be(boot_error) })
+            end.not_to output(/test build failed/).to_stderr
+          end
+
+          it "names bin/rails ruact:server_functions:generate when the generation exits 1", :aggregate_failures do
+            allow(Ruact::ServerFunctions).to receive(:write_v2_snapshot!)
+              .and_raise(Ruact::ConfigurationError, "server-function naming collision: PostsController#create")
+
+            expect { test_build! }
+              .to raise_error(SystemExit) { |e| expect(e.status).to eq(1) }
+              .and output(%r{naming collision.*\n.*test build failed at `bin/rails ruact:server_functions:generate`})
+              .to_stderr
+          end
+
+          it "names it, and keeps the error, when the generation raises", :aggregate_failures do
+            generation_error = Errno::EACCES.new("app/javascript/.ruact")
+            allow(Ruact::ServerFunctions).to receive(:write_v2_snapshot!).and_raise(generation_error)
+
+            expect { test_build! }
+              .to raise_error { |e| expect(e).to be(generation_error) }
+              .and output(%r{the test build failed at `bin/rails ruact:server_functions:generate`}).to_stderr
+          end
         end
 
         # npm only: another package manager's tree is never installed over.
@@ -225,8 +270,8 @@ module Ruact
             File.utime(mtime, mtime, default_manifest) if mtime
           end
 
-          def verify!(before:, since:)
-            Ruact::ClientBuild.verify_manifest!(default_manifest, before:, since:, root:)
+          def verify!(before:, since:, **vite)
+            Ruact::ClientBuild.verify_manifest!(default_manifest, before:, since:, root:, **vite)
           end
 
           def within_start_second(nsec) = Time.at(start_second, nsec, :nsec)
@@ -286,6 +331,37 @@ module Ruact
             write_vite_build!
 
             expect { verify!(before:, since: started) }.not_to raise_error
+          end
+
+          # Issue #108 — the test build passes Vite's manifest's state before
+          # the build: one this build did not write is an earlier build's.
+          describe "Vite's manifest, given its state before the build", :story_21_108 do
+            let(:vite_manifest) { Ruact::ClientBuild.vite_manifest_path(root) }
+
+            before do
+              write_vite_build!
+              File.utime(Time.at(start_second - 3600), Time.at(start_second - 3600), vite_manifest)
+              write_manifest!
+            end
+
+            it "rejects one this build did not write" do
+              vite_before = Ruact::ClientBuild.manifest_state(vite_manifest)
+
+              expect { verify!(before: nil, since: started, vite_before:) }
+                .to raise_error(Ruact::ClientBuild::Error,
+                                %r{public/assets/\.vite/manifest\.json was not written by this build})
+            end
+
+            it "accepts one this build wrote" do
+              vite_before = Ruact::ClientBuild.manifest_state(vite_manifest)
+              write_vite_build!
+
+              expect { verify!(before: nil, since: started, vite_before:) }.not_to raise_error
+            end
+
+            it "is not checked without it, as ruact:build calls it" do
+              expect { verify!(before: nil, since: started) }.not_to raise_error
+            end
           end
 
           ['{"truncated', "[]"].each do |body|

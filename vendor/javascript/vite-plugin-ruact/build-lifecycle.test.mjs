@@ -741,6 +741,12 @@ describe("a test build's output directory (issue #108)", () => {
     delete process.env[TEST_BUILD_ENV];
   });
 
+  // The gem sets this literal (Ruact::ClientBuild::TEST_BUILD_ENV): a rename
+  // here alone would leave the test build emptying the directory again.
+  it("reads the variable the gem sets, RUACT_TEST_BUILD", () => {
+    expect(TEST_BUILD_ENV).toBe("RUACT_TEST_BUILD");
+  });
+
   it(`leaves files it did not write under ${TEST_BUILD_ENV}=1, over the app's emptyOutDir: true`, async () => {
     process.env[TEST_BUILD_ENV] = "1";
     await viteBuild();
