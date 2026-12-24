@@ -73,6 +73,15 @@ module Ruact
       it "needs none for a render without components" do
         expect(ctx.resolve(nil)).to eq([])
       end
+
+      # The path a streamed render takes (DeferredRender), past #resolve.
+      it "raises the same from #resolve_entry" do
+        ctx.register("LikeButton", {})
+        entry = ctx.components.first
+
+        expect { ctx.resolve_entry(entry, nil) }
+          .to raise_error(Ruact::ManifestError, Ruact::ManifestResolver.missing_manifest_message("LikeButton"))
+      end
     end
 
     describe "#resolve from:" do

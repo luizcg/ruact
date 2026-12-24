@@ -149,22 +149,26 @@ namespace :ruact do
   # the server's boot. `assets:precompile` runs it first.
   #
   # Issue #108 — shared with `ruact:test_build`, which gives it its own
-  # commands, and its own words after a command that failed. Prints the
-  # `[ruact] error` line and exits 1 on a failure.
-  build_client = lambda do |commands_for, after_failure|
+  # commands, the environment they run in, its own words after a command
+  # that failed, and its own account of a build that did not verify
+  # (+explain+, given the last command run, or nil before any, and the
+  # error). Prints the `[ruact] error` line and exits 1 on a failure.
+  build_client = lambda do |commands_for, after_failure, env: {}, explain: ->(_ran, error) { error.message }|
     manifest = Ruact::ClientBuild.manifest_path(Rails.root)
     before = Ruact::ClientBuild.manifest_state(manifest)
     started = Time.now
+    ran = nil
     begin
       commands_for.call(Rails.root).each do |command|
-        next if Ruact::ClientBuild.succeeded?(command, Rails.root)
+        ran = command
+        next if Ruact::ClientBuild.succeeded?(command, Rails.root, env)
 
         warn "[ruact] error: `#{command}` failed in #{Rails.root} — #{after_failure}"
         exit 1
       end
       Ruact::ClientBuild.verify_manifest!(manifest, before:, since: started, root: Rails.root)
     rescue Ruact::ClientBuild::Error => e
-      warn "[ruact] error: #{e.message}"
+      warn "[ruact] error: #{explain.call(ran, e)}"
       exit 1
     end
     manifest
@@ -174,6 +178,16 @@ namespace :ruact do
   task build: ["ruact:build_mode", "ruact:server_functions:generate"] do
     build_client.call(Ruact::ClientBuild.method(:commands),
                       "the build needs Node.js and npm (in a Docker image: in the build stage)")
+  end
+
+  # Issue #108 — a test build that did not verify names the command that
+  # failed, ahead of what went wrong: the build whose output is not usable,
+  # or the install it would not run (another package manager's lockfile).
+  # A command that exits non-zero, and the generation of the server
+  # functions, name theirs in `ruact:test_build`.
+  explain_test_build = lambda do |ran, error|
+    step = ran ? "`#{ran}`" : "the install of the JavaScript dependencies (`npm install`)"
+    "the test build failed at #{step} in #{Rails.root}: #{error.message}"
   end
 
   # Issue #108 — the client build of a test run, which `test:prepare` runs
@@ -194,10 +208,19 @@ namespace :ruact do
     next unless Rails.root && Ruact::ClientBuild.package_json?(Rails.root)
 
     begin
-      Rake::Task["ruact:server_functions:generate"].invoke
+      begin
+        Rake::Task["ruact:server_functions:generate"].invoke
+      rescue StandardError, SystemExit => e
+        # The task's own failures print their `[ruact] error` line and exit.
+        why = e.is_a?(SystemExit) ? "the output above says why" : "#{e.class}: #{e.message}"
+        warn "[ruact] error: the test build failed at `bin/rails ruact:server_functions:generate` in " \
+             "#{Rails.root}: #{why}"
+        exit 1
+      end
       manifest = build_client.call(Ruact::ClientBuild.method(:test_commands),
                                    "the tests need the client build; the output above says why " \
-                                   "(RUACT_SKIP_BUILD=1 skips the build)")
+                                   "(RUACT_SKIP_BUILD=1 skips the build)",
+                                   env: Ruact::ClientBuild::TEST_BUILD_ENV, explain: explain_test_build)
     ensure
       Ruact.build_mode = false
     end

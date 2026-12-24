@@ -78,6 +78,12 @@ const RUNTIME_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "run
 // `folder/_snake`); the server compares it with its own and says so loudly when
 // the page's JavaScript is another release's.
 export const BUILD_KEY = "__ruact__";
+
+// Issue #108 — set by the gem's test build (`test:prepare`, which `bin/rails
+// test` runs) for the `npm run build` it starts. An environment variable, not
+// a command-line flag: an app's own `build` script would pass a flag on to
+// whatever it runs, or refuse it.
+export const TEST_BUILD_ENV = "RUACT_TEST_BUILD";
 const GEM_VERSION_FILE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../lib/ruact/version.rb");
 
 // The gem version beside this plugin, or null when the plugin is not inside a
@@ -128,8 +134,18 @@ export default function ruact(options = {}) {
     // Story 18-1 — the runtime (and React's Flight client vendored with it) is
     // served from the gem's directory, not the app's. Its `react` and
     // `react-dom` imports must still be the app's: one React instance.
-    config() {
-      return { resolve: { dedupe: ["react", "react-dom"] } };
+    //
+    // Issue #108 — a test build writes into an output directory it shares with
+    // the asset pipeline (`public/assets`, where `assets:precompile` puts
+    // Propshaft's files and `.manifest.json`): it leaves the directory's other
+    // files alone instead of emptying it first, as Vite does by default. A
+    // plugin's `config` result is merged over the app's own config, so an
+    // `emptyOutDir` there gives way too. `ruact:build` and `assets:precompile`
+    // still start from an empty directory.
+    config(_config, env) {
+      const config = { resolve: { dedupe: ["react", "react-dom"] } };
+      if (env?.command === "build" && process.env[TEST_BUILD_ENV] === "1") config.build = { emptyOutDir: false };
+      return config;
     },
 
     configResolved(config) {

@@ -133,6 +133,7 @@ RSpec.describe "a Rails test without a client manifest (issue #108)", :story_21_
       require "fileutils"
       require "json"
       File.write("build-count", (File.exist?("build-count") ? File.read("build-count").to_i : 0) + 1)
+      File.write("build-env", JSON.generate("test_build" => ENV["RUACT_TEST_BUILD"], "argv" => ARGV))
       exit Integer(ENV["BUILD_EXIT"]) if ENV["BUILD_EXIT"]
 
       components = ENV.fetch("BUILD_COMPONENTS", "LikeButton").split(",")
@@ -144,6 +145,8 @@ RSpec.describe "a Rails test without a client manifest (issue #108)", :story_21_
       File.write("public/assets/.vite/manifest.json",
                  JSON.generate("virtual:ruact/bootstrap" => { "file" => "bootstrap-abc.js", "isEntry" => true }))
       File.write("public/assets/bootstrap-abc.js", "")
+      File.write("public/react-client-manifest.json", "{") if ENV["BUILD_BAD"] == "client"
+      File.write("public/assets/.vite/manifest.json", "{") if ENV["BUILD_BAD"] == "vite"
     RUBY
   end
 
@@ -280,6 +283,61 @@ RSpec.describe "a Rails test without a client manifest (issue #108)", :story_21_
       expect(status).not_to be_success
       expect(output).to include("[ruact] error: `npm run build` failed")
       expect(output).not_to match(/\d+ runs, /)
+    end
+  end
+
+  # Every failure of the test build names its command, the ones found when
+  # the build is checked after `npm run build` exited 0 included.
+  describe "BUG-11: a test build that does not verify" do
+    { "client" => "public/react-client-manifest.json written by the build could not be loaded",
+      "vite" => "public/assets/.vite/manifest.json is not valid JSON" }.each do |bad, reason|
+      context "with a #{bad} manifest that is not JSON" do
+        let(:extra_env) { { "BUILD_BAD" => bad } }
+
+        it "exits non-zero naming `npm run build` and why", :aggregate_failures do
+          output, status = bin_rails("test")
+
+          expect(status).not_to be_success
+          root = File.realpath(app_root)
+          expect(output).to include("[ruact] error: the test build failed at `npm run build` in #{root}")
+          expect(output).to include(reason)
+          expect(output).not_to match(/\d+ runs, /)
+        end
+      end
+    end
+
+    it "names the install it does not run over another package manager's lockfile", :aggregate_failures do
+      write("yarn.lock", "")
+
+      output, status = bin_rails("test")
+
+      expect(status).not_to be_success
+      expect(output).to include("[ruact] error: the test build failed at the install of the JavaScript " \
+                                "dependencies (`npm install`)")
+      expect(output).to include("yarn.lock (yarn)")
+      expect(builds).to eq(0)
+    end
+  end
+
+  # Issue #108 — the test build tells the Vite plugin it shares public/assets
+  # (RUACT_TEST_BUILD=1, so it does not empty it), in the environment: the
+  # app's `build` script gets no argument. `ruact:build` does not.
+  describe "what the test build passes to npm run build" do
+    def build_env
+      JSON.parse(File.read(File.join(app_root, "build-env")))
+    end
+
+    it "sets RUACT_TEST_BUILD=1 and passes no argument" do
+      expect_passed(bin_rails("test"))
+
+      expect(build_env).to eq("test_build" => "1", "argv" => [])
+    end
+
+    it "leaves ruact:build without it" do
+      output, status = bin_rails("ruact:build")
+      expect(status).to be_success, output
+
+      expect(build_env).to eq("test_build" => nil, "argv" => [])
     end
   end
 

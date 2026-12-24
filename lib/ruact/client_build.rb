@@ -230,10 +230,19 @@ module Ruact
     #
     # @param command [String]
     # @param root [Pathname] the app root.
+    # @param env [Hash{String => String}] variables added to the command's
+    #   environment ({TEST_BUILD_ENV} for the test build).
     # @return [Boolean] true when the command exited 0.
-    def self.succeeded?(command, root)
-      system(command, chdir: root.to_s) == true
+    def self.succeeded?(command, root, env = {})
+      system(env, command, chdir: root.to_s) == true
     end
+
+    # Issue #108 — the environment of the test build's commands: it tells the
+    # Vite plugin the build shares `public/assets` with whatever else is there
+    # (Propshaft's output after `assets:precompile`), so the build does not
+    # empty it. A variable, not a flag after `npm run build`: the app's own
+    # `build` script receives no argument it does not expect.
+    TEST_BUILD_ENV = { "RUACT_TEST_BUILD" => "1" }.freeze
 
     # @param root [Pathname]
     # @return [String]
