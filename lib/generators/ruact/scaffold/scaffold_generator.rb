@@ -42,6 +42,11 @@ module Ruact
     #   5. spec/requests/posts_spec.rb           — a light controller smoke spec
     #      (RSpec-only; emitted only when the host test framework is RSpec — 14.3
     #      D4 — `force`-overwriting `resource`'s same-path RSpec request stub).
+    #   6. test/controllers/posts_controller_test.rb — the Minitest counterpart
+    #      (issue #117; emitted only when the host test framework is `test_unit`
+    #      or `minitest`): index, create and destroy, on the fixtures `resource`
+    #      writes. It replaces the empty test `resource` writes at that path, and
+    #      never silently replaces a file that was there before the run.
     #
     # Prerequisite: `rails generate ruact:install` must have run first (it creates
     # `app/javascript/.ruact/` and primes the route-driven codegen that emits the
@@ -89,6 +94,14 @@ module Ruact
       # don't register as Thor commands; only `check_shadcn_setup` below is a
       # command. See {ShadcnPreflight}.
       include ShadcnPreflight
+
+      # Issue #117 — whether the Minitest controller test existed before this
+      # run, read before any task writes: by the time {#create_controller_test}
+      # runs, `resource` has written its own empty test at that path.
+      def initialize(*)
+        super
+        @controller_test_preexisted = Pathname(destination_root).join(controller_test_path).exist?
+      end
 
       # Supported attribute types → their TS wire type (FR99 wire-union grain:
       # string | number | boolean | null) + the plain form control kind. The rich
@@ -263,6 +276,19 @@ module Ruact
                  force: true
       end
 
+      # Issue #117 — the Minitest counterpart of {#create_smoke_spec}: under a
+      # `test_unit`/`minitest` host, a controller test that runs as generated
+      # (index, create, destroy on the fixtures `resource` writes). `force` only
+      # replaces the empty test `resource` wrote in this run; a file that was
+      # there before keeps Thor's collision handling (identical → skip,
+      # otherwise ask, or `--force` / `--skip`).
+      def create_controller_test
+        return unless minitest_controller_test?
+
+        template "controller_test.rb.tt", controller_test_path,
+                 **(@controller_test_preexisted ? {} : { force: true })
+      end
+
       no_tasks do # rubocop:disable Metrics/BlockLength
         # Rails' `NamedBase#initialize` calls `parse_attributes!` to turn each raw
         # `field:type` arg into a `GeneratedAttribute`. We hook it to enforce the
@@ -317,6 +343,41 @@ module Ruact
           when :rspec, nil then true
           else false
           end
+        end
+
+        # Issue #117 — whether to emit the Minitest controller test: only for a
+        # host whose configured framework is `test_unit` (Rails' default) or
+        # `minitest`. RSpec and an undeterminable framework get the files they
+        # got before.
+        def minitest_controller_test?
+          %i[test_unit minitest].include?(host_test_framework&.to_sym)
+        end
+
+        # `test/controllers/posts_controller_test.rb` — the path `resource`'s
+        # own controller test takes.
+        def controller_test_path
+          File.join("test/controllers", "#{plural_file_name}_controller_test.rb")
+        end
+
+        # The attribute whose fixture value the index test looks for in the
+        # page: the first `string`, else the first `text` (the
+        # {#display_attribute} rule). `nil` without one: other values reach the
+        # page in a wire form (dates, decimals) a body match would couple to.
+        def index_value_attribute
+          scaffold_attributes.find { |a| a.type == "string" } ||
+            scaffold_attributes.find { |a| a.type == "text" }
+        end
+
+        # The create test's params: every column, read from the fixture record
+        # (`{ title: @post.title, author_id: @post.author_id }`), flat, as the
+        # generated controller reads them.
+        def controller_test_params
+          return "{}" if scaffold_attributes.empty?
+
+          pairs = scaffold_attributes.map do |attr|
+            "#{attr.column_name}: @#{singular_table_name}.#{attr.column_name}"
+          end
+          "{ #{pairs.join(', ')} }"
         end
 
         # Best-effort read of the host app's configured generators
@@ -495,8 +556,7 @@ module Ruact
         # first `string` column, else the first `text`, else the PK `id` (always
         # present, never null). Returns the wire `column_name`.
         def display_attribute
-          attr = scaffold_attributes.find { |a| a.type == "string" } ||
-                 scaffold_attributes.find { |a| a.type == "text" }
+          attr = index_value_attribute
           attr ? attr.column_name : "id"
         end
 

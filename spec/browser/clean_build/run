@@ -26,6 +26,10 @@
 #      again: the test file on its own fails naming the client manifest and
 #      `bin/rails ruact:build`; `bin/rails test` builds the client through
 #      `test:prepare` and passes
+#   8. issue #117 — that same `bin/rails test` runs the Minitest controller
+#      tests the scaffold wrote, unedited: Post's, and those of a second
+#      scaffold with every supported attribute type and a `references` to a
+#      model Rails generated (`Author`), and each one passes
 #
 # Git is checked after the build too: the client manifest it writes must be
 # ignored, like node_modules (issue #109).
@@ -169,6 +173,11 @@ check_git "the repeat install"
 
 step "scaffold, migrate"
 bin/rails generate ruact:scaffold Post title:string body:text >"$WORK/scaffold.log"
+# Issue #117 — every supported type, and a reference to a model (and its
+# fixtures) Rails generated.
+bin/rails generate model Author name:string >"$WORK/author.log"
+bin/rails generate ruact:scaffold Entry name:string notes:text published:boolean views:integer \
+  ratio:float price:decimal published_on:date published_at:datetime author:references >"$WORK/scaffold-entry.log"
 bin/rails db:migrate >"$WORK/migrate.log"
 
 step "the Getting Started Home page, with the controller test Rails generates (issue #108)"
@@ -320,3 +329,15 @@ grep -q "HomeControllerTest#test_should_get_index = .* = \.$" "$WORK/test-suite.
 }
 test -f public/react-client-manifest.json || { echo "bin/rails test left no client manifest" >&2; exit 1; }
 echo "bin/rails test built the client and passed"
+
+step "the scaffolds' Minitest controller tests, unedited, in that run (issue #117)"
+for test in PostsControllerTest#test_should_get_index PostsControllerTest#test_should_create_post \
+  PostsControllerTest#test_should_destroy_post EntriesControllerTest#test_should_get_index \
+  EntriesControllerTest#test_should_create_entry EntriesControllerTest#test_should_destroy_entry; do
+  grep -q "^$test = .* = \.$" "$WORK/test-suite.log" || {
+    cat "$WORK/test-suite.log" >&2
+    echo "bin/rails test did not pass $test" >&2
+    exit 1
+  }
+done
+echo "the Post and Entry controller tests the scaffold wrote ran and passed"
