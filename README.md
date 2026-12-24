@@ -159,6 +159,12 @@ RUN rm -rf node_modules
 
 `.dockerignore` already keeps your local `node_modules` out of the build; `assets:precompile` installs it from `package-lock.json`. If another stage already built the client, set `RUACT_SKIP_BUILD=1` (or `true`; any other value, `0` and `false` included, runs the build) and `assets:precompile` leaves steps 1 and 2 to it; a stage without Ruby can run Vite with `RUACT_VITE_PLUGIN_PATH`, as `vite.config.js` explains.
 
+## Testing
+
+`bin/rails test` builds the client before the tests: ruact hooks `test:prepare`, as jsbundling-rails does, and runs steps 1 and 2 above for the test environment, with two differences — it installs the JavaScript dependencies only when `node_modules/` is absent, and it leaves the other files in `public/assets/` alone (Propshaft's, after an `assets:precompile`) instead of emptying the directory first. The hashed files of earlier test builds stay there too, until `bin/rails ruact:build` or `assets:precompile` empties the directory. So a page test renders against a real client manifest, written by this run: a component added since the last build is in it. `bin/rails test:controllers` and the other folder commands, and `bin/rails db:test:prepare test` (the CI step `rails new` writes), run `test:prepare` too. Nothing is built without a `package.json`, or with `RUACT_SKIP_BUILD=1` (or `true`), which leaves the build to you.
+
+Rails skips `test:prepare` when the command names test files, folders or lines (`bin/rails test test/controllers/home_controller_test.rb`) or a test name (`-n`), and `bundle exec rspec` does not run it (rspec-rails' `bin/rails spec` does, through `spec:prepare`, in an app with Active Record): build the client first, with `bin/rails ruact:build`, or `bin/rails test:prepare`, which does not reinstall an existing `node_modules/`. Without a manifest, a test that renders a component fails with `Ruact::ManifestError`, naming the manifest's path and `bin/rails ruact:build`; a page without components needs none.
+
 ## Documentation
 
 Everything lives at [ruact.dev](https://ruact.dev):

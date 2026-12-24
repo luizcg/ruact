@@ -13,7 +13,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { build } from "vite";
-import ruact, { BUILD_KEY, REGISTRY_VIRTUAL_ID } from "./index.js";
+import ruact, { BUILD_KEY, REGISTRY_VIRTUAL_ID, TEST_BUILD_ENV } from "./index.js";
 
 let dir;
 beforeEach(() => {
@@ -724,5 +724,48 @@ describe("a production build's client manifest (issue #106)", () => {
 
     const manifest = JSON.parse(read(MANIFEST));
     expect(manifest.LikeButton._sourceFile).toBe(path.join(dir, "app/javascript/components/LikeButton.js"));
+  });
+});
+
+// Issue #108 — the gem's test build (`bin/rails test`) writes into
+// public/assets after `assets:precompile` may have put the asset pipeline's
+// files there. It must not empty the directory; the other builds still do.
+describe("a test build's output directory (issue #108)", () => {
+  const PROPSHAFT = ["public/assets/.manifest.json", "public/assets/application-8b441ae0.css"];
+
+  beforeEach(() => {
+    writeModule();
+    for (const file of PROPSHAFT) write(file, "kept");
+  });
+  afterEach(() => {
+    delete process.env[TEST_BUILD_ENV];
+  });
+
+  // The gem sets this literal (Ruact::ClientBuild::TEST_BUILD_ENV): a rename
+  // here alone would leave the test build emptying the directory again.
+  it("reads the variable the gem sets, RUACT_TEST_BUILD", () => {
+    expect(TEST_BUILD_ENV).toBe("RUACT_TEST_BUILD");
+  });
+
+  it(`leaves files it did not write under ${TEST_BUILD_ENV}=1, over the app's emptyOutDir: true`, async () => {
+    process.env[TEST_BUILD_ENV] = "1";
+    await viteBuild();
+
+    for (const file of PROPSHAFT) expect(read(file)).toBe("kept");
+    expect(exists(MANIFEST)).toBe(true);
+    expect(exists(VITE_MANIFEST)).toBe(true);
+  });
+
+  it.each([undefined, "0", "true"])("empties the directory as before when %s", async (value) => {
+    if (value !== undefined) process.env[TEST_BUILD_ENV] = value;
+    await viteBuild();
+
+    for (const file of PROPSHAFT) expect(exists(file)).toBe(false);
+    expect(exists(VITE_MANIFEST)).toBe(true);
+  });
+
+  it("changes nothing for the dev server", () => {
+    process.env[TEST_BUILD_ENV] = "1";
+    expect(ruact().config({}, { command: "serve", mode: "development" }).build).toBeUndefined();
   });
 });

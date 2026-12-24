@@ -147,26 +147,106 @@ namespace :ruact do
   # manifest — checked afterwards, so a build that exits 0 without writing it
   # (or without the bootstrap entry's files, issue #106) fails here, not at
   # the server's boot. `assets:precompile` runs it first.
-  desc "Build the client for this environment: server functions from its routes, npm install, then npm run build"
-  task build: ["ruact:build_mode", "ruact:server_functions:generate"] do
+  #
+  # Issue #108 — shared with `ruact:test_build`, which gives it its own
+  # commands, the environment they run in, its own words after a command
+  # that failed, and its own account of a build that did not verify
+  # (+explain+, given the last command run, or nil before any, and the
+  # error). With +vite_manifest+, Vite's manifest must be written by this
+  # build too ({Ruact::ClientBuild.verify_manifest!}'s +vite_before+): the
+  # test build does not empty public/assets. Prints the `[ruact] error` line
+  # and exits 1 on a failure.
+  build_client = lambda do |commands_for, after_failure, env: {}, explain: ->(_ran, error) { error.message },
+                            vite_manifest: false|
     manifest = Ruact::ClientBuild.manifest_path(Rails.root)
     before = Ruact::ClientBuild.manifest_state(manifest)
+    vite_before = Ruact::ClientBuild.manifest_state(Ruact::ClientBuild.vite_manifest_path(Rails.root)) if vite_manifest
     started = Time.now
+    ran = nil
     begin
-      Ruact::ClientBuild.commands(Rails.root).each do |command|
-        next if Ruact::ClientBuild.succeeded?(command, Rails.root)
+      commands_for.call(Rails.root).each do |command|
+        ran = command
+        next if Ruact::ClientBuild.succeeded?(command, Rails.root, env)
 
-        warn "[ruact] error: `#{command}` failed in #{Rails.root} — the build needs Node.js and npm " \
-             "(in a Docker image: in the build stage)"
+        warn "[ruact] error: `#{command}` failed in #{Rails.root} — #{after_failure}"
         exit 1
       end
-      Ruact::ClientBuild.verify_manifest!(manifest, before:, since: started, root: Rails.root)
+      Ruact::ClientBuild.verify_manifest!(manifest, before:, since: started, root: Rails.root, vite_before:)
     rescue Ruact::ClientBuild::Error => e
-      warn "[ruact] error: #{e.message}"
+      warn "[ruact] error: #{explain.call(ran, e)}"
       exit 1
     end
+    manifest
+  end
+
+  desc "Build the client for this environment: server functions from its routes, npm install, then npm run build"
+  task build: ["ruact:build_mode", "ruact:server_functions:generate"] do
+    build_client.call(Ruact::ClientBuild.method(:commands),
+                      "the build needs Node.js and npm (in a Docker image: in the build stage)")
+  end
+
+  # Issue #108 — a test build that did not verify names the command that
+  # failed, ahead of what went wrong: the build whose output is not usable,
+  # or the install it would not run (another package manager's lockfile).
+  # A command that exits non-zero, and the generation of the server
+  # functions, name theirs in `ruact:test_build`.
+  explain_test_build = lambda do |ran, error|
+    step = ran ? "`#{ran}`" : "the install of the JavaScript dependencies (`npm install`)"
+    "the test build failed at #{step} in #{Rails.root}: #{error.message}"
+  end
+
+  # Issue #108 — the client build of a test run, which `test:prepare` runs
+  # (as `bin/rails test` does before the whole suite): the server functions
+  # from the test routes, the JavaScript dependencies only when
+  # `node_modules/` is absent (Ruact::ClientBuild.test_commands), then
+  # `npm run build`, checked as `ruact:build` checks it. Nothing without a
+  # `package.json`, or under RUACT_SKIP_BUILD=1 (or `true`), and in neither
+  # case does the app boot here.
+  #
+  # `bin/rails test` runs `test:prepare` in the process that then runs the
+  # tests, so the app has booted, and read the client manifest, before this
+  # build wrote it. The task loads the manifest it built for them, and turns
+  # the build mode its prerequisites set off again: what follows is a test
+  # run, not a build. No `desc` — `test:prepare` runs it.
+  task :test_build do
+    next if Ruact::ClientBuild.skip?
+    next unless Rails.root && Ruact::ClientBuild.package_json?(Rails.root)
+
+    begin
+      # The app boots first, outside the rescue below: an error of its boot
+      # (an initializer, the routes) is the app's, raised as Rails shows it,
+      # backtrace included.
+      Rake::Task["ruact:build_mode"].invoke
+      Rake::Task["environment"].invoke
+      begin
+        Rake::Task["ruact:server_functions:generate"].invoke
+      rescue StandardError, SystemExit => e
+        # The task's own failures print their `[ruact] error` line and exit 1;
+        # anything else it raises is raised on, backtrace and all.
+        why = e.is_a?(SystemExit) ? "the output above says why" : "the error below says why"
+        warn "[ruact] error: the test build failed at `bin/rails ruact:server_functions:generate` in " \
+             "#{Rails.root}: #{why}"
+        raise
+      end
+      # The build does not empty public/assets, so Vite's manifest of an
+      # earlier build may be there: it must be this build's (+vite_manifest+).
+      manifest = build_client.call(Ruact::ClientBuild.method(:test_commands),
+                                   "the tests need the client build; the output above says why " \
+                                   "(RUACT_SKIP_BUILD=1 skips the build)",
+                                   env: Ruact::ClientBuild::TEST_BUILD_ENV, explain: explain_test_build,
+                                   vite_manifest: true)
+    ensure
+      Ruact.build_mode = false
+    end
+    Ruact::Railtie.load_manifest!(manifest)
   end
 end
+
+# Issue #108 — `test:prepare`, which `bin/rails test` runs before the suite
+# (not before named test files), builds the client, as jsbundling-rails does.
+# `define_task`, as for `assets:precompile` below: Rails' own `test:prepare`
+# may be defined before or after this file.
+Rake::Task.define_task("test:prepare").enhance(["ruact:test_build"])
 
 # Issue #105 — `assets:precompile`, the build step of the Rails Dockerfile,
 # builds the client first, like jsbundling-rails. `define_task` rather than

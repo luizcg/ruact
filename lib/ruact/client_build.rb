@@ -47,6 +47,30 @@ module Ruact
       [install_command(root), "npm run build"]
     end
 
+    # Issue #108 — the commands of the test build `test:prepare` runs: those
+    # of {.commands}, without the install when `node_modules/` exists. A test
+    # run comes often, and often beside a running Vite dev server: `npm ci`
+    # would delete the tree under it, and any install would make every run
+    # wait on npm. Whoever installed that tree, npm or another package
+    # manager, the build goes on with it.
+    #
+    # @param root [Pathname] the app root.
+    # @return [Array<String>]
+    # @raise [Error] when `node_modules/` is absent and the app's lockfile is
+    #   another package manager's.
+    def self.test_commands(root)
+      root.join("node_modules").directory? ? ["npm run build"] : commands(root)
+    end
+
+    # Issue #108 — whether the app has a `package.json`, without which there
+    # is no client to build for its tests.
+    #
+    # @param root [Pathname] the app root.
+    # @return [Boolean]
+    def self.package_json?(root)
+      root.join("package.json").file?
+    end
+
     # Where the build must write the client manifest, the file a production
     # server loads at boot: `Ruact.config.manifest_path` (relative to the app
     # root) or `public/react-client-manifest.json`.
@@ -86,19 +110,26 @@ module Ruact
     # Issue #106 — and the files of the built bootstrap entry are on disk
     # ({.missing_bootstrap_files}, the check the doctor shares).
     #
+    # Issue #108 — given +vite_before+ ({.manifest_state} of {VITE_MANIFEST}
+    # before the build), Vite's manifest must be written by this build in the
+    # same sense: the test build does not empty `public/assets`, so one from
+    # an earlier build, and its bootstrap entry, may still be there.
+    #
     # @param path [Pathname] {.manifest_path}.
     # @param before [Array, nil] {.manifest_state} before the build.
     # @param since [Time] when the build started.
     # @param root [Pathname] the app root, where Vite's own manifest is.
+    # @param vite_before [Array, nil] {.manifest_state} of {VITE_MANIFEST}
+    #   before the build; nil when there was none, or it is not checked.
     # @return [void]
     # @raise [Error] naming what is wrong with it.
-    def self.verify_manifest!(path, before:, since:, root:)
+    def self.verify_manifest!(path, before:, since:, root:, vite_before: nil)
       unless path.file?
         raise Error, "`npm run build` exited 0 but wrote no client manifest at #{path} — " \
                      "the build must write it there (the vite.config.js `ruact:install` writes does)"
       end
 
-      if before && manifest_state(path) == before && (before[0].nsec.nonzero? || before[0].to_i < since.to_i)
+      unless written_since?(path, before, since)
         raise Error, "#{path} was not written by this build (last modified #{before[0]}, " \
                      "the build started #{since}) — `npm run build` must write the client manifest there"
       end
@@ -109,11 +140,27 @@ module Ruact
         raise Error, "#{path} written by the build could not be loaded (#{e.class}: #{e.message})"
       end
 
+      unless written_since?(vite_manifest_path(root), vite_before, since)
+        raise Error, "#{VITE_MANIFEST} was not written by this build (last modified #{vite_before[0]}, " \
+                     "the build started #{since}) — Vite writes it with `build.manifest: true`, " \
+                     "as in the vite.config.js `ruact:install` writes"
+      end
+
       missing = missing_bootstrap_files(root, required: true)
       return if missing.empty?
 
       raise Error, "`npm run build` exited 0 but #{incomplete_bootstrap(missing)}"
     end
+
+    # Whether the file at +path+ was written since +since+, given its
+    # {.manifest_state} before: there was none, or its state changed. An
+    # unchanged one counts as written only with a whole-second mtime from the
+    # second +since+ on (a coarse filesystem cannot tell it from a rewrite of
+    # the same size in place).
+    def self.written_since?(path, before, since)
+      !(before && manifest_state(path) == before && (before[0].nsec.nonzero? || before[0].to_i < since.to_i))
+    end
+    private_class_method :written_since?
 
     # Where Vite writes its own manifest, relative to the app root: the file
     # the view helper reads at render time to find the bootstrap entry's
@@ -192,8 +239,9 @@ module Ruact
       "#{sentence} (Vite writes it with `build.manifest: true`, as in the vite.config.js `ruact:install` writes)"
     end
 
-    # Whether `RUACT_SKIP_BUILD` asks `assets:precompile` to leave the client
-    # build to the app: only `1` or `true` (any case) do.
+    # Whether `RUACT_SKIP_BUILD` asks `assets:precompile` (and, issue #108,
+    # `test:prepare`) to leave the client build to the app: only `1` or
+    # `true` (any case) do.
     #
     # @param value [String, nil] the variable's value.
     # @return [Boolean]
@@ -205,10 +253,19 @@ module Ruact
     #
     # @param command [String]
     # @param root [Pathname] the app root.
+    # @param env [Hash{String => String}] variables added to the command's
+    #   environment ({TEST_BUILD_ENV} for the test build).
     # @return [Boolean] true when the command exited 0.
-    def self.succeeded?(command, root)
-      system(command, chdir: root.to_s) == true
+    def self.succeeded?(command, root, env = {})
+      system(env, command, chdir: root.to_s) == true
     end
+
+    # Issue #108 — the environment of the test build's commands: it tells the
+    # Vite plugin the build shares `public/assets` with whatever else is there
+    # (Propshaft's output after `assets:precompile`), so the build does not
+    # empty it. A variable, not a flag after `npm run build`: the app's own
+    # `build` script receives no argument it does not expect.
+    TEST_BUILD_ENV = { "RUACT_TEST_BUILD" => "1" }.freeze
 
     # @param root [Pathname]
     # @return [String]

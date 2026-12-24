@@ -1186,6 +1186,35 @@ module Ruact # rubocop:disable Style/OneClassPerFile
           .not_to include("(self.__FLIGHT_DATA=self.__FLIGHT_DATA||[]).push(")
       end
 
+      # Issue #108 — a test run before the client build has no manifest. A
+      # streamed page resolves its components on its own path (the shell, then
+      # each block's): both name the manifest and the command that builds it,
+      # never `undefined method 'reference_for' for nil`.
+      context "without a client manifest (issue #108)" do
+        before { allow(Ruact::ManifestResolver).to receive(:resolve).and_return(nil) }
+
+        it "fails a component in the shell with the manifest path and bin/rails ruact:build" do
+          path = Regexp.escape(ControllerRequestSpecSupport.manifest_path)
+          message = %r{<DemoButton> needs the client manifest.*#{path}.*bin/rails ruact:build}
+          expect { flight("/streaming-demo/plain") }.to raise_error(Ruact::ManifestError, message)
+        end
+
+        it "gives a component inside a <Suspense> an error row naming the manifest and the command",
+           :aggregate_failures do
+          allow(Rails.error).to receive(:report).and_call_original
+          allow(Rails.env).to receive(:development?).and_return(true)
+          response = nil
+          log = with_log { response = flight("/streaming-demo/show") }
+          expect(response.status).to eq(200)
+          expect(response.body).to match(/^\h+:E\{"digest":"ruact:suspense-error"/)
+          expect(response.body).to include("Ruact::ManifestError").and include("bin/rails ruact:build")
+          expect(log).to include("<DemoButton> needs the client manifest").and include("bin/rails ruact:build")
+          expect(log).not_to include("NoMethodError")
+          expect(Rails.error).to have_received(:report)
+            .with(an_instance_of(Ruact::ManifestError), hash_including(source: "ruact.suspense"))
+        end
+      end
+
       it "turns a block that raises into an error row, reports it, and renders the next", :aggregate_failures do
         allow(Rails.error).to receive(:report).and_call_original
         allow(Rails.env).to receive(:development?).and_return(false)

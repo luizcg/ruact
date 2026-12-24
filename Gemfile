@@ -16,6 +16,9 @@ gem "rake", "~> 13.0"
 # minimal stub in spec/support/rails_stub.rb and never load Rails.
 rails_version = ENV.fetch("RAILS_VERSION", "8.1")
 gem "rails", "~> #{rails_version}.0"
+# Rails 7.x's `bin/rails test` does not run on minitest 6 (its line filtering
+# raises ArgumentError), and specs that boot an app run it.
+gem "minitest", "< 6" if rails_version < "8"
 
 # Testing
 gem "rspec", "~> 3.13"

@@ -265,7 +265,11 @@ jobs:
     # database. Issue #109: the app keeps Git, is committed before the install,
     # and the run fails if Git would take node_modules or the client manifest
     # after the install, after a second install (which must also leave
-    # .gitignore and `git status` unchanged) or after the build.
+    # .gitignore and `git status` unchanged) or after the build. Issue #108:
+    # it adds the Getting Started Home page and, from a clean checkout again,
+    # runs the controller test Rails generates for it: on its own it must fail
+    # naming the client manifest and `bin/rails ruact:build`, and `bin/rails
+    # test` (which builds the client through `test:prepare`) must pass it.
     name: Clean production build (fresh scaffold)
     runs-on: ubuntu-latest
     defaults:

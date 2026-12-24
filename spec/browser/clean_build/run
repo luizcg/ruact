@@ -21,6 +21,11 @@
 #      SECRET_KEY_BASE_DUMMY, and the scaffold's form submitted in Chromium
 #      (e2e/scaffold_form.spec.mjs)
 #   6. the post, read back from the production database
+#   7. issue #108 — the Getting Started Home page (added after the scaffold)
+#      and the controller test Rails generates for it, from a clean checkout
+#      again: the test file on its own fails naming the client manifest and
+#      `bin/rails ruact:build`; `bin/rails test` builds the client through
+#      `test:prepare` and passes
 #
 # Git is checked after the build too: the client manifest it writes must be
 # ignored, like node_modules (issue #109).
@@ -166,6 +171,40 @@ step "scaffold, migrate"
 bin/rails generate ruact:scaffold Post title:string body:text >"$WORK/scaffold.log"
 bin/rails db:migrate >"$WORK/migrate.log"
 
+step "the Getting Started Home page, with the controller test Rails generates (issue #108)"
+bin/rails generate controller Home index >"$WORK/home.log"
+cat >app/controllers/home_controller.rb <<'RUBY'
+class HomeController < ApplicationController
+  include Ruact::Controller # this controller's pages render through ruact
+
+  def index
+    @greeting = "Hello from Rails"
+    @likes = 12
+  end
+end
+RUBY
+cat >app/views/home/index.html.erb <<'ERB'
+<h1><%= @greeting %></h1>
+
+<LikeButton likes={@likes} />
+ERB
+cat >app/javascript/components/LikeButton.jsx <<'JSX'
+"use client"
+
+import { useState } from "react"
+
+export function LikeButton({ likes }) {
+  const [liked, setLiked] = useState(false)
+
+  return (
+    <button onClick={() => setLiked(!liked)}>
+      {liked ? `❤️ ${likes + 1}` : `🤍 ${likes}`}
+    </button>
+  )
+}
+JSX
+test -f test/controllers/home_controller_test.rb || { echo "rails generate controller wrote no controller test" >&2; exit 1; }
+
 step "a server function routed in development only (BUG-10)"
 cat >app/controllers/debug_resets_controller.rb <<'RUBY'
 class DebugResetsController < ApplicationController
@@ -246,3 +285,38 @@ step "the post, read from the production database"
 cd "$APP"
 SECRET_KEY_BASE=$(printf '0%.0s' {1..128}) RAILS_ENV=production POST_TITLE=$POST_TITLE \
   bin/rails runner 'abort("no post titled #{ENV["POST_TITLE"].inspect}") unless Post.exists?(title: ENV["POST_TITLE"]); puts "persisted: #{Post.count} post(s)"'
+
+step "a Rails test from a clean checkout (issue #108)"
+rm -rf node_modules public/assets public/react-client-manifest.json app/javascript/.ruact tmp/cache
+for path in node_modules public/assets public/react-client-manifest.json; do
+  if [ -e "$path" ]; then echo "$path survived the clean" >&2; exit 1; fi
+done
+# A named test file does not run test:prepare (Rails' rule): it must fail, and
+# say what to run, not `undefined method 'reference_for' for nil`.
+if bin/rails test test/controllers/home_controller_test.rb >"$WORK/test-file.log" 2>&1; then
+  cat "$WORK/test-file.log" >&2
+  echo "the Home test passed without a client build" >&2
+  exit 1
+fi
+if ! { grep -q "Ruact::ManifestError" "$WORK/test-file.log" &&
+  grep -qF "$APP/public/react-client-manifest.json" "$WORK/test-file.log" &&
+  grep -qF "bin/rails ruact:build" "$WORK/test-file.log"; }; then
+  cat "$WORK/test-file.log" >&2
+  echo "the Home test without a client build did not name the manifest and bin/rails ruact:build" >&2
+  exit 1
+fi
+echo "the test file on its own names the manifest and bin/rails ruact:build"
+# -v lists each test, so the Home test is shown to have run, not skipped.
+bin/rails test -v >"$WORK/test-suite.log" 2>&1 || { cat "$WORK/test-suite.log" >&2; exit 1; }
+grep -E "^[0-9]+ runs, [0-9]+ assertions, 0 failures, 0 errors" "$WORK/test-suite.log" || {
+  cat "$WORK/test-suite.log" >&2
+  echo "bin/rails test did not report a passing run" >&2
+  exit 1
+}
+grep -q "HomeControllerTest#test_should_get_index = .* = \.$" "$WORK/test-suite.log" || {
+  cat "$WORK/test-suite.log" >&2
+  echo "bin/rails test did not pass HomeControllerTest#test_should_get_index" >&2
+  exit 1
+}
+test -f public/react-client-manifest.json || { echo "bin/rails test left no client manifest" >&2; exit 1; }
+echo "bin/rails test built the client and passed"
