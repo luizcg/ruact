@@ -270,6 +270,10 @@ jobs:
     # runs the controller test Rails generates for it: on its own it must fail
     # naming the client manifest and `bin/rails ruact:build`, and `bin/rails
     # test` (which builds the client through `test:prepare`) must pass it.
+    # Issue #117: that run must also pass, unedited, the Minitest controller
+    # tests the scaffold wrote for Post and for a second scaffold with every
+    # supported attribute type, a `references` to a Rails-generated model and
+    # one to Post.
     name: Clean production build (fresh scaffold)
     runs-on: ubuntu-latest
     defaults:

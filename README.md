@@ -165,6 +165,8 @@ RUN rm -rf node_modules
 
 Rails skips `test:prepare` when the command names test files, folders or lines (`bin/rails test test/controllers/home_controller_test.rb`) or a test name (`-n`), and `bundle exec rspec` does not run it (rspec-rails' `bin/rails spec` does, through `spec:prepare`, in an app with Active Record): build the client first, with `bin/rails ruact:build`, or `bin/rails test:prepare`, which does not reinstall an existing `node_modules/`. Without a manifest, a test that renders a component fails with `Ruact::ManifestError`, naming the manifest's path and `bin/rails ruact:build`; a page without components needs none.
 
+In a Minitest app (Rails' default), `rails generate ruact:scaffold` writes `test/controllers/<plural>_controller_test.rb` with tests that pass as generated once `bin/rails db:migrate` has run: the index page renders `<Model>List` with a fixture's `string` or `text` value, a create adds a record and answers its `$redirect`, a destroy removes a copy of the fixture record (another scaffold's fixtures may reference the original). A hand-written test already at that path is not replaced without asking. With RSpec it writes `spec/requests/<plural>_spec.rb` instead. [Testing guide](https://ruact.dev/docs/guides/testing)
+
 ## Documentation
 
 Everything lives at [ruact.dev](https://ruact.dev):

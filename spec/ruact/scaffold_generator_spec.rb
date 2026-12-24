@@ -44,6 +44,7 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
       gen.create_views
       gen.create_components
       gen.create_smoke_spec
+      gen.create_controller_test
     end
     gen
   end
@@ -1488,7 +1489,7 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
       it "defines generate_rails_resource before every overlay task", :aggregate_failures do
         line = ->(name) { described_class.instance_method(name).source_location.last }
         %i[create_controller add_resource_route create_queries create_views
-           create_components create_smoke_spec].each do |overlay|
+           create_components create_smoke_spec create_controller_test].each do |overlay|
           expect(line.call(:generate_rails_resource)).to be < line.call(overlay),
                                                          "expected generate_rails_resource before #{overlay}"
         end
@@ -1893,6 +1894,221 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
           expect(component).to include("@/components/ui/*")
           expect(component).to include("npx shadcn@latest add")
         end
+      end
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Issue #117 — under a Minitest host the scaffold writes a controller test
+  # that runs as generated: index, create and destroy, on the fixtures the
+  # delegated `resource` generator writes. The run in a real app (every type,
+  # `references`, Rails 8.1) is spec/browser/clean_build/run; these specs pin
+  # the template, the framework gate and the pre-existing-file rule.
+  # ---------------------------------------------------------------------------
+  describe "Minitest controller test (Issue #117)", :story_21_117 do
+    let(:test_path) { "test/controllers/posts_controller_test.rb" }
+    let(:every_type) do
+      %w[Post title:string body:text published:boolean views:integer ratio:float price:decimal
+         published_on:date published_at:datetime author:references]
+    end
+
+    def minitest_gen(args = %w[Post title:string body:text], options = {}, framework: :test_unit)
+      gen = build(args, options)
+      allow(gen).to receive(:host_test_framework).and_return(framework)
+      gen
+    end
+
+    def write_test_file(content)
+      FileUtils.mkdir_p(File.join(app_root, "test/controllers"))
+      File.write(File.join(app_root, test_path), content)
+    end
+
+    describe "the generated test (REQ-01..REQ-05, INV-1)" do
+      let(:test_file) do
+        gen = minitest_gen
+        silently { gen.create_controller_test }
+        read(test_path)
+      end
+
+      it "is a Minitest integration test on the fixtures, with no RSpec", :aggregate_failures do
+        expect(test_file).to start_with(%(require "test_helper"\n))
+        expect(test_file).to include("class PostsControllerTest < ActionDispatch::IntegrationTest")
+        expect(test_file).to include("@post = posts(:one)")
+        expect(test_file).not_to match(%r{rspec|rails_helper|describe|expect\(|ruact/testing}i)
+        expect { RubyVM::InstructionSequence.compile(test_file) }.not_to raise_error
+      end
+
+      it "asserts the index renders PostList with a fixture's value", :aggregate_failures do
+        index = test_file[/test "should get index" do.*?\n  end/m]
+        expect(index).to include("get posts_url")
+        expect(index).to include("assert_response :success")
+        expect(index).to include(%(response.body.include?("PostList")))
+        expect(index).to include("response.body.include?(@post.title)")
+      end
+
+      it "asserts create grows the count and answers $redirect to the new record", :aggregate_failures do
+        create = test_file[/test "should create post" do.*?\n  end/m]
+        expect(create).to include(%(assert_difference("Post.count") do))
+        expect(create).to include("post posts_url, params: { title: @post.title, body: @post.body }, " \
+                                  "headers: JSON_REQUEST")
+        # Not `Post.last`: under UUID keys it can be a fixture.
+        expect(create).to include("existing = Post.ids")
+        expect(create).to include("created = Post.where.not(id: existing).sole")
+        expect(create).to include(%(assert_equal post_path(created), response.parsed_body["$redirect"]))
+        expect(create).not_to include("Post.last")
+        expect(test_file).to include(%(JSON_REQUEST = { "Accept" => "application/json" }.freeze))
+      end
+
+      it "asserts destroy drops the count, on a copy no fixture references", :aggregate_failures do
+        destroy = test_file[/test "should destroy post" do.*?\n  end/m]
+        expect(destroy).to include("copy = @post.dup")
+        expect(destroy).to include("copy.save!")
+        expect(destroy).to include(%(assert_difference("Post.count", -1) do))
+        expect(destroy).to include("delete post_url(copy), headers: JSON_REQUEST")
+        expect(destroy).not_to include("post_url(@post)")
+      end
+    end
+
+    it "sends every supported type, a reference by its _id column (REQ-06, REQ-07)" do
+      gen = minitest_gen(every_type)
+      silently { gen.create_controller_test }
+      expect(read(test_path)).to include(
+        "params: { title: @post.title, body: @post.body, published: @post.published, views: @post.views, " \
+        "ratio: @post.ratio, price: @post.price, published_on: @post.published_on, " \
+        "published_at: @post.published_at, author_id: @post.author_id }"
+      )
+    end
+
+    it "looks for a text value when there is no string, and for none without either (REQ-03)", :aggregate_failures do
+      gen = minitest_gen(%w[Post body:text views:integer])
+      silently { gen.create_controller_test }
+      expect(read(test_path)).to include("response.body.include?(@post.body)")
+
+      FileUtils.rm_rf(File.join(app_root, "test"))
+      gen = minitest_gen(%w[Post views:integer published:boolean])
+      silently { gen.create_controller_test }
+      expect(read(test_path)).not_to include("response.body.include?(@post.")
+      expect(read(test_path)).to include(%(response.body.include?("PostList")))
+    end
+
+    it "looks for no `type` value: Rails writes a blank one in the fixtures (REQ-03)", :aggregate_failures do
+      gen = minitest_gen(%w[Vehicle type:string name:string])
+      silently { gen.create_controller_test }
+      vehicle_test = read("test/controllers/vehicles_controller_test.rb")
+      expect(vehicle_test).to include("response.body.include?(@vehicle.name)")
+      expect(vehicle_test).not_to include("@vehicle.type)")
+
+      gen = minitest_gen(%w[Gadget type:string wheels:integer])
+      silently { gen.create_controller_test }
+      gadget_test = read("test/controllers/gadgets_controller_test.rb")
+      expect(gadget_test).not_to include("response.body.include?(@gadget.")
+      expect(gadget_test).to include(%(response.body.include?("GadgetList")))
+    end
+
+    it "uses the fixture accessor of a singular table name" do
+      gen = minitest_gen(%w[Article title:string])
+      allow(gen).to receive(:pluralize_table_names?).and_return(false)
+      silently { gen.create_controller_test }
+      expect(read("test/controllers/articles_controller_test.rb")).to include("@article = article(:one)")
+    end
+
+    it "posts empty params for a resource with no attributes" do
+      gen = minitest_gen(%w[Post])
+      silently { gen.create_controller_test }
+      expect(read(test_path)).to include("post posts_url, params: {}, headers: JSON_REQUEST")
+    end
+
+    it "is written for a `minitest` host too" do
+      gen = minitest_gen(framework: :minitest)
+      silently { gen.create_controller_test }
+      expect(File).to exist(File.join(app_root, test_path))
+    end
+
+    describe "the empty test `resource` writes, and a file that was there before (REQ-08)" do
+      it "replaces the stub `resource` wrote in this run, without asking", :aggregate_failures do
+        gen = minitest_gen # built before the run: no test file yet
+        write_test_file(%(require "test_helper"\n\nclass PostsControllerTest < ActionDispatch::IntegrationTest\nend\n))
+        allow(gen.shell).to receive(:file_collision)
+
+        silently { gen.create_controller_test }
+
+        expect(gen.shell).not_to have_received(:file_collision)
+        expect(read(test_path)).to include("JSON_REQUEST")
+      end
+
+      it "asks before replacing a hand-written test, and keeps it on a no", :aggregate_failures do
+        write_test_file("# hand-written\n")
+        gen = minitest_gen
+        allow(gen.shell).to receive(:file_collision).and_return(false)
+
+        silently { gen.create_controller_test }
+
+        expect(gen.shell).to have_received(:file_collision).once
+        expect(read(test_path)).to eq("# hand-written\n")
+      end
+
+      it "keeps a hand-written test under --skip, without asking", :aggregate_failures do
+        write_test_file("# hand-written\n")
+        gen = minitest_gen(%w[Post title:string body:text], { skip: true })
+        allow(gen.shell).to receive(:file_collision)
+
+        silently { gen.create_controller_test }
+
+        expect(gen.shell).not_to have_received(:file_collision)
+        expect(read(test_path)).to eq("# hand-written\n")
+      end
+
+      it "replaces a hand-written test under --force" do
+        write_test_file("# hand-written\n")
+        gen = minitest_gen(%w[Post title:string body:text], { force: true })
+
+        silently { gen.create_controller_test }
+
+        expect(read(test_path)).to include("JSON_REQUEST")
+      end
+    end
+
+    describe "other test frameworks (REQ-09)" do
+      def produced_files(framework)
+        FileUtils.rm_rf(Dir.glob(File.join(app_root, "*")) - [File.join(app_root, "config")])
+        File.write(File.join(app_root, "config/routes.rb"), "Rails.application.routes.draw do\nend\n")
+        gen = minitest_gen(%w[Post title:string body:text], framework: framework)
+        silently do
+          gen.create_controller
+          gen.add_resource_route
+          gen.create_queries
+          gen.add_query_route
+          gen.create_views
+          gen.create_components
+          gen.create_smoke_spec
+          gen.create_controller_test
+        end
+        Dir.glob("**/*", base: app_root).select { |f| File.file?(File.join(app_root, f)) }.sort
+      end
+
+      it "writes no Minitest file for RSpec, and the same files as with no framework", :aggregate_failures do
+        rspec = produced_files(:rspec)
+        expect(rspec).not_to include(test_path)
+        expect(rspec).to include("spec/requests/posts_spec.rb")
+        expect(produced_files(nil)).to eq(rspec)
+      end
+
+      it "writes neither test when the framework is configured off (`test_framework false`)", :aggregate_failures do
+        rspec = produced_files(:rspec)
+        expect { produced_files(false) }.not_to raise_error
+        expect(produced_files(false)).to eq(rspec - ["spec/requests/posts_spec.rb"])
+      end
+
+      it "leaves a test/ folder alone under RSpec" do
+        write_test_file("# hand-written\n")
+        gen = minitest_gen(framework: :rspec)
+        silently { gen.create_controller_test }
+        expect(read(test_path)).to eq("# hand-written\n")
+      end
+
+      it "differs from RSpec, under test_unit, only by the controller test replacing the request spec" do
+        rspec = produced_files(:rspec)
+        expect(produced_files(:test_unit)).to eq((rspec - ["spec/requests/posts_spec.rb"] + [test_path]).sort)
       end
     end
   end
