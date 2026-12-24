@@ -28,8 +28,10 @@
 #      `test:prepare` and passes
 #   8. issue #117 — that same `bin/rails test` runs the Minitest controller
 #      tests the scaffold wrote, unedited: Post's, and those of a second
-#      scaffold with every supported attribute type and a `references` to a
-#      model Rails generated (`Author`), and each one passes
+#      scaffold with every supported attribute type, a `references` to a
+#      model Rails generated (`Author`) and one to Post, and each one passes
+#      (Post's destroy test among them, with Entry's fixtures referencing
+#      Post's)
 #
 # Git is checked after the build too: the client manifest it writes must be
 # ignored, like node_modules (issue #109).
@@ -173,11 +175,12 @@ check_git "the repeat install"
 
 step "scaffold, migrate"
 bin/rails generate ruact:scaffold Post title:string body:text >"$WORK/scaffold.log"
-# Issue #117 — every supported type, and a reference to a model (and its
-# fixtures) Rails generated.
+# Issue #117 — every supported type, a reference to a model (and its
+# fixtures) Rails generated, and one to the Post scaffold above.
 bin/rails generate model Author name:string >"$WORK/author.log"
 bin/rails generate ruact:scaffold Entry name:string notes:text published:boolean views:integer \
-  ratio:float price:decimal published_on:date published_at:datetime author:references >"$WORK/scaffold-entry.log"
+  ratio:float price:decimal published_on:date published_at:datetime author:references \
+  post:references >"$WORK/scaffold-entry.log"
 bin/rails db:migrate >"$WORK/migrate.log"
 
 step "the Getting Started Home page, with the controller test Rails generates (issue #108)"

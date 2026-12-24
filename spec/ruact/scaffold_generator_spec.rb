@@ -1951,14 +1951,21 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
         expect(create).to include(%(assert_difference("Post.count") do))
         expect(create).to include("post posts_url, params: { title: @post.title, body: @post.body }, " \
                                   "headers: JSON_REQUEST")
-        expect(create).to include(%(assert_equal post_path(Post.last), response.parsed_body["$redirect"]))
+        # Not `Post.last`: under UUID keys it can be a fixture.
+        expect(create).to include("existing = Post.ids")
+        expect(create).to include("created = Post.where.not(id: existing).sole")
+        expect(create).to include(%(assert_equal post_path(created), response.parsed_body["$redirect"]))
+        expect(create).not_to include("Post.last")
         expect(test_file).to include(%(JSON_REQUEST = { "Accept" => "application/json" }.freeze))
       end
 
-      it "asserts destroy drops the count", :aggregate_failures do
+      it "asserts destroy drops the count, on a copy no fixture references", :aggregate_failures do
         destroy = test_file[/test "should destroy post" do.*?\n  end/m]
+        expect(destroy).to include("copy = @post.dup")
+        expect(destroy).to include("copy.save!")
         expect(destroy).to include(%(assert_difference("Post.count", -1) do))
-        expect(destroy).to include("delete post_url(@post), headers: JSON_REQUEST")
+        expect(destroy).to include("delete post_url(copy), headers: JSON_REQUEST")
+        expect(destroy).not_to include("post_url(@post)")
       end
     end
 
@@ -1982,6 +1989,27 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
       silently { gen.create_controller_test }
       expect(read(test_path)).not_to include("response.body.include?(@post.")
       expect(read(test_path)).to include(%(response.body.include?("PostList")))
+    end
+
+    it "looks for no `type` value: Rails writes a blank one in the fixtures (REQ-03)", :aggregate_failures do
+      gen = minitest_gen(%w[Vehicle type:string name:string])
+      silently { gen.create_controller_test }
+      vehicle_test = read("test/controllers/vehicles_controller_test.rb")
+      expect(vehicle_test).to include("response.body.include?(@vehicle.name)")
+      expect(vehicle_test).not_to include("@vehicle.type)")
+
+      gen = minitest_gen(%w[Gadget type:string wheels:integer])
+      silently { gen.create_controller_test }
+      gadget_test = read("test/controllers/gadgets_controller_test.rb")
+      expect(gadget_test).not_to include("response.body.include?(@gadget.")
+      expect(gadget_test).to include(%(response.body.include?("GadgetList")))
+    end
+
+    it "uses the fixture accessor of a singular table name" do
+      gen = minitest_gen(%w[Article title:string])
+      allow(gen).to receive(:pluralize_table_names?).and_return(false)
+      silently { gen.create_controller_test }
+      expect(read("test/controllers/articles_controller_test.rb")).to include("@article = article(:one)")
     end
 
     it "posts empty params for a resource with no attributes" do
@@ -2063,6 +2091,12 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
         expect(rspec).not_to include(test_path)
         expect(rspec).to include("spec/requests/posts_spec.rb")
         expect(produced_files(nil)).to eq(rspec)
+      end
+
+      it "writes neither test when the framework is configured off (`test_framework false`)", :aggregate_failures do
+        rspec = produced_files(:rspec)
+        expect { produced_files(false) }.not_to raise_error
+        expect(produced_files(false)).to eq(rspec - ["spec/requests/posts_spec.rb"])
       end
 
       it "leaves a test/ folder alone under RSpec" do

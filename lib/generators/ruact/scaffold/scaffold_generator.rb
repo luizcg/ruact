@@ -350,7 +350,8 @@ module Ruact
         # `minitest`. RSpec and an undeterminable framework get the files they
         # got before.
         def minitest_controller_test?
-          %i[test_unit minitest].include?(host_test_framework&.to_sym)
+          # `to_s`: `config.generators.test_framework false` stores `false`.
+          %w[test_unit minitest].include?(host_test_framework.to_s)
         end
 
         # `test/controllers/posts_controller_test.rb` — the path `resource`'s
@@ -360,11 +361,12 @@ module Ruact
         end
 
         # The attribute whose fixture value the index test looks for in the
-        # page: the first `string`, else the first `text` (the
-        # {#display_attribute} rule). `nil` without one: other values reach the
-        # page in a wire form (dates, decimals) a body match would couple to.
+        # page: the first `string`, else the first `text`. A string named
+        # `type` is passed over: Rails writes it blank in the fixtures (it is
+        # the STI column). `nil` without one: other values reach the page in a
+        # wire form (dates, decimals) a body match would couple to.
         def index_value_attribute
-          scaffold_attributes.find { |a| a.type == "string" } ||
+          scaffold_attributes.find { |a| a.type == "string" && a.name != "type" } ||
             scaffold_attributes.find { |a| a.type == "text" }
         end
 
@@ -556,7 +558,8 @@ module Ruact
         # first `string` column, else the first `text`, else the PK `id` (always
         # present, never null). Returns the wire `column_name`.
         def display_attribute
-          attr = index_value_attribute
+          attr = scaffold_attributes.find { |a| a.type == "string" } ||
+                 scaffold_attributes.find { |a| a.type == "text" }
           attr ? attr.column_name : "id"
         end
 
