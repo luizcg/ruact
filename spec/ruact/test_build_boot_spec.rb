@@ -53,6 +53,9 @@ RSpec.describe "a Rails test without a client manifest (issue #108)", :story_21_
         config.logger = Logger.new(File.expand_path("../log/boot.log", __dir__))
         config.active_support.deprecation = :silence
         config.secret_key_base = "x" * 64
+        # As a generated app's config/environments/test.rb: an error that is not
+        # an HTTP one reaches the test, instead of becoming a 500 response.
+        config.action_dispatch.show_exceptions = :rescuable
       end
     RUBY
     write("config/environment.rb", <<~RUBY)
