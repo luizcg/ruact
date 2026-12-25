@@ -16,9 +16,8 @@
 // and passes `onConfirm`, which calls destroy<%= class_name %> and reports
 // `{ ok, error? }`. On success the list closes the dialog and drops the row; on
 // failure the dialog stays open with the message (the exception's in
-// development, a generic one in production). Cancel, Escape and a click
-// outside close it without deleting, and Radix gives the focus back to the
-// row's Delete button.
+// development, a generic one in production). Cancel and Escape close it without
+// deleting.
 import { useState } from "react";
 import {
   AlertDialog,

@@ -106,8 +106,7 @@ function deleteSucceeded(result: unknown): boolean {
 // A row's Edit link and Delete button, inline from the md breakpoint and in a
 // menu below it. Each row has its own dialog state, so the dialog opens for one
 // row. `onConfirm` calls destroyPost and, on success, asks the list to drop
-// the row (`onDeleted`). The trigger stays mounted, so Radix gives it the focus
-// back when the dialog closes.
+// the row (`onDeleted`).
 function RowActions({ record, onDeleted }: {
   record: PostRow;
   onDeleted: (id: number) => void;
