@@ -3086,9 +3086,11 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
 
     # Runs the generated index view's rows, the search and the edit view's
     # record in a separate Ruby process on strict in-memory SQLite, for one
-    # record with every type, and returns them as the browser receives them
-    # (JSON) and by Ruby class. +edit_row+ changes the query's row method
-    # before it runs.
+    # record with every type, and returns the Ruby values each builds, as JSON
+    # and by Ruby class. That is what the server sends, not what the browser
+    # reads: the index page's React payload carries an integer beyond
+    # JavaScript's safe range as a BigInt, the search's JSON as a number.
+    # +edit_row+ changes the query's row method before it runs.
     def rows_on_sqlite(paging, edit_row: nil)
       run_scaffold(every_type, paging)
       query_path = File.join(app_root, "app/queries/posts_query.rb")
@@ -3139,7 +3141,7 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
 
     [{}, { per_page: "3" }].each do |paging|
       context(paging.empty? ? "without pages" : "with --per-page") do
-        it "sends the same row from the index and the search, as the edit view serializes the record",
+        it "builds the same fields and Ruby values for the index and the search, as the edit view does",
            :aggregate_failures do
           result = rows_on_sqlite(paging)
           expect(result["index"]).to eq(result["search"])
@@ -3166,6 +3168,99 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
           expect(result["search"].first).to include("slug" => "a-note")
           expect(result["edit"].first).not_to have_key("slug")
         end
+      end
+    end
+
+    # Runs +search_posts+ of the query generated for +args+ (after +edit+) on
+    # strict in-memory SQLite, with one post, for each of +terms+: the rows it
+    # answers, or the class of the error it raises.
+    def search_on_sqlite(args, paging, terms, edit:)
+      run_scaffold(args, paging)
+      query_path = File.join(app_root, "app/queries/posts_query.rb")
+      File.write(query_path, edit.call(File.read(query_path)))
+      script = <<~RUBY
+        require "active_record"
+        require "json"
+        ActiveRecord::Base.establish_connection(adapter: "sqlite3", database: ":memory:", strict: true)
+        ActiveRecord::Base.connection.create_table(:posts) do |t|
+          t.text :body
+          t.boolean :published
+        end
+        class Post < ActiveRecord::Base; end
+        class ApplicationQuery; end
+        load #{query_path.inspect}
+        Post.create!(body: "A long body", published: true)
+        answers = #{terms.inspect}.map do |term|
+          result = PostsQuery.new.search_posts(q: term)
+          result.is_a?(Hash) ? result[:rows] : result
+        rescue StandardError => e
+          e.class.name
+        end
+        print JSON.generate(answers)
+      RUBY
+      out, err, status = Open3.capture3(RbConfig.ruby, stdin_data: script)
+      raise "the search script failed: #{err}" unless status.success?
+
+      JSON.parse(out)
+    end
+
+    # The guide's steps to leave a large column out of the list, when that
+    # column is the only one the search matches (Post body:text
+    # published:boolean): an empty `columns` is an SQL error, so the guide
+    # gives the branch the generator writes for a model with no string or text
+    # column.
+    [{}, { per_page: "3" }].each do |paging|
+      context("when the only column searched is left out, #{paging.empty? ? 'without pages' : 'with pages'}") do
+        let(:args) { %w[Post body:text published:boolean] }
+        let(:drop_row_field) { ->(query) { query.sub("      body: record.body,\n", "") } }
+
+        it "fails on a term with an empty columns list", :aggregate_failures do
+          empty = ->(query) { drop_row_field.call(query).sub("%w[body]", "%w[]") }
+          answers = search_on_sqlite(args, paging, ["", "body"], edit: empty)
+          expect(answers.first).to eq([{ "id" => 1, "published" => true }])
+          expect(answers.last).to eq("ActiveRecord::StatementInvalid")
+        end
+
+        it "lists every post on a blank term and none on a term with the generator's branch", :aggregate_failures do
+          branch = written_files(%w[Post published:boolean], paging, :rspec)["app/queries/posts_query.rb"]
+                   .slice(/^    scope =\n(?:      #.*\n)*      term\.empty\? .*\n/)
+          expect(branch).to eq(<<-RUBY)
+    scope =
+      # No string or text column to match: a term matches nothing.
+      term.empty? ? Post.all : Post.none
+          RUBY
+          replace = lambda do |query|
+            drop_row_field.call(query).sub(/^    scope =\n      if term\.empty\?\n.*?^      end\n/m, branch)
+          end
+          answers = search_on_sqlite(args, paging, ["", "  ", "body", "%"], edit: replace)
+          expect(answers).to eq([[{ "id" => 1, "published" => true }], [{ "id" => 1, "published" => true }], [], []])
+        end
+      end
+    end
+
+    # The request spec's locals and its `let` helpers have fixed names, so no
+    # resource name makes one hide another (a local `json_request` record
+    # hid a `json_request` helper).
+    it "names no local of the request spec after the resource or a helper", :aggregate_failures do
+      require "ripper"
+      locals = lambda do |sexp, found = []|
+        if sexp.is_a?(Array)
+          found << sexp[1][1] if sexp[0] == :var_field && sexp[1].is_a?(Array) && sexp[1][0] == :@ident
+          sexp.each { |child| locals.call(child, found) }
+        end
+        found
+      end
+      %w[JsonHeader JsonHeaders JsonRequest Record ValidAttribute ValidAttributes Body].each do |name|
+        spec = written_files([name, "title:string"], {}, :rspec)
+               .find { |path, _| path.start_with?("spec/requests/") }&.last
+        expect(spec).not_to be_nil, name
+        sexp = Ripper.sexp(spec)
+        expect(sexp).not_to be_nil, "#{name}: the request spec does not parse"
+        lets = spec.scan(/\blet\(:(\w+)\)/).flatten
+        expect(lets).to include("json_headers", "valid_attributes")
+        names = locals.call(sexp)
+        expect(names).to contain_exactly("body", "record")
+        expect(names & lets).to be_empty, name
       end
     end
   end

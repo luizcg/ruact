@@ -14,7 +14,8 @@
 // And the documentation's steps to leave a large column out of the list,
 // applied by ./run to Brief (unpaged), Report (paged) and Bulletin (paged,
 // `--shadcn`): the body is absent from the index and the search, present on
-// show and edit.
+// show and edit. Issue #115 — and to Gazette (unpaged) and Journal (paged),
+// whose body is the only column the search matches: a term answers no rows.
 //
 // Issue #115 — the list's row is defined once, in the query's row method: a
 // field ./run added there for Card (unpaged) and Ticket (paged, `--shadcn`)
@@ -522,6 +523,37 @@ for (const resource of [
     await expect(page.locator("body")).toContainText(`Large body ${token}`);
     await page.goto(`/${resource.plural}/${id}/edit`);
     await expect(page.getByLabel("Body")).toHaveValue(body);
+  });
+}
+
+// The same steps when the body is the only column the search matches: the
+// guide's branch in place of the match, so a term answers no rows.
+for (const resource of [
+  { model: "Gazette", plural: "gazettes", Plural: "Gazettes" },
+  { model: "Journal", plural: "journals", Plural: "Journals" },
+]) {
+  test(`${resource.model}: the only searched column left out, a term answers no rows (issue #115)`, async ({ page }) => {
+    const token = unique();
+    const body = `Large body ${token} `.repeat(50);
+    const [id] = rails(`r = ${resource.model}.create!(body: ${JSON.stringify(body)}, published: true)
+      puts [r.id].to_json`);
+
+    const index = await page.request.get(`/${resource.plural}`);
+    expect(index.ok()).toBe(true);
+    expect(await index.text()).not.toContain(`Large body ${token}`);
+
+    await page.goto(`/${resource.plural}`);
+    await expect(page.getByRole("button", { name: "Body", exact: true })).toHaveCount(0);
+    const response = page.waitForResponse((r) => new URL(r.url()).pathname === `/q/search${resource.Plural}`);
+    await page.getByRole("searchbox").fill(token);
+    const answer = await response;
+    expect(answer.ok()).toBe(true);
+    const json = await answer.json();
+    expect(Array.isArray(json) ? json : json.rows).toEqual([]);
+    await expect(page.getByRole("alert")).toHaveCount(0);
+
+    await page.goto(`/${resource.plural}/${id}`);
+    await expect(page.locator("body")).toContainText(`Large body ${token}`);
   });
 }
 

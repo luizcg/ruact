@@ -18,7 +18,7 @@ require "rails_helper"
 RSpec.describe "<%= class_name.pluralize %>", type: :request do
   # What the client sends with create<%= class_name %>, update<%= class_name %> and destroy<%= class_name %>:
   # a write answers JSON for it.
-  let(:json_request) { { "Accept" => "application/json" } }
+  let(:json_headers) { { "Accept" => "application/json" } }
 
   let(:valid_attributes) do
     {
@@ -38,7 +38,7 @@ RSpec.describe "<%= class_name.pluralize %>", type: :request do
   describe "POST /<%= plural_name %>" do
     it "creates a <%= singular_name %> and redirects to it" do
       expect do
-        post "/<%= plural_name %>", params: valid_attributes, headers: json_request
+        post "/<%= plural_name %>", params: valid_attributes, headers: json_headers
       end.to change(<%= class_name %>, :count).by(1)
 
       # The client follows "$redirect".
@@ -48,7 +48,7 @@ RSpec.describe "<%= class_name.pluralize %>", type: :request do
     it "answers the validation messages by attribute, or a redirect" do
       # Empty params: a model with a validation answers its messages in an
       # `errors` hash; one without saves the record and redirects.
-      post "/<%= plural_name %>", params: {}, headers: json_request
+      post "/<%= plural_name %>", params: {}, headers: json_headers
       body = response.parsed_body
       expect(body).to be_a(Hash)
       if body.key?("errors")
@@ -61,9 +61,9 @@ RSpec.describe "<%= class_name.pluralize %>", type: :request do
 
   describe "DELETE /<%= plural_name %>/:id" do
     it "destroys the <%= singular_name %>" do
-      <%= singular_name %> = <%= class_name %>.create!(valid_attributes)
+      record = <%= class_name %>.create!(valid_attributes)
       expect do
-        delete "/<%= plural_name %>/#{<%= singular_name %>.id}", headers: json_request
+        delete "/<%= plural_name %>/#{record.id}", headers: json_headers
       end.to change(<%= class_name %>, :count).by(-1)
     end
   end

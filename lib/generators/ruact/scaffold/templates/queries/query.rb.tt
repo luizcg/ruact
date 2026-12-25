@@ -7,13 +7,13 @@
 <% if paginated? -%>
 #   <%= query_search_method %>(q:, cursor:)  GET /q/<%= js_search_alias %>  the search box and the pages
 #
-# The index renders the first page itself (<%= controller_class_name %>Controller#index), so no
-# query lists every record.
+# <%= controller_class_name %>Controller#index loads the first page itself, with `page`
+# below, and the index view builds its rows with `row`.
 <% else -%>
 #   <%= query_search_method %>(q:)  GET /q/<%= js_search_alias %>  the search box
 #
-# The index renders its rows itself (<%= controller_class_name %>Controller#index), so no query
-# lists every record.
+# <%= controller_class_name %>Controller#index loads the index's records itself, and the
+# index view builds their rows with `row` below.
 <% end -%>
 class <%= query_class_name %> < ApplicationQuery
 <% if paginated? -%>

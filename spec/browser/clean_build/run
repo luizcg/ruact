@@ -44,7 +44,9 @@
 #      (e2e/scaffold_pages.spec.mjs), and the documentation's steps to leave a
 #      large column out of the list, applied to an unpaged scaffold (Brief), a
 #      paged one (Report) and a paged `--shadcn` one (Bulletin): the column absent
-#      from the index and the search, present on show and edit; and the
+#      from the index and the search, present on show and edit; issue #115 —
+#      and to a body that is the only column searched, without pages (Gazette)
+#      and with them (Journal): a term answers no rows; and the
 #      components those steps edited type-checked with TypeScript against
 #      React's types, the routes' generated server functions and typed
 #      stand-ins for the shadcn/ui parts (typecheck/ui/); issue #115 — a field
@@ -306,11 +308,15 @@ echo "--per-page=0 stopped the generator before it wrote anything"
 # Issue #116 — the steps the guide (Full CRUD with Scaffold, "Leave a large
 # column out of the list") gives to take body out of the list and the search,
 # applied to an unpaged scaffold, a paged one and a paged --shadcn one. Issue
-# #115 — the steps as the guide gives them for the one row definition.
+# #115 — the steps as the guide gives them for the one row definition, and
+# for a body that is the only column the search matches, without pages
+# (Gazette) and with them (Journal).
 bin/rails generate ruact:scaffold Brief title:string body:text >"$WORK/scaffold-brief.log"
 bin/rails generate ruact:scaffold Report title:string body:text --per-page=3 >"$WORK/scaffold-report.log"
 bin/rails generate ruact:scaffold Bulletin title:string body:text --shadcn --per-page=3 >"$WORK/scaffold-bulletin.log"
-for model in Brief Report Bulletin; do
+bin/rails generate ruact:scaffold Gazette body:text published:boolean >"$WORK/scaffold-gazette.log"
+bin/rails generate ruact:scaffold Journal body:text published:boolean --per-page=3 >"$WORK/scaffold-journal.log"
+for model in Brief Report Bulletin Gazette Journal; do
   ruby - "$model" <<'RUBY'
 model = ARGV[0]
 plural = model.downcase + "s"
@@ -321,12 +327,20 @@ edit = lambda do |path, from, to|
 end
 # 1. The query: the row the index and each search send, and the columns the
 # search matches.
-edit.call("app/queries/#{plural}_query.rb", /^ *body: record\.body,\n/, "")
-edit.call("app/queries/#{plural}_query.rb", "%w[title body]", "%w[title]")
+query = "app/queries/#{plural}_query.rb"
+edit.call(query, /^ *body: record\.body,\n/, "")
+if File.read(query).include?("%w[title body]")
+  edit.call(query, "%w[title body]", "%w[title]")
+else
+  # body was the only column searched: the branch the guide gives.
+  edit.call(query, /^    scope =\n      if term\.empty\?\n.*?^      end\n/m,
+            "    scope =\n      # No string or text column to match: a term matches nothing.\n" \
+            "      term.empty? ? #{model}.all : #{model}.none\n")
+end
 # 2. The List: the row type, the Body header and its cell (a <th> and a
 # <td>, or with --shadcn a <TableHead> and the <TableCell> around a <span>).
 list = "app/javascript/components/#{model}List.tsx"
-edit.call(list, "; body: string | null }", " }")
+edit.call(list, "; body: string | null", "")
 if File.read(list).include?('from "@/components/ui/table"')
   edit.call(list, %r{^ *<TableHead>\n *<Button [^>\n]*onClick=\{\(\) => toggleSort\("body"\)\}>\n *Body\n *</Button>\n *</TableHead>\n}, "")
   edit.call(list, %r{^ *<TableCell>\n *<span>\{String\(row\.body \?\? ""\)\}</span>\n *</TableCell>\n}, "")
@@ -334,7 +348,16 @@ else
   edit.call(list, %r{^ *<th>\n *<button type="button" onClick=\{\(\) => toggleSort\("body"\)\}>\n *Body\n *</button>\n *</th>\n}, "")
   edit.call(list, %r{^ *<td>\{String\(row\.body \?\? ""\)\}</td>\n}, "")
 end
-# The DeleteDialog reads the title only, so it takes the row as it is.
+# The DeleteDialog reads the title, or with no title the body: then it shows
+# the id, and the Minitest test's check of the body on the index goes.
+singular = model.downcase
+dialog = "app/javascript/components/#{model}DeleteDialog.tsx"
+if File.read(dialog).include?("#{singular}.body")
+  edit.call(dialog, "#{singular}: { body: string | null }", "#{singular}: { id: number }")
+  edit.call(dialog, "#{singular}.body", "#{singular}.id")
+  edit.call("test/controllers/#{plural}_controller_test.rb",
+            /^ *# The fixtures' rows reach the page.*\n *assert response\.body\.include\?\(@#{singular}\.body\),\n.*\n/, "")
+end
 # Not read from the database either.
 select = "select(#{model}.column_names - %w[body])"
 if File.read("app/queries/#{plural}_query.rb").include?("def self.page")
@@ -423,7 +446,7 @@ step "the components the guide's steps edited, type-checked (issue #116)"
 # stand-ins of typecheck/ui/, in place of the app's untyped ones.
 test -f app/javascript/.ruact/server-functions.ts || { echo "no server-functions.ts to type-check against" >&2; exit 1; }
 typecheck_files=
-for model in Brief Report Bulletin; do
+for model in Brief Report Bulletin Gazette Journal; do
   for component in List DeleteDialog; do
     typecheck_files+="${typecheck_files:+, }\"$APP/app/javascript/components/$model$component.tsx\""
   done
@@ -456,7 +479,7 @@ JSON
   echo "the components the guide's steps edited do not type-check" >&2
   exit 1
 }
-echo "the edited List and DeleteDialog of Brief, Report and Bulletin type-check"
+echo "the edited List and DeleteDialog of Brief, Report, Bulletin, Gazette and Journal type-check"
 
 step "a clean checkout: none of the build's inputs or outputs"
 rm -rf node_modules public/assets public/react-client-manifest.json app/javascript/.ruact tmp/cache
