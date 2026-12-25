@@ -39,8 +39,11 @@ class <%= query_class_name %> < ApplicationQuery
         <%= class_name %>.where(clause, needle: needle)
       end
 <% end -%>
-    # Order by `id` (always present) — newest-first without assuming timestamps.
-    scope.order(id: :desc).map { |record| as_row(record) }
+    # Order by the primary key (always present; `id` in an ordinary app),
+    # highest first, without assuming timestamps: the order
+    # <%= controller_class_name %>Controller#index uses, so the search and the index list records
+    # the same way. `arel_table` quotes any key name.
+    scope.order(<%= class_name %>.arel_table[<%= class_name %>.primary_key].desc).map { |record| as_row(record) }
   end
 
   private

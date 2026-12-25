@@ -33,7 +33,10 @@
 #      (e2e/scaffold_list.spec.mjs); issue #112 — in both, the search requests
 #      counted: none when the index opens, for a term of spaces or when the box
 #      is cleared, one per term value, with the server-rendered rows shown
-#      while a term's first response is held
+#      while a term's first response is held; issue #113 — in both, the row ids
+#      read on opening the index, while searching and after clearing: highest
+#      id first, and under a column sort, ties in that order; a record outside
+#      the term listed again once the box is cleared
 #   6. the post, read back from the production database
 #   7. issue #108 — the Getting Started Home page (added after the scaffold)
 #      and the controller test Rails generates for it, from a clean checkout

@@ -29,7 +29,12 @@ class <%= controller_class_name %>Controller < ApplicationController
   # --- GET pages (rendered as RSC) -----------------------------------------
 
   def index
-    @<%= plural_name %> = <%= class_name %>.all
+    # Highest primary key first (`id` in an ordinary app), the order
+    # <%= query_class_name %>#<%= query_search_method %> uses, so a search that keeps the same records
+    # lists them in the same order. A default scope's own order still comes
+    # first, with the primary key breaking its ties. `arel_table` quotes any key
+    # name, which `order(key => :desc)` rejects unless it looks like a column.
+    @<%= plural_name %> = <%= class_name %>.order(<%= class_name %>.arel_table[<%= class_name %>.primary_key].desc)
   end
 
   def show
