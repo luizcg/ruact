@@ -2283,3 +2283,34 @@ not started.
 generated code, which also defeats de-duplication.
 
 ADR addendum (2026-12-24).
+
+### 2026-12-25 — Issue #112 — a `null` reference pauses `useQuery`
+
+**The shape.** `useQuery(reference | null, params?) → { data, loading, error, refetch }`.
+With a query reference the hook behaves as the #111 entry above says. With
+`null` it is paused: it sends no request and, from the first render with
+`null`, returns `data: undefined`, `loading: false`, `error: null`, whatever
+the params. No new argument and no option: the condition goes where the
+reference does, `useQuery(term ? searchUsers : null, { term })`.
+
+**What a pause drops.** Pausing forgets the data and the outcome the hook had,
+and a response still in flight when it pauses is dropped. A reference after
+`null` requests as usual, from that render on like a params change
+(`loading: true`, `error: null`), but with `data` undefined rather than kept:
+it never reports a value or an error settled before the pause. A request for
+the same params still in flight is joined, as on any mount.
+
+**`refetch()` while paused** sends nothing and changes nothing: there is no
+request to run again. It stays the same function, and the first request after
+the pause is sent once.
+
+**Only `null`.** `undefined` is not a pause, so a missing import is not taken
+for one: it fails as before.
+
+**Why.** The scaffold's list renders the index's rows from props and searched
+on every render, so it sent `GET /q/search<Plural>?q=` on mount and whenever
+the box went back to blank, and ignored the answer. Dropping the data on a
+pause makes the next search start from those rows instead of an earlier
+term's results.
+
+ADR addendum (2026-12-25).

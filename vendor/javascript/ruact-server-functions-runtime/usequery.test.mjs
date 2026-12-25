@@ -630,3 +630,192 @@ describe("useQuery reports only the current request (Issue #111)", () => {
     expect(result.current).toMatchObject({ data: ["for a"], loading: false, error: null });
   });
 });
+
+describe("useQuery with a null reference is paused (Issue #112)", () => {
+  // Records what the hook returned on every render, with the reference and
+  // params of that render.
+  function recordRenders(initial) {
+    const renders = [];
+    const hook = renderHook(
+      ({ r, p }) => {
+        const value = useQuery(r, p);
+        renders.push({ paused: r === null, q: p?.q, data: value.data, loading: value.loading, error: value.error });
+        return value;
+      },
+      { initialProps: initial },
+    );
+    return { renders, ...hook };
+  }
+
+  // A reference whose every call returns a promise the test settles by hand.
+  function deferredReference() {
+    const calls = [];
+    const ref = vi.fn(
+      (params) =>
+        new Promise((resolve, reject) => {
+          calls.push({ params, resolve, reject });
+        }),
+    );
+    return { ref, calls };
+  }
+
+  const PAUSED = { data: undefined, loading: false, error: null };
+
+  it("sends no request and reports no data, no error and not loading, from the first render", async () => {
+    globalThis.fetch = vi.fn();
+    const { renders, result } = recordRenders({ r: null, p: { q: "" } });
+    await act(async () => {});
+
+    expect(renders.length).toBeGreaterThan(0);
+    for (const r of renders) expect(r).toEqual({ paused: true, q: "", ...PAUSED });
+    expect(result.current).toMatchObject(PAUSED);
+    expect(typeof result.current.refetch).toBe("function");
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+  });
+
+  it("stays silent while the params change", async () => {
+    globalThis.fetch = vi.fn();
+    const { renders, rerender } = recordRenders({ r: null, p: { q: "" } });
+    rerender({ r: null, p: { q: "   " } });
+    rerender({ r: null, p: { q: "x" } });
+    await act(async () => {});
+
+    for (const r of renders) expect(r).toMatchObject(PAUSED);
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+  });
+
+  it("requests as usual once a reference replaces null, loading from that render", async () => {
+    const { ref, calls } = deferredReference();
+    const { renders, rerender, result } = recordRenders({ r: null, p: { q: "" } });
+    const pausedRenders = renders.length;
+
+    rerender({ r: ref, p: { q: "a" } });
+    await waitFor(() => expect(calls).toHaveLength(1));
+    expect(calls[0].params).toEqual({ q: "a" });
+    for (const r of renders.slice(pausedRenders)) {
+      expect(r).toEqual({ paused: false, q: "a", data: undefined, loading: true, error: null });
+    }
+
+    await act(async () => calls[0].resolve(["for a"]));
+    expect(result.current).toMatchObject({ data: ["for a"], loading: false, error: null });
+    expect(ref).toHaveBeenCalledTimes(1);
+  });
+
+  it("drops the data on the render that pauses, and does not report it for the same params once resumed", async () => {
+    const { ref, calls } = deferredReference();
+    const { renders, rerender, result } = recordRenders({ r: ref, p: { q: "a" } });
+    await waitFor(() => expect(calls).toHaveLength(1));
+    await act(async () => calls[0].resolve(["for a"]));
+    expect(result.current.data).toEqual(["for a"]);
+
+    const pausedAt = renders.length;
+    rerender({ r: null, p: { q: "a" } });
+    await act(async () => {});
+    for (const r of renders.slice(pausedAt)) expect(r).toEqual({ paused: true, q: "a", ...PAUSED });
+
+    const resumedAt = renders.length;
+    rerender({ r: ref, p: { q: "a" } });
+    await waitFor(() => expect(calls).toHaveLength(2));
+    for (const r of renders.slice(resumedAt)) {
+      expect(r).toEqual({ paused: false, q: "a", data: undefined, loading: true, error: null });
+    }
+    await act(async () => calls[1].resolve(["for a, again"]));
+    expect(result.current).toMatchObject({ data: ["for a, again"], loading: false, error: null });
+  });
+
+  it("drops the error on the render that pauses, and does not report it once resumed", async () => {
+    const err = new TypeError("Failed to fetch");
+    const { ref, calls } = deferredReference();
+    const { renders, rerender, result } = recordRenders({ r: ref, p: { q: "a" } });
+    await waitFor(() => expect(calls).toHaveLength(1));
+    await act(async () => calls[0].reject(err));
+    expect(result.current.error).toBe(err);
+
+    const pausedAt = renders.length;
+    rerender({ r: null, p: { q: "" } });
+    await act(async () => {});
+    for (const r of renders.slice(pausedAt)) expect(r).toEqual({ paused: true, q: "", ...PAUSED });
+
+    const resumedAt = renders.length;
+    rerender({ r: ref, p: { q: "a" } });
+    await waitFor(() => expect(calls).toHaveLength(2));
+    for (const r of renders.slice(resumedAt)) {
+      expect(r).toEqual({ paused: false, q: "a", data: undefined, loading: true, error: null });
+    }
+    await act(async () => calls[1].resolve(["for a"]));
+    expect(result.current).toMatchObject({ data: ["for a"], loading: false, error: null });
+  });
+
+  it("drops the response of a request in flight when it pauses", async () => {
+    const { ref, calls } = deferredReference();
+    const { renders, rerender, result } = recordRenders({ r: ref, p: { q: "a" } });
+    await waitFor(() => expect(calls).toHaveLength(1));
+
+    const pausedAt = renders.length;
+    rerender({ r: null, p: { q: "" } });
+    await act(async () => calls[0].resolve(["for a"]));
+    await act(async () => {});
+
+    for (const r of renders.slice(pausedAt)) expect(r).toEqual({ paused: true, q: "", ...PAUSED });
+    expect(result.current).toMatchObject(PAUSED);
+  });
+
+  it("drops the failure of a request in flight when it pauses", async () => {
+    const { ref, calls } = deferredReference();
+    const { rerender, result } = recordRenders({ r: ref, p: { q: "a" } });
+    await waitFor(() => expect(calls).toHaveLength(1));
+
+    rerender({ r: null, p: { q: "" } });
+    await act(async () => calls[0].reject(new TypeError("Failed to fetch")));
+    await act(async () => {});
+
+    expect(result.current).toMatchObject(PAUSED);
+  });
+
+  it("joins the request still in flight for the same params when it resumes, as any mount does", async () => {
+    const pending = deferredFetch();
+    const searchUsers = _makeQuery({ path: "/q/searchUsers", kind: "query" });
+    const { rerender, result } = recordRenders({ r: searchUsers, p: { q: "a" } });
+    await waitFor(() => expect(pending.fetchMock).toHaveBeenCalledTimes(1));
+
+    rerender({ r: null, p: { q: "" } });
+    rerender({ r: searchUsers, p: { q: "a" } });
+    await act(async () => {});
+    expect(pending.fetchMock).toHaveBeenCalledTimes(1);
+    expect(result.current).toMatchObject({ data: undefined, loading: true, error: null });
+
+    await act(async () => pending.resolveOk([{ id: 1 }]));
+    await waitFor(() => expect(result.current.data).toEqual([{ id: 1 }]));
+    expect(result.current.loading).toBe(false);
+  });
+
+  it("does nothing on refetch while paused, and resuming sends one request", async () => {
+    const { ref, calls } = deferredReference();
+    const { renders, rerender, result } = recordRenders({ r: ref, p: { q: "a" } });
+    await waitFor(() => expect(calls).toHaveLength(1));
+    await act(async () => calls[0].resolve(["for a"]));
+    const { refetch } = result.current;
+
+    rerender({ r: null, p: { q: "" } });
+    await act(async () => {});
+    const paused = result.current;
+    const pausedAt = renders.length;
+
+    act(() => refetch());
+    act(() => result.current.refetch());
+    await act(async () => {});
+
+    expect(calls).toHaveLength(1);
+    for (const r of renders.slice(pausedAt)) expect(r).toEqual({ paused: true, q: "", ...PAUSED });
+    expect(result.current).toBe(paused);
+    expect(result.current.refetch).toBe(refetch);
+
+    rerender({ r: ref, p: { q: "b" } });
+    await waitFor(() => expect(calls).toHaveLength(2));
+    await act(async () => {});
+    expect(calls).toHaveLength(2);
+    expect(calls[1].params).toEqual({ q: "b" });
+    await act(async () => calls[1].resolve(["for b"]));
+    expect(result.current).toMatchObject({ data: ["for b"], loading: false, error: null });
+  });
+});

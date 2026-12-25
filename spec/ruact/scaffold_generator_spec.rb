@@ -345,10 +345,10 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
     end
 
     it "drives the search box through useQuery(searchPosts, { q })", :aggregate_failures do
-      expect(list).to include("useQuery<PostRow[]>(searchPosts, { q: q.trim() })")
+      expect(list).to include("useQuery<PostRow[]>(searching ? searchPosts : null, { q: q.trim() })")
       # while q is non-blank → query results; otherwise the server-rendered posts
       # (Story 10.4 applies a removed-ids tombstone so a delete drops a row in place).
-      expect(list).to include("const source = searching ? (staleRows ? [] : searchData ?? []) : initialRows;")
+      expect(list).to include("const source = searching ? (staleRows ? [] : searchData ?? initialRows) : initialRows;")
     end
 
     it "names the search accessor and the collection prop after a multi-word model", :aggregate_failures do
@@ -483,7 +483,7 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
 
         expect(list).to include("  #{prop}: initialRows = [],")
         expect(list).not_to match(/^\s*#{prop} = \[\],/)
-        expect(list).to include("searchData ?? []) : initialRows;")
+        expect(list).to include("searchData ?? initialRows) : initialRows;")
       end
     end
   end
@@ -509,7 +509,7 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
       # the shadcn `table` primitive, NOT the DataTable recipe
       expect(list).to include('} from "@/components/ui/table"')
       expect(list).to include("<Table>")
-      expect(list).to include("useQuery(searchPosts, { q: q.trim() })")
+      expect(list).to include("useQuery(searching ? searchPosts : null, { q: q.trim() })")
     end
 
     it "carries NO table-engine markers in the .jsx output either (AC5)", :aggregate_failures do
@@ -896,7 +896,7 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
       expect(list).to include("const [removedIds, setRemovedIds] = useState<number[]>([]);")
       expect(list).to include("setRemovedIds((current) => (current.includes(id) ? current : [...current, id]));")
       # the tombstone filters WHICHEVER source is shown — search results included
-      expect(list).to include("const source = searching ? (staleRows ? [] : searchData ?? []) : initialRows;")
+      expect(list).to include("const source = searching ? (staleRows ? [] : searchData ?? initialRows) : initialRows;")
       expect(list).to include("source.filter((row) => !removedIds.includes(row.id))")
     end
 
@@ -932,7 +932,7 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
       expect(list).to include("export const __ruactContract = {")
       expect(list).to include('posts: "required"')
       expect(list).to include("type PostRow = {")
-      expect(list).to include("useQuery<PostRow[]>(searchPosts, { q: q.trim() })")
+      expect(list).to include("useQuery<PostRow[]>(searching ? searchPosts : null, { q: q.trim() })")
       expect(list).to include('emptyLabel = "No posts yet — create one."')
     end
   end
@@ -1688,7 +1688,7 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
         expect(list).to include(
           'import { searchPosts, destroyPost, useQuery } from "@/.ruact/server-functions"'
         )
-        expect(list).to include("useQuery<PostRow[]>(searchPosts, { q: q.trim() })")
+        expect(list).to include("useQuery<PostRow[]>(searching ? searchPosts : null, { q: q.trim() })")
         expect(list).to include("function compareRows(")
         # per-row Edit link + native Delete button driving the controlled dialog
         expect(list).to include("<a href={`/posts/${record.id}/edit`}>Edit</a>")
@@ -2386,11 +2386,12 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
         it "remembers the rows a failure left behind and shows none of them until a response replaces them",
            :aggregate_failures do
           expect(list).to include(
-            "if (searchError != null && (failedRows === null || failedRows.rows !== searchData)) {\n    " \
+            "if (searching && searchError != null && (failedRows === null || failedRows.rows !== searchData)) {\n    " \
             "setFailedRows({ rows: searchData });\n  }"
           )
           expect(list).to include("const staleRows = failedRows !== null && failedRows.rows === searchData;")
-          expect(list).to include("const source = searching ? (staleRows ? [] : searchData ?? []) : initialRows;")
+          expect(list)
+            .to include("const source = searching ? (staleRows ? [] : searchData ?? initialRows) : initialRows;")
         end
 
         it "shows a generic alert naming the term, with a Retry button, and never the server's message",
@@ -2419,6 +2420,60 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
         .to include("useState<{ rows: PostRow[] | undefined } | null>(null);")
       expect(list_for(%w[Post title:string], javascript: true))
         .to include("const [failedRows, setFailedRows] = useState(null);")
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Issue #112 — the list sends no blank search. It passes `null` to useQuery
+  # while the box is blank (or spaces), which pauses the hook: no request on
+  # mount or on clearing. While a search's first response is pending it keeps
+  # the server-rendered rows; a failure is remembered only while searching and
+  # forgotten when the box is cleared. The browser check (spec/browser/
+  # clean_build) counts the requests in both variants.
+  # ---------------------------------------------------------------------------
+  describe "a scaffolded list sends no blank search (Issue #112)", :story_22_112 do
+    def list_for(args, options)
+      run_scaffold(args, options)
+      read("app/javascript/components/#{args.first}List.#{options[:javascript] ? 'jsx' : 'tsx'}")
+    end
+
+    [{}, { shadcn: true }].product([{}, { javascript: true }]).each do |design, language|
+      flags = (design.keys + language.keys).join(" and ")
+      context "with #{flags.empty? ? 'the defaults' : flags}" do
+        let(:list) { list_for(%w[Post title:string body:text], design.merge(language)) }
+
+        it "asks useQuery for the search only while the term has a non-blank character", :aggregate_failures do
+          expect(list).to include("const searching = q.trim().length > 0;")
+          expect(list)
+            .to match(/useQuery(<PostRow\[\]>)?\(searching \? searchPosts : null, \{ q: q\.trim\(\) \}\);/)
+          code = list.lines.grep_v(%r{\A\s*//}).join
+          expect(code.scan("useQuery").size).to eq(2) # the import and the one call
+          expect(code).not_to include("useQuery(searchPosts")
+          expect(code).not_to include("useQuery<PostRow[]>(searchPosts")
+        end
+
+        it "keeps the server-rendered rows while a search's first response is pending" do
+          expect(list)
+            .to include("const source = searching ? (staleRows ? [] : searchData ?? initialRows) : initialRows;")
+        end
+
+        it "remembers a failure only while searching and forgets it when the box is cleared" do
+          expect(list).to include(<<-JS)
+  if (searching && searchError != null && (failedRows === null || failedRows.rows !== searchData)) {
+    setFailedRows({ rows: searchData });
+  } else if (!searching && failedRows !== null) {
+    setFailedRows(null);
+  }
+          JS
+        end
+      end
+    end
+
+    it "pauses the search of a resource other than Post on its own accessor", :aggregate_failures do
+      expect(list_for(%w[BlogPost title:string], {}))
+        .to include("useQuery<BlogPostRow[]>(searching ? searchBlogPosts : null, { q: q.trim() });")
+      expect(list_for(%w[BlogPost title:string], shadcn: true, javascript: true))
+        .to include("useQuery(searching ? searchBlogPosts : null, { q: q.trim() });")
     end
   end
 

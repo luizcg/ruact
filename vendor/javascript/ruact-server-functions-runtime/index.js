@@ -339,6 +339,16 @@ function dedupedQuery(reference, params) {
   return promise;
 }
 
+// Issue #112 — the state of a paused `useQuery` (a `null` reference).
+const PAUSED_QUERY_STATE = Object.freeze({
+  reference: null,
+  paramsKey: "",
+  attempt: 0,
+  settled: false,
+  data: undefined,
+  error: null,
+});
+
 /**
  * Story 9.5 — React hook for reading a server query. Pass a query reference
  * (the codegen-emitted `_makeQuery` accessor) and optional params; the hook
@@ -373,7 +383,18 @@ function dedupedQuery(reference, params) {
  * until the response arrives, and the response it replaces is dropped. A request for the same
  * params still in flight is joined, not sent twice.
  *
- * @param {(params?: Record<string, unknown>) => Promise<unknown>} reference
+ * Issue #112 — a `null` reference pauses the hook: it sends no request and,
+ * from the first render with `null`, returns `data: undefined`,
+ * `loading: false` and `error: null` whatever the params. Pausing drops the
+ * data and the outcome it had, and a response still in flight is dropped. A
+ * reference after `null` requests as usual, from that render on as a params
+ * change does (`loading: true`, `error: null`, `data` undefined), and never
+ * reports an outcome settled before the pause; a request for the same params
+ * still in flight is joined, as on any mount. `refetch()` while paused sends
+ * nothing and changes nothing. Pass `cond ? query : null` to ask only when
+ * there is something to ask.
+ *
+ * @param {((params?: Record<string, unknown>) => Promise<unknown>) | null} reference
  * @param {Record<string, unknown>} [params]
  * @returns {{ data: unknown, loading: boolean, error: unknown, refetch: () => void }}
  */
@@ -398,7 +419,7 @@ export function useQuery(reference, params) {
   // request: a render whose params, reference or attempt moved on reports
   // `loading: true` and `error: null` at once, before the effect below runs,
   // so no committed render hands out the previous request's outcome. `data` is
-  // always the last successful value.
+  // the last successful value, until a pause (Issue #112) drops it.
   const [state, setState] = useState(() => ({
     reference,
     paramsKey,
@@ -407,11 +428,21 @@ export function useQuery(reference, params) {
     data: undefined,
     error: null,
   }));
+  // Issue #112 — `null` pauses the hook (see the JSDoc above).
+  const paused = reference === null;
   const isCurrent =
-    state.reference === reference && state.paramsKey === paramsKey && state.attempt === attempt;
+    !paused && state.reference === reference && state.paramsKey === paramsKey && state.attempt === attempt;
   const settled = isCurrent && state.settled;
 
   useEffect(() => {
+    if (reference === null) {
+      // Paused: forget the data and the outcome, so a reference after the
+      // pause starts from nothing. A state that names `null` never holds
+      // either (no response settles it), so this is set once per pause, and a
+      // params change or a `refetch()` while paused leaves it as it is.
+      setState((prev) => (prev.reference === null ? prev : PAUSED_QUERY_STATE));
+      return undefined;
+    }
     let active = true;
     const isThisRequest = (prev) =>
       prev.reference === reference && prev.paramsKey === paramsKey && prev.attempt === attempt;
@@ -442,8 +473,8 @@ export function useQuery(reference, params) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reference, paramsKey, attempt]);
 
-  const data = state.data;
-  const loading = !settled;
+  const data = paused ? undefined : state.data;
+  const loading = !paused && !settled;
   const error = settled ? state.error : null;
   return useMemo(() => ({ data, loading, error, refetch }), [data, loading, error, refetch]);
 }

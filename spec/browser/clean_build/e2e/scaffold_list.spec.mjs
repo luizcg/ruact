@@ -6,6 +6,11 @@
 // search that succeeded, Retry sending the same term again, clearing the box
 // returning to the server-rendered rows without the error, no alert naming a
 // new term before its own search failed, and none of the server's message.
+//
+// Issue #112 — the list sends no blank search: none when the index opens, none
+// for a term of spaces, none when the box is cleared, one request per term
+// value, and the server-rendered rows (without the rows deleted in the page)
+// while a term's first response is pending.
 import { expect, test } from "@playwright/test";
 
 const variants = [
@@ -17,7 +22,7 @@ let serial = 0;
 const unique = () => `${Date.now().toString(36)}${++serial}`;
 
 for (const v of variants) {
-  test.describe(`the ${v.form} list (${v.plural}), issue #111`, () => {
+  test.describe(`the ${v.form} list (${v.plural}), issues #111 and #112`, () => {
     const isSearch = (url) => url.pathname === `/q/search${v.Plural}`;
     const searchBox = (page) => page.getByRole("searchbox");
     const alert = (page) => page.getByRole("alert");
@@ -33,12 +38,21 @@ for (const v of variants) {
       await expect(page).toHaveURL(new RegExp(`/${v.plural}/\\d+$`));
     }
 
-    // The index, once the search the list sends on mount (a blank term) has
-    // been answered: the reproduction's "wait for the initial requests".
+    // The index, rendered in the browser and with nothing left on the network.
     async function openIndex(page) {
-      const settled = page.waitForResponse((response) => isSearch(new URL(response.url())));
       await page.goto(`/${v.plural}`);
-      await settled;
+      await expect(searchBox(page)).toBeVisible();
+      await page.waitForLoadState("networkidle");
+    }
+
+    // The term of every search the page sends from here on, in order.
+    function trackAllSearches(page) {
+      const terms = [];
+      page.on("request", (request) => {
+        const url = new URL(request.url());
+        if (isSearch(url)) terms.push(url.searchParams.get("q") ?? "");
+      });
+      return terms;
     }
 
     // The searches the page sends for a term.
@@ -50,14 +64,6 @@ for (const v of variants) {
       });
       return sent;
     }
-
-    // The blank search's request failing: the one the list sends on mount, or
-    // when the box is cleared.
-    const blankSearchFailed = (page) =>
-      page.waitForEvent("requestfailed", (request) => {
-        const url = new URL(request.url());
-        return isSearch(url) && (url.searchParams.get("q") ?? "") === "";
-      });
 
     async function failSearches(page) {
       await page.route(isSearch, (route) => route.abort("internetdisconnected"));
@@ -77,6 +83,35 @@ for (const v of variants) {
       });
       return { held, release };
     }
+
+    // Every role="alert" node added to the page, or whose text or role changes,
+    // from here on: one shown for a single render counts too. Read it with
+    // `alertsSeen`.
+    async function watchAlerts(page) {
+      await page.evaluate(() => {
+        const seen = [];
+        window.__alertsSeen = seen;
+        const note = (node) => {
+          const element = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+          if (!element) return;
+          const alerts = [element.closest("[role=alert]"), ...element.querySelectorAll("[role=alert]")];
+          for (const a of alerts) if (a) seen.push(a.textContent);
+        };
+        new MutationObserver((records) => {
+          for (const r of records) {
+            if (r.type === "childList") r.addedNodes.forEach(note);
+            else note(r.target);
+          }
+        }).observe(document.body, {
+          subtree: true,
+          childList: true,
+          characterData: true,
+          attributes: true,
+          attributeFilter: ["role"],
+        });
+      });
+    }
+    const alertsSeen = (page) => page.evaluate(() => window.__alertsSeen);
 
     async function expectFailed(page, term) {
       await expect(alert(page)).toContainText(`Could not load the ${v.plural} matching “${term}”`);
@@ -114,6 +149,7 @@ for (const v of variants) {
       await expect(cell(page, alpha)).toHaveCount(0);
 
       await page.unrouteAll();
+      await watchAlerts(page);
       const hold = await holdSearches(page);
       await searchBox(page).fill(`Gamma ${token}`);
       await expect.poll(() => hold.held.length).toBe(1);
@@ -126,6 +162,7 @@ for (const v of variants) {
       await expect(noMatch(page)).toContainText(`No ${v.plural} match “Gamma ${token}”`);
       await expect(alert(page)).toHaveCount(0);
       await expect(page.getByRole("table")).toHaveCount(0);
+      expect(await alertsSeen(page)).toEqual([]);
     });
 
     test("a term that matches nothing shows the empty result, without an error", async ({ page }) => {
@@ -172,71 +209,54 @@ for (const v of variants) {
       await expect(searchBox(page)).toHaveValue(recordTitle);
     });
 
-    test("clearing a failed search returns to every row, without the error", async ({ page }) => {
+    test("clearing a failed search returns to every row, without the error and without a search", async ({ page }) => {
       const recordTitle = `Clear ${unique()}`;
       await create(page, recordTitle);
+      const terms = trackAllSearches(page);
       await openIndex(page);
       await failSearches(page);
       await searchBox(page).fill("zzz");
       await expectFailed(page, "zzz");
 
       // Searches still fail: the unfiltered view is the server-rendered rows,
-      // once the blank search the clearing sends has failed too.
-      const blankFailed = blankSearchFailed(page);
+      // and clearing the box asks for nothing.
       await searchBox(page).fill("");
-      await blankFailed;
+      await page.waitForLoadState("networkidle");
 
       await expect(cell(page, recordTitle)).toBeVisible();
       await expect(alert(page)).toHaveCount(0);
       await expect(retryButton(page)).toHaveCount(0);
       await expect(page.getByText(`No ${v.plural} yet`)).toHaveCount(0);
+      expect(terms).toEqual(["zzz"]);
     });
 
-    test("after a failed blank search, typing a term while back online never shows an alert", async ({ page }) => {
+    test("after a failed search and a clearing, typing a term while back online shows the server-rendered rows, never an alert", async ({ page }) => {
       const recordTitle = `Online ${unique()}`;
       await create(page, recordTitle);
+      const terms = trackAllSearches(page);
+      await openIndex(page);
       await failSearches(page);
-      const blankFailed = blankSearchFailed(page);
-      await page.goto(`/${v.plural}`);
-      await blankFailed;
+      await searchBox(page).fill("xyz");
+      await expectFailed(page, "xyz");
+      await searchBox(page).fill("");
       await expect(cell(page, recordTitle)).toBeVisible();
       await expect(alert(page)).toHaveCount(0);
 
-      // Every role="alert" node added to the page, or whose text or role
-      // changes, from here on: one shown for a single render counts too.
-      await page.evaluate(() => {
-        const seen = [];
-        window.__alertsSeen = seen;
-        const note = (node) => {
-          const element = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
-          if (!element) return;
-          const alerts = [element.closest("[role=alert]"), ...element.querySelectorAll("[role=alert]")];
-          for (const a of alerts) if (a) seen.push(a.textContent);
-        };
-        new MutationObserver((records) => {
-          for (const r of records) {
-            if (r.type === "childList") r.addedNodes.forEach(note);
-            else note(r.target);
-          }
-        }).observe(document.body, {
-          subtree: true,
-          childList: true,
-          characterData: true,
-          attributes: true,
-          attributeFilter: ["role"],
-        });
-      });
-
+      await watchAlerts(page);
       await page.unrouteAll();
       const hold = await holdSearches(page);
       await searchBox(page).pressSequentially(recordTitle);
       await expect.poll(() => hold.held.length).toBeGreaterThan(0);
       await expect(page.getByText("Searching…")).toBeVisible();
+      // The first response is pending: the rows the index rendered, not none.
+      await expect(cell(page, recordTitle)).toBeVisible();
 
       hold.release();
+      await expect(page.getByText("Searching…")).toHaveCount(0);
       await expect(cell(page, recordTitle)).toBeVisible();
       await expect(page.getByRole("row")).toHaveCount(2);
-      expect(await page.evaluate(() => window.__alertsSeen)).toEqual([]);
+      expect(await alertsSeen(page)).toEqual([]);
+      expect(terms.filter((term) => term.trim() === "")).toEqual([]);
     });
 
     test("a search answered with a 500 shows the generic alert, never the server's message", async ({ page }) => {
@@ -283,6 +303,103 @@ for (const v of variants) {
       await expect(cell(page, kept)).toBeVisible();
       await expect(cell(page, deleted)).toHaveCount(0);
       await expect(alert(page)).toHaveCount(0);
+    });
+
+    // Issue #112 — no blank search.
+
+    test("opening the index shows the server-rendered rows and sends no search", async ({ page }) => {
+      const recordTitle = `Inline ${unique()}`;
+      await create(page, recordTitle);
+      const terms = trackAllSearches(page);
+
+      await openIndex(page);
+
+      await expect(cell(page, recordTitle)).toBeVisible();
+      expect(terms).toEqual([]);
+    });
+
+    test("a term of spaces sends no search, also after a term", async ({ page }) => {
+      const recordTitle = `Spaces ${unique()}`;
+      await create(page, recordTitle);
+      const terms = trackAllSearches(page);
+      await openIndex(page);
+
+      await searchBox(page).fill("   ");
+      await page.waitForLoadState("networkidle");
+      await expect(cell(page, recordTitle)).toBeVisible();
+      await expect(page.getByText("Searching…")).toHaveCount(0);
+      await expect(noMatch(page)).toHaveCount(0);
+      expect(terms).toEqual([]);
+
+      await searchBox(page).fill(recordTitle);
+      await expect(page.getByRole("row")).toHaveCount(2);
+      await searchBox(page).fill("   ");
+      await page.waitForLoadState("networkidle");
+      await expect(cell(page, recordTitle)).toBeVisible();
+      await expect(page.getByText("Searching…")).toHaveCount(0);
+      expect(terms).toEqual([recordTitle]);
+    });
+
+    test("a term sends one request per value, and the server-rendered rows stay with Searching… until it answers", async ({ page }) => {
+      const token = unique();
+      const match = `Match ${token}`;
+      const other = `Other ${token}`;
+      await create(page, match);
+      await create(page, other);
+      const terms = trackAllSearches(page);
+      const hold = await holdSearches(page);
+      await page.goto(`/${v.plural}`);
+      await expect(cell(page, other)).toBeVisible();
+
+      await searchBox(page).pressSequentially(`${match} `);
+      await expect.poll(() => hold.held.length).toBeGreaterThan(0);
+      await expect(page.getByText("Searching…")).toBeVisible();
+      await expect(cell(page, match)).toBeVisible();
+      await expect(cell(page, other)).toBeVisible();
+      await expect(alert(page)).toHaveCount(0);
+      await expect(noMatch(page)).toHaveCount(0);
+
+      hold.release();
+      await expect(cell(page, other)).toHaveCount(0);
+      await expect(cell(page, match)).toBeVisible();
+      await expect(page.getByRole("row")).toHaveCount(2);
+      await expect(page.getByText("Searching…")).toHaveCount(0);
+
+      // Each value the box held once, trimmed: never blank, never twice.
+      expect(terms.length).toBeGreaterThan(0);
+      expect(new Set(terms).size).toBe(terms.length);
+      for (const term of terms) {
+        expect(term).toBe(term.trim());
+        expect(term).not.toBe("");
+        expect(match.startsWith(term)).toBe(true);
+      }
+      expect(terms.at(-1)).toBe(match);
+    });
+
+    test("a row deleted from the server-rendered rows stays out after a search and its clearing, without a blank search", async ({ page }) => {
+      const token = unique();
+      const kept = `Kept ${token}`;
+      const deleted = `Gone ${token}`;
+      await create(page, kept);
+      await create(page, deleted);
+      const terms = trackAllSearches(page);
+      await openIndex(page);
+
+      await page.getByRole("row").filter({ hasText: deleted }).getByRole("button", { name: "Delete" }).first().click();
+      await page.getByRole(v.dialog).getByRole("button", { name: "Delete" }).click();
+      await expect(cell(page, deleted)).toHaveCount(0);
+      await expect(cell(page, kept)).toBeVisible();
+
+      await searchBox(page).fill(token);
+      await expect(page.getByRole("row")).toHaveCount(2); // the header and the match
+      await expect(cell(page, kept)).toBeVisible();
+      await expect(cell(page, deleted)).toHaveCount(0);
+
+      await searchBox(page).fill("");
+      await page.waitForLoadState("networkidle");
+      await expect(cell(page, kept)).toBeVisible();
+      await expect(cell(page, deleted)).toHaveCount(0);
+      expect(terms).toEqual([token]);
     });
   });
 }
