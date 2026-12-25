@@ -15,7 +15,10 @@
 // <%= class_name %> form — shared by `new` (initial == null) and `edit` (initial
 // == the serialized record). Each field renders the shadcn control mapped to its
 // attribute type (Input / Textarea / Switch / Select), labelled, with the FR98
-// server error surfaced inline beneath it. Submits through the v2 action
+// server error beneath it. A field with an error is marked `aria-invalid` and
+// described by its messages (`aria-describedby`); a `references` field also
+// shows what Rails reports on the association (a required `belongs_to` reports
+// on `author`, not `author_id`). Submits through the v2 action
 // accessors: create<%= class_name %> (POST /<%= plural_name %>) or update<%= class_name %> (PATCH /<%= plural_name %>/:id). On
 // success the controller drives navigation SERVER-SIDE via `redirect_to`
 // (the `$redirect` the runtime follows) — there is no client URL building here.
@@ -140,7 +143,11 @@ export function <%= class_name %>Form({ <%= form_props_params.join(", ") %> }<% 
     }
   }
 
-  const errorsFor = (attr<% if typescript? %>: string<% end %>) => errors[attr] ?? [];
+  // The messages for these keys of the errors map, in order. Only the map's
+  // own keys count: it is a plain object, so `errors["constructor"]` would be
+  // the Object function, not a field's messages.
+  const errorsFor = (...attrs<% if typescript? %>: string[]<% end %>) =>
+    attrs.flatMap((attr) => (Object.prototype.hasOwnProperty.call(errors, attr) ? errors[attr] : []));
 
   return (
     <form onSubmit={handleSubmit} className="mx-auto max-w-xl space-y-6 px-4 py-8">
@@ -168,12 +175,18 @@ export function <%= class_name %>Form({ <%= form_props_params.join(", ") %> }<% 
             checked={<%= attr.js_var %>}
             onCheckedChange={<%= attr.js_setter %>}
             disabled={saving}
+            aria-invalid={<%= attr.errors_expr %>.length > 0}
+            aria-describedby={<%= attr.errors_expr %>.length > 0 ? "<%= attr.error_id %>" : undefined}
           />
           <Label htmlFor="<%= attr.column_name %>"><%= attr.column_name.humanize %></Label>
         </div>
-        {errorsFor("<%= attr.column_name %>").map((message, i) => (
-          <p key={i} className="text-sm text-destructive">{message}</p>
-        ))}
+        {<%= attr.errors_expr %>.length > 0 && (
+          <div id="<%= attr.error_id %>" className="space-y-1">
+            {<%= attr.errors_expr %>.map((message, i) => (
+              <p key={i} className="text-sm text-destructive">{message}</p>
+            ))}
+          </div>
+        )}
       </div>
 <% when :textarea -%>
 
@@ -184,10 +197,16 @@ export function <%= class_name %>Form({ <%= form_props_params.join(", ") %> }<% 
           value={<%= attr.js_var %>}
           onChange={(e) => <%= attr.js_setter %>(e.target.value)}
           disabled={saving}
+          aria-invalid={<%= attr.errors_expr %>.length > 0}
+          aria-describedby={<%= attr.errors_expr %>.length > 0 ? "<%= attr.error_id %>" : undefined}
         />
-        {errorsFor("<%= attr.column_name %>").map((message, i) => (
-          <p key={i} className="text-sm text-destructive">{message}</p>
-        ))}
+        {<%= attr.errors_expr %>.length > 0 && (
+          <div id="<%= attr.error_id %>" className="space-y-1">
+            {<%= attr.errors_expr %>.map((message, i) => (
+              <p key={i} className="text-sm text-destructive">{message}</p>
+            ))}
+          </div>
+        )}
       </div>
 <% when :select -%>
 
@@ -203,7 +222,11 @@ export function <%= class_name %>Form({ <%= form_props_params.join(", ") %> }<% 
           onValueChange={<%= attr.js_setter %>}
           disabled={saving}
         >
-          <SelectTrigger id="<%= attr.column_name %>">
+          <SelectTrigger
+            id="<%= attr.column_name %>"
+            aria-invalid={<%= attr.errors_expr %>.length > 0}
+            aria-describedby={<%= attr.errors_expr %>.length > 0 ? "<%= attr.error_id %>" : undefined}
+          >
             <SelectValue placeholder="Select <%= attr.name.humanize.downcase %>" />
           </SelectTrigger>
           <SelectContent>
@@ -214,9 +237,13 @@ export function <%= class_name %>Form({ <%= form_props_params.join(", ") %> }<% 
             ))}
           </SelectContent>
         </Select>
-        {errorsFor("<%= attr.column_name %>").map((message, i) => (
-          <p key={i} className="text-sm text-destructive">{message}</p>
-        ))}
+        {<%= attr.errors_expr %>.length > 0 && (
+          <div id="<%= attr.error_id %>" className="space-y-1">
+            {<%= attr.errors_expr %>.map((message, i) => (
+              <p key={i} className="text-sm text-destructive">{message}</p>
+            ))}
+          </div>
+        )}
       </div>
 <% else -%>
 
@@ -228,10 +255,16 @@ export function <%= class_name %>Form({ <%= form_props_params.join(", ") %> }<% 
           value={<%= attr.js_var %>}
           onChange={(e) => <%= attr.js_setter %>(e.target.value)}
           disabled={saving}
+          aria-invalid={<%= attr.errors_expr %>.length > 0}
+          aria-describedby={<%= attr.errors_expr %>.length > 0 ? "<%= attr.error_id %>" : undefined}
         />
-        {errorsFor("<%= attr.column_name %>").map((message, i) => (
-          <p key={i} className="text-sm text-destructive">{message}</p>
-        ))}
+        {<%= attr.errors_expr %>.length > 0 && (
+          <div id="<%= attr.error_id %>" className="space-y-1">
+            {<%= attr.errors_expr %>.map((message, i) => (
+              <p key={i} className="text-sm text-destructive">{message}</p>
+            ))}
+          </div>
+        )}
       </div>
 <% end -%>
 <% end -%>

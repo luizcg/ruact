@@ -4,7 +4,11 @@
 // == the serialized record). DESIGN-SYSTEM-AGNOSTIC (Story 14.4 / FR103): every
 // field renders a plain, native HTML control mapped to its attribute type
 // (input / textarea / checkbox / select), labelled, with the FR98 server error
-// surfaced inline beneath it — NO shadcn/ui, NO Tailwind, browser-default styling.
+// on a line of its own beneath it — NO shadcn/ui, NO Tailwind, browser-default
+// styling. A field with an error is marked `aria-invalid` and described by its
+// messages (`aria-describedby`); a `references` field also shows what Rails
+// reports on the association (a required `belongs_to` reports on `author`, not
+// `author_id`).
 // Submits through the v2 action accessors: createPost (POST /posts) or
 // updatePost (PATCH /posts/:id). On success the controller drives navigation
 // SERVER-SIDE via `redirect_to` (the `$redirect` the runtime follows) — there is
@@ -116,7 +120,11 @@ export function PostForm({ initial = null, authorOptions = [] }: { initial?: Pos
     }
   }
 
-  const errorsFor = (attr: string) => errors[attr] ?? [];
+  // The messages for these keys of the errors map, in order. Only the map's
+  // own keys count: it is a plain object, so `errors["constructor"]` would be
+  // the Object function, not a field's messages.
+  const errorsFor = (...attrs: string[]) =>
+    attrs.flatMap((attr) => (Object.prototype.hasOwnProperty.call(errors, attr) ? errors[attr] : []));
 
   return (
     <form onSubmit={handleSubmit}>
@@ -138,10 +146,19 @@ export function PostForm({ initial = null, authorOptions = [] }: { initial?: Pos
           value={title}
           onChange={(e) => setTitle(e.target.value)}
           disabled={saving}
+          aria-invalid={errorsFor("title").length > 0}
+          aria-describedby={errorsFor("title").length > 0 ? "title-error" : undefined}
         />
-        {errorsFor("title").map((message, i) => (
-          <span key={i}>{message}</span>
-        ))}
+        {errorsFor("title").length > 0 && (
+          <span id="title-error">
+            {errorsFor("title").map((message, i) => (
+              <span key={i}>
+                <br />
+                {message}
+              </span>
+            ))}
+          </span>
+        )}
       </p>
 
       <p>
@@ -151,10 +168,19 @@ export function PostForm({ initial = null, authorOptions = [] }: { initial?: Pos
           value={body}
           onChange={(e) => setBody(e.target.value)}
           disabled={saving}
+          aria-invalid={errorsFor("body").length > 0}
+          aria-describedby={errorsFor("body").length > 0 ? "body-error" : undefined}
         />
-        {errorsFor("body").map((message, i) => (
-          <span key={i}>{message}</span>
-        ))}
+        {errorsFor("body").length > 0 && (
+          <span id="body-error">
+            {errorsFor("body").map((message, i) => (
+              <span key={i}>
+                <br />
+                {message}
+              </span>
+            ))}
+          </span>
+        )}
       </p>
 
       <p>
@@ -165,12 +191,21 @@ export function PostForm({ initial = null, authorOptions = [] }: { initial?: Pos
             checked={published}
             onChange={(e) => setPublished(e.target.checked)}
             disabled={saving}
+            aria-invalid={errorsFor("published").length > 0}
+            aria-describedby={errorsFor("published").length > 0 ? "published-error" : undefined}
           />
           {" "}Published
         </label>
-        {errorsFor("published").map((message, i) => (
-          <span key={i}>{message}</span>
-        ))}
+        {errorsFor("published").length > 0 && (
+          <span id="published-error">
+            {errorsFor("published").map((message, i) => (
+              <span key={i}>
+                <br />
+                {message}
+              </span>
+            ))}
+          </span>
+        )}
       </p>
 
       <p>
@@ -181,10 +216,19 @@ export function PostForm({ initial = null, authorOptions = [] }: { initial?: Pos
           value={views}
           onChange={(e) => setViews(e.target.value)}
           disabled={saving}
+          aria-invalid={errorsFor("views").length > 0}
+          aria-describedby={errorsFor("views").length > 0 ? "views-error" : undefined}
         />
-        {errorsFor("views").map((message, i) => (
-          <span key={i}>{message}</span>
-        ))}
+        {errorsFor("views").length > 0 && (
+          <span id="views-error">
+            {errorsFor("views").map((message, i) => (
+              <span key={i}>
+                <br />
+                {message}
+              </span>
+            ))}
+          </span>
+        )}
       </p>
 
       <p>
@@ -195,10 +239,19 @@ export function PostForm({ initial = null, authorOptions = [] }: { initial?: Pos
           value={publishedOn}
           onChange={(e) => setPublishedOn(e.target.value)}
           disabled={saving}
+          aria-invalid={errorsFor("published_on").length > 0}
+          aria-describedby={errorsFor("published_on").length > 0 ? "published_on-error" : undefined}
         />
-        {errorsFor("published_on").map((message, i) => (
-          <span key={i}>{message}</span>
-        ))}
+        {errorsFor("published_on").length > 0 && (
+          <span id="published_on-error">
+            {errorsFor("published_on").map((message, i) => (
+              <span key={i}>
+                <br />
+                {message}
+              </span>
+            ))}
+          </span>
+        )}
       </p>
 
       <p>
@@ -209,10 +262,19 @@ export function PostForm({ initial = null, authorOptions = [] }: { initial?: Pos
           value={publishedAt}
           onChange={(e) => setPublishedAt(e.target.value)}
           disabled={saving}
+          aria-invalid={errorsFor("published_at").length > 0}
+          aria-describedby={errorsFor("published_at").length > 0 ? "published_at-error" : undefined}
         />
-        {errorsFor("published_at").map((message, i) => (
-          <span key={i}>{message}</span>
-        ))}
+        {errorsFor("published_at").length > 0 && (
+          <span id="published_at-error">
+            {errorsFor("published_at").map((message, i) => (
+              <span key={i}>
+                <br />
+                {message}
+              </span>
+            ))}
+          </span>
+        )}
       </p>
 
       <p>
@@ -227,6 +289,8 @@ export function PostForm({ initial = null, authorOptions = [] }: { initial?: Pos
           value={authorId}
           onChange={(e) => setAuthorId(e.target.value)}
           disabled={saving}
+          aria-invalid={errorsFor("author_id", "author").length > 0}
+          aria-describedby={errorsFor("author_id", "author").length > 0 ? "author_id-error" : undefined}
         >
           <option value="">Select author</option>
           {authorOptions.map((option) => (
@@ -235,9 +299,16 @@ export function PostForm({ initial = null, authorOptions = [] }: { initial?: Pos
             </option>
           ))}
         </select>
-        {errorsFor("author_id").map((message, i) => (
-          <span key={i}>{message}</span>
-        ))}
+        {errorsFor("author_id", "author").length > 0 && (
+          <span id="author_id-error">
+            {errorsFor("author_id", "author").map((message, i) => (
+              <span key={i}>
+                <br />
+                {message}
+              </span>
+            ))}
+          </span>
+        )}
       </p>
 
       {__failure != null && (

@@ -4,6 +4,8 @@ require "spec_helper"
 require "tmpdir"
 require "fileutils"
 require "stringio"
+require "open3"
+require "json"
 require "generators/ruact/scaffold/scaffold_generator"
 
 # Story 10.1 — the `ruact:scaffold` generator. These specs run the REAL
@@ -601,9 +603,11 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
     end
 
     it "wraps every field with a label + inline FR98 error from errorsFor(attr)", :aggregate_failures do
-      %w[title body published views published_on published_at author_id].each do |col|
+      %w[title body published views published_on published_at].each do |col|
         expect(form).to include(%(errorsFor("#{col}")))
       end
+      # Issue #114 — a references field also reads the association's key.
+      expect(form).to include('errorsFor("author_id", "author")')
       expect(form).to include('<p key={i} className="text-sm text-destructive">{message}</p>')
     end
   end
@@ -1711,9 +1715,11 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
         expect(form).to include("<option key={option.id} value={String(option.id)}>")
         # the FR98 keyed errors round-trip is preserved
         expect(form).to include("const [errors, setErrors] = useState<Record<string, string[]>>({});")
-        %w[title body published views author_id].each do |col|
+        %w[title body published views].each do |col|
           expect(form).to include(%(errorsFor("#{col}")))
         end
+        # Issue #114 — a references field also reads the association's key.
+        expect(form).to include('errorsFor("author_id", "author")')
       end
 
       it "DeleteDialog is a controlled native <dialog> preserving the { ok, error? } contract (AC2)",
@@ -2202,6 +2208,155 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
       expect(form).to include("globalThis.console.error(error);")
       expect(form).not_to match(/(?<![.\w])console\.error/)
       expect(form).to include("__setFailure(__saveFailure(error, initial != null));")
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Issue #114 — a validation message is tied to its field. Each field's
+  # messages sit in one element (`<column>-error`) on a line of their own; the
+  # control is `aria-invalid` while it has messages and described by them; a
+  # references field also shows what Rails reports on the association. The
+  # browser check (spec/browser/clean_build) reads Chromium's accessibility tree.
+  # ---------------------------------------------------------------------------
+  describe "a validation message is tied to its field (Issue #114)", :story_22_114 do
+    def form_for(args, options)
+      run_scaffold(args, options)
+      read("app/javascript/components/#{args.first}Form.#{options[:javascript] ? 'jsx' : 'tsx'}")
+    end
+
+    # Each column's id and the keys of the errors map its field shows.
+    def error_keys
+      {
+        "title" => '"title"', "body" => '"body"', "published" => '"published"', "views" => '"views"',
+        "author_id" => '"author_id", "author"'
+      }
+    end
+
+    [{}, { shadcn: true }].product([{}, { javascript: true }]).each do |design, language|
+      flags = (design.keys + language.keys).join(" and ")
+      context "with #{flags.empty? ? 'the defaults' : flags}" do
+        let(:form) do
+          form_for(%w[Post title:string body:text published:boolean views:integer author:references],
+                   design.merge(language))
+        end
+
+        it "marks every control invalid while it has messages, and describes it by them", :aggregate_failures do
+          error_keys.each do |column, keys|
+            expect(form).to include("aria-invalid={errorsFor(#{keys}).length > 0}")
+            expect(form).to include(
+              %(aria-describedby={errorsFor(#{keys}).length > 0 ? "#{column}-error" : undefined})
+            )
+            messages = /\{errorsFor\(#{Regexp.escape(keys)}\)\.length > 0 && \(\n\s*<\w+ id="#{column}-error"/
+            expect(form).to match(messages)
+          end
+          expect(form.scan("aria-invalid=").size).to eq(5)
+        end
+
+        it "shows what Rails reports on the association at a references field", :aggregate_failures do
+          expect(form.scan('errorsFor("author_id", "author")').size).to eq(4)
+          expect(form).not_to include('errorsFor("author_id")')
+          expect(form).not_to include('errorsFor("author")')
+        end
+
+        it "reads several keys of the errors map, in order, and only the map's own" do
+          typed = language[:javascript] ? "" : ": string[]"
+          expect(form).to include(<<-TSX)
+  const errorsFor = (...attrs#{typed}) =>
+    attrs.flatMap((attr) => (Object.prototype.hasOwnProperty.call(errors, attr) ? errors[attr] : []));
+          TSX
+        end
+
+        it "keeps each label's text to the label alone", :aggregate_failures do
+          label = design[:shadcn] ? "Label" : "label"
+          expect(form).to include(%(<#{label} htmlFor="title">Title</#{label}>))
+          expect(form).to include(%(<#{label} htmlFor="author_id">Author</#{label}>))
+        end
+
+        if design[:shadcn]
+          it "puts the messages in a block below the control" do
+            expect(form).to include(<<-TSX)
+          <div id="title-error" className="space-y-1">
+            {errorsFor("title").map((message, i) => (
+              <p key={i} className="text-sm text-destructive">{message}</p>
+            ))}
+          </div>
+            TSX
+          end
+
+          it "describes the Select by its trigger, the element the label names" do
+            expect(form).to match(/<SelectTrigger\n\s*id="author_id"\n\s*aria-invalid=/)
+          end
+        else
+          it "starts each message on a line of its own, inside the field's paragraph" do
+            expect(form).to include(<<-TSX)
+          <span id="title-error">
+            {errorsFor("title").map((message, i) => (
+              <span key={i}>
+                <br />
+                {message}
+              </span>
+            ))}
+          </span>
+        )}
+      </p>
+            TSX
+          end
+        end
+      end
+    end
+
+    # Issue #114 — the errors map is a plain object: a name every object has
+    # (`constructor`, `toString`) is found on it unless the lookup reads only
+    # the map's own keys. A `constructor:references` field reads "constructor".
+    # And "base" is the record-level key the block at the top of the form
+    # shows: a `base:references` field does not read it too.
+    describe "keys a field must not read" do
+      [{}, { shadcn: true }].product([{}, { javascript: true }]).each do |design, language|
+        flags = (design.keys + language.keys).join(" and ")
+        context "with #{flags.empty? ? 'the defaults' : flags}" do
+          let(:form) do
+            form_for(%w[Race title:string constructor:references base:references], design.merge(language))
+          end
+
+          # Runs the form's own `errorsFor`, as generated, in Node, over the
+          # errors map the server sent (`wire`, parsed from JSON as the runtime
+          # does), and returns what it gives for `keys`.
+          def errors_for(wire, *keys)
+            definition = form[/^  const errorsFor = .*?;$/m]
+            expect(definition).not_to be_nil
+            script = <<~JS
+              const errors = JSON.parse(#{JSON.generate(JSON.generate(wire))});
+              #{definition.sub('(...attrs: string[])', '(...attrs)')}
+              process.stdout.write(JSON.stringify(errorsFor(...#{JSON.generate(keys)}), (_, value) =>
+                typeof value === "function" ? `function ${value.name}` : value));
+            JS
+            out, err, status = Open3.capture3("node", "--input-type=module", stdin_data: script)
+            expect(status).to be_success, err
+            JSON.parse(out)
+          end
+
+          it "finds no message under a name every object has", :aggregate_failures do
+            expect(errors_for({}, "constructor_id", "constructor")).to eq([])
+            expect(errors_for({ "title" => ["Title can't be blank"] }, "toString", "hasOwnProperty", "valueOf",
+                              "__proto__", "isPrototypeOf")).to eq([])
+            expect(errors_for({ "constructor" => ["Constructor must exist"] }, "constructor_id", "constructor"))
+              .to eq(["Constructor must exist"])
+            expect(errors_for({ "title" => ["Title can't be blank"], "base" => ["Locked"] }, "title"))
+              .to eq(["Title can't be blank"])
+          end
+
+          it "reads the constructor field's column and association" do
+            expect(form.scan('errorsFor("constructor_id", "constructor")').size).to eq(4)
+          end
+
+          it "leaves the record-level key to the block at the top, at a field named base", :aggregate_failures do
+            expect(form.scan('errorsFor("base")').size).to eq(2)
+            expect(form.scan('errorsFor("base_id")').size).to eq(4)
+            expect(form.scan('errorsFor("base_id", "base")')).to be_empty
+            expect(form.scan("aria-invalid=").size).to eq(3)
+          end
+        end
+      end
     end
   end
 
