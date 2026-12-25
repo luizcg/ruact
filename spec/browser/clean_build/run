@@ -42,9 +42,12 @@
 #      failed and held pages, double clicks, a new term, a column sort and a
 #      reload, each response holding three rows at most
 #      (e2e/scaffold_pages.spec.mjs), and the documentation's steps to leave a
-#      large column out of the list, applied to an unpaged scaffold (Brief) and
-#      a paged one (Report): the column absent from the index and the search,
-#      present on show and edit
+#      large column out of the list, applied to an unpaged scaffold (Brief), a
+#      paged one (Report) and a paged `--shadcn` one (Bulletin): the column absent
+#      from the index and the search, present on show and edit; and the
+#      components those steps edited type-checked with TypeScript against
+#      React's types, the routes' generated server functions and typed
+#      stand-ins for the shadcn/ui parts (typecheck/ui/)
 #   6. the post, read back from the production database
 #   7. issue #108 — the Getting Started Home page (added after the scaffold)
 #      and the controller test Rails generates for it, from a clean checkout
@@ -300,10 +303,11 @@ git status --porcelain --untracked-files=all | cmp -s - "$WORK/status.before-bad
 echo "--per-page=0 stopped the generator before it wrote anything"
 # Issue #116 — the steps the guide (Full CRUD with Scaffold, "Leave a large
 # column out of the list") gives to take body out of the list and the search,
-# applied to an unpaged scaffold and a paged one.
+# applied to an unpaged scaffold, a paged one and a paged --shadcn one.
 bin/rails generate ruact:scaffold Brief title:string body:text >"$WORK/scaffold-brief.log"
 bin/rails generate ruact:scaffold Report title:string body:text --per-page=3 >"$WORK/scaffold-report.log"
-for model in Brief Report; do
+bin/rails generate ruact:scaffold Bulletin title:string body:text --shadcn --per-page=3 >"$WORK/scaffold-bulletin.log"
+for model in Brief Report Bulletin; do
   ruby - "$model" <<'RUBY'
 model = ARGV[0]
 plural = model.downcase + "s"
@@ -317,12 +321,20 @@ edit.call("app/views/#{plural}/index.html.erb", %(, "body" => #{model.downcase}.
 # 2. The query's row and the columns the search matches.
 edit.call("app/queries/#{plural}_query.rb", /^ *body: record\.body\n/, "")
 edit.call("app/queries/#{plural}_query.rb", "%w[title body]", "%w[title]")
-# 3. The List: the row type, the Body header and its cell.
+# 3. The List: the row type, the Body header and its cell (a <th> and a
+# <td>, or with --shadcn a <TableHead> and the <TableCell> around a <span>).
 list = "app/javascript/components/#{model}List.tsx"
 edit.call(list, "; body: string | null }", " }")
-edit.call(list, %r{^ *<th>\n *<button type="button" onClick=\{\(\) => toggleSort\("body"\)\}>\n *Body\n *</button>\n *</th>\n}, "")
-edit.call(list, %r{^ *<td>\{String\(row\.body \?\? ""\)\}</td>\n}, "")
-# 4. Not read from the database either.
+if File.read(list).include?('from "@/components/ui/table"')
+  edit.call(list, %r{^ *<TableHead>\n *<Button [^>\n]*onClick=\{\(\) => toggleSort\("body"\)\}>\n *Body\n *</Button>\n *</TableHead>\n}, "")
+  edit.call(list, %r{^ *<TableCell>\n *<span>\{String\(row\.body \?\? ""\)\}</span>\n *</TableCell>\n}, "")
+else
+  edit.call(list, %r{^ *<th>\n *<button type="button" onClick=\{\(\) => toggleSort\("body"\)\}>\n *Body\n *</button>\n *</th>\n}, "")
+  edit.call(list, %r{^ *<td>\{String\(row\.body \?\? ""\)\}</td>\n}, "")
+end
+# 4. The DeleteDialog's own row type, which the List hands each row to.
+edit.call("app/javascript/components/#{model}DeleteDialog.tsx", "; body: string | null }", " }")
+# Not read from the database either.
 select = "select(#{model}.column_names - %w[body])"
 if File.read("app/queries/#{plural}_query.rb").include?("def self.page")
   edit.call("app/queries/#{plural}_query.rb", "records = scope.reorder(", "records = scope.#{select}.reorder(")
@@ -391,6 +403,47 @@ bin/rails ruact:server_functions:generate >"$WORK/generate-development.log" 2>&1
 grep -q "export const createDebugReset" app/javascript/.ruact/server-functions.ts ||
   { echo "a development generate has no createDebugReset: the fixture does not expose it" >&2; exit 1; }
 echo "a development generate exposes createDebugReset"
+
+step "the components the guide's steps edited, type-checked (issue #116)"
+# TypeScript as a typed app runs it (strict, React's own types), on the
+# server functions just generated. The shadcn/ui parts are the typed
+# stand-ins of typecheck/ui/, in place of the app's untyped ones.
+test -f app/javascript/.ruact/server-functions.ts || { echo "no server-functions.ts to type-check against" >&2; exit 1; }
+typecheck_files=
+for model in Brief Report Bulletin; do
+  for component in List DeleteDialog; do
+    typecheck_files+="${typecheck_files:+, }\"$APP/app/javascript/components/$model$component.tsx\""
+  done
+done
+cat >"$WORK/tsconfig.guide.json" <<JSON
+{
+  "compilerOptions": {
+    "target": "ES2020",
+    "lib": ["ES2020", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "types": [],
+    "baseUrl": "$APP",
+    "paths": {
+      "@/components/ui/*": ["$HARNESS/typecheck/ui/*"],
+      "@/*": ["app/javascript/*"],
+      "react": ["$HARNESS/node_modules/@types/react"],
+      "react/*": ["$HARNESS/node_modules/@types/react/*"],
+      "ruact/server-functions-runtime": ["$GEM_ROOT/vendor/javascript/ruact-server-functions-runtime/index.d.ts"]
+    }
+  },
+  "files": [$typecheck_files]
+}
+JSON
+"$HARNESS/node_modules/.bin/tsc" -p "$WORK/tsconfig.guide.json" || {
+  echo "the components the guide's steps edited do not type-check" >&2
+  exit 1
+}
+echo "the edited List and DeleteDialog of Brief, Report and Bulletin type-check"
 
 step "a clean checkout: none of the build's inputs or outputs"
 rm -rf node_modules public/assets public/react-client-manifest.json app/javascript/.ruact tmp/cache

@@ -2679,6 +2679,33 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
       expect(list).to include('props: { posts: "required", nextCursor: "optional" },')
     end
 
+    # The TypeScript the paged .tsx list carries, each pattern checked against
+    # it so that none is vacuous; the --javascript list carries none of it.
+    typescript = {
+      "a type alias" => /^type \w+ =/,
+      "the FR100 contract" => /__ruactContract/,
+      "a generic call" => /\b(?:useState|useQuery|Set)</,
+      "an `as` assertion" => /\bas (?:keyof\b|\{)/,
+      "a return type" => /\): (?:number|string|boolean|void|Promise<)/,
+      "a parameter or field type" => /\w\??: (?:string|number|boolean|unknown|Post(?:Row|Page))\b/,
+      "a typed destructured parameter" => /\}: \{/
+    }
+    [{}, { shadcn: true }].each do |design|
+      variant = design.empty? ? "default" : "--shadcn"
+      typescript.each do |what, pattern|
+        it "writes no #{what} in the paged --javascript #{variant} list", :aggregate_failures do
+          args = %w[Post title:string body:text published:boolean views:integer published_on:date author:references]
+          code = lambda do |options|
+            list = generated_alone(args, design.merge(per_page: "3").merge(options),
+                                   "app/javascript/components/PostList.#{options[:javascript] ? 'jsx' : 'tsx'}")
+            list.lines.grep_v(%r{\A\s*//}).join
+          end
+          expect(code.call({})).to match(pattern)
+          expect(code.call(javascript: true)).not_to match(pattern)
+        end
+      end
+    end
+
     it "pages a resource other than Post through its own query and accessor", :aggregate_failures do
       list = list_for(%w[BlogPost title:string], per_page: "5", shadcn: true)
       expect(read("app/controllers/blog_posts_controller.rb"))

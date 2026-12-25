@@ -1,17 +1,20 @@
 // Issue #116 — the paged lists, `--per-page=3`, in both variants (the default
 // one, Article's, and the `--shadcn` one, Memo's), compiled by the production
-// build and served by the production server: no response holds more than three
-// rows; Next and Previous walk the index and a search, every record once,
-// highest id first; a row deleted on the first page or on a later one leaves
-// the other records reachable once; a new term or a clearing goes back to the
-// first page, sending no blank search; a failed page shows the alert and Retry
-// of #111 and no rows, also while a retry or another page is in flight; a
-// double click while a page loads moves one page; a column sort orders the
-// page shown; a reload goes back to the first page.
+// build and served by the production server: the index page holds the first
+// page's records only, and no search response more than three rows; Next and
+// Previous walk the index and a search, forward and back, every record once,
+// highest id first; a row deleted on the first page or on a later one, of the
+// index or of a search among other records, leaves the other records reachable
+// once; a new term or a clearing goes back to the first page, sending no blank
+// search; a failed page shows the alert and Retry of #111 and no rows, also
+// while a retry, another page or a new term is in flight; a double click while
+// a page loads moves one page; a column sort orders the page shown; a reload
+// goes back to the first page.
 //
 // And the documentation's steps to leave a large column out of the list,
-// applied by ./run to Brief (unpaged) and Report (paged): the body is absent
-// from the index and the search, present on show and edit.
+// applied by ./run to Brief (unpaged), Report (paged) and Bulletin (paged,
+// `--shadcn`): the body is absent from the index and the search, present on
+// show and edit.
 import { execFileSync } from "node:child_process";
 import { expect, test } from "@playwright/test";
 
@@ -163,7 +166,16 @@ for (const v of variants) {
     };
 
     test("the index sends a page, and Next and Previous walk every record once, highest id first", async ({ page }) => {
-      const ids = seed(records(8, "Walk")).reverse();
+      const token = unique();
+      const ids = seed(records(8, `Walk ${token}`)).reverse();
+
+      // The index response itself: the first page's records, none of the others.
+      const index = await page.request.get(`/${v.plural}`);
+      expect(index.ok()).toBe(true);
+      const html = await index.text();
+      for (const n of [8, 7, 6]) expect(html).toContain(`Walk ${token} ${n}`);
+      for (const n of [5, 4, 3, 2, 1]) expect(html).not.toContain(`Walk ${token} ${n}`);
+
       const sent = trackSearches(page);
       await openIndex(page);
 
@@ -199,6 +211,16 @@ for (const v of variants) {
       expect(await shown(page)).toEqual(ids.slice(0, 3));
       expect(await walkForward(page)).toEqual(pagesOf(ids));
       expect(sent.map((s) => s.cursor)).toEqual([null, String(ids[2]), String(ids[5])]);
+
+      // And back: each page of the term from its own cursor, the first one
+      // asked again (only a blank box has a server-rendered first page).
+      expect(await walkBack(page)).toEqual([...pagesOf(ids)].reverse());
+      expect(sent.slice(3)).toEqual([
+        { q: token, cursor: String(ids[2]) },
+        { q: token, cursor: null },
+      ]);
+      await expect(previous(page)).toBeDisabled();
+      expect(await walkForward(page)).toEqual(pagesOf(ids));
 
       // On the last page: a new term goes back to its first page.
       await searchBox(page).fill(`${token} 1`); // "Match <token> 1" only
@@ -255,6 +277,72 @@ for (const v of variants) {
       expect(await go(page, previous)).toEqual([ids[0], ids[2]]);
       expect(sent).toEqual([{ q: "", cursor: String(ids[2]) }]);
       expect((await walkForward(page)).flat()).toEqual(ids.filter((id) => id !== ids[1]));
+    });
+
+    test("a search among other records: a match deleted on page 2 leaves every other match reachable once", async ({ page }) => {
+      const token = unique();
+      // Matches with other records between them: the search's pages hold
+      // matches only, cut by the matches' ids.
+      const seeded = [];
+      for (let n = 1; n <= 8; n++) {
+        seeded.push([`Match ${token} ${n}`, `Body ${n}.`]);
+        if (n % 2 === 0) seeded.push([`Other ${n}`, "Not one of them."]);
+      }
+      const created = seed(seeded);
+      const matches = created.filter((_, i) => seeded[i][0].startsWith("Match")).reverse();
+      const deleted = matches[4]; // the middle of page 2
+      const rest = matches.filter((id) => id !== deleted);
+      await openIndex(page);
+
+      await searchBox(page).fill(token);
+      expect(await shown(page)).toEqual(matches.slice(0, 3));
+      expect(await go(page, next)).toEqual(matches.slice(3, 6));
+      await deleteRow(page, deleted);
+      expect(await shown(page)).toEqual([matches[3], matches[5]]);
+
+      // On from page 2, then back to the first page and the whole walk again:
+      // every remaining match once, no other record.
+      expect((await walkForward(page)).flat()).toEqual([matches[3], matches[5], ...matches.slice(6)]);
+      await walkBack(page);
+      await expect(previous(page)).toBeDisabled();
+      const walked = (await walkForward(page)).flat();
+      expect(walked).toEqual(rest);
+      expect(new Set(walked).size).toBe(walked.length);
+    });
+
+    test("after a failed page, another page and a new term in flight show none of the stale rows", async ({ page }) => {
+      const token = unique();
+      const ids = seed([...records(8, "Stale"), [`Fresh ${token}`, "Found."]]).reverse(); // ids[0] is Fresh
+      await openIndex(page);
+      expect(await go(page, next)).toEqual(ids.slice(3, 6));
+
+      await failSearches(page);
+      await next(page).click();
+      await expect(alert(page)).toBeVisible();
+      await expect(page.getByRole("table")).toHaveCount(0);
+
+      // Previous, held: page 2 again is in flight, and page 2's rows (the last
+      // that arrived) stay hidden.
+      await page.unrouteAll();
+      const hold = await holdSearches(page);
+      await previous(page).click();
+      await expect.poll(() => hold.held.length).toBe(1);
+      await expect(busy(page)).toBeVisible();
+      await expect(alert(page)).toHaveCount(0);
+      await expect(page.locator("tbody tr")).toHaveCount(0);
+
+      // A new term while that page is held, itself held: still none of them.
+      await searchBox(page).fill(token);
+      await expect.poll(() => hold.held.length).toBe(2);
+      await expect(busy(page)).toBeVisible();
+      await expect(page.locator("tbody tr")).toHaveCount(0);
+      for (const id of ids.slice(1)) {
+        await expect(page.getByRole("link", { name: String(id), exact: true })).toHaveCount(0);
+      }
+
+      hold.release();
+      expect(await shown(page)).toEqual([ids[0]]);
+      await expect(alert(page)).toHaveCount(0);
     });
 
     test("a later page left empty by deletions says so and keeps Next and Previous", async ({ page }) => {
@@ -401,6 +489,7 @@ for (const v of variants) {
 for (const resource of [
   { model: "Brief", plural: "briefs", Plural: "Briefs" },
   { model: "Report", plural: "reports", Plural: "Reports" },
+  { model: "Bulletin", plural: "bulletins", Plural: "Bulletins" },
 ]) {
   test(`${resource.model}: the body left out of the index and the search, kept on show and edit (issue #116)`, async ({ page }) => {
     const token = unique();
