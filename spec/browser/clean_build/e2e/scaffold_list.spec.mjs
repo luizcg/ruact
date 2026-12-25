@@ -397,10 +397,15 @@ for (const v of variants) {
       const token = unique();
       const kept = `Kept ${token}`;
       const deleted = `Gone ${token}`;
+      // Without the token: only the server-rendered rows show it, never the
+      // result of a search for the token.
+      const bystander = `Bystander ${[...token].reverse().join("")}z`;
       await create(page, kept);
       await create(page, deleted);
+      await create(page, bystander);
       const terms = trackAllSearches(page);
       await openIndex(page);
+      await expect(cell(page, bystander)).toBeVisible();
 
       await page.getByRole("row").filter({ hasText: deleted }).getByRole("button", { name: "Delete" }).first().click();
       await page.getByRole(v.dialog).getByRole("button", { name: "Delete" }).click();
@@ -414,20 +419,24 @@ for (const v of variants) {
       await expect(page.getByText("Searching…")).toBeVisible();
       await expect(cell(page, kept)).toBeVisible();
       await expect(cell(page, deleted)).toHaveCount(0);
+      await expect(cell(page, bystander)).toBeVisible();
       hold.release();
       await expect(page.getByText("Searching…")).toHaveCount(0);
       await expect(page.getByRole("row")).toHaveCount(2); // the header and the match
       await expect(cell(page, kept)).toBeVisible();
       await expect(cell(page, deleted)).toHaveCount(0);
+      await expect(cell(page, bystander)).toHaveCount(0);
 
       await searchBox(page).fill("");
       await letEffectsRun(page);
       await expect(cell(page, kept)).toBeVisible();
       await expect(cell(page, deleted)).toHaveCount(0);
+      await expect(cell(page, bystander)).toBeVisible();
       expect(terms).toEqual([token]);
 
       // A search after the clearing starts again from those rows, still
-      // without the deleted one, while it is held.
+      // without the deleted one, while it is held: the bystander shows, which
+      // the token's earlier result did not hold.
       await page.unrouteAll();
       hold = await holdSearches(page);
       await searchBox(page).fill(kept);
@@ -435,10 +444,12 @@ for (const v of variants) {
       await expect(page.getByText("Searching…")).toBeVisible();
       await expect(cell(page, kept)).toBeVisible();
       await expect(cell(page, deleted)).toHaveCount(0);
+      await expect(cell(page, bystander)).toBeVisible();
       hold.release();
       await expect(page.getByText("Searching…")).toHaveCount(0);
       await expect(page.getByRole("row")).toHaveCount(2);
       await expect(cell(page, kept)).toBeVisible();
+      await expect(cell(page, bystander)).toHaveCount(0);
       expect(terms).toEqual([token, kept]);
     });
   });

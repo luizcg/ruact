@@ -24,7 +24,7 @@
 // React is declared as a `peerDependency` (every host already has it; the
 // runtime never bundles its own copy). The mutation path
 // (`_makeServerFunction`) stays React-free.
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
 const RUNTIME_VERSION = 1;
 
@@ -393,7 +393,8 @@ const PAUSED_QUERY_STATE = Object.freeze({
  * requests as usual, from that render on as a params change does
  * (`loading: true`, `error: null`, `data` undefined), and never reports an
  * outcome settled before the pause. `refetch()` while paused sends nothing
- * and changes nothing, even if a transition applies it after a resume. Pass
+ * and changes nothing; one that a transition applies only after a resume
+ * sends a request then, as any refetch does. Pass
  * `cond ? query : null` to ask only when there is something to ask.
  *
  * @param {((params?: Record<string, unknown>) => Promise<unknown>) | null} reference
@@ -415,21 +416,10 @@ export function useQuery(reference, params) {
   // Issue #111 — each `refetch()` bumps this counter, which re-runs the effect
   // below with the current reference and params. The setter is stable, so
   // `refetch` is the same function for the life of the component.
-  // Issue #112 — it does nothing while the committed render is paused (or the
-  // effects are disconnected: hidden, unmounted), decided when it is called:
-  // a bump queued in a transition would otherwise land after a resume and
-  // send a second request.
+  // Issue #112 — while paused the bump re-runs nothing that asks: the effect
+  // returns early for a `null` reference.
   const [attempt, setAttempt] = useState(0);
-  const idleRef = useRef(paused);
-  useLayoutEffect(() => {
-    idleRef.current = paused;
-    return () => {
-      idleRef.current = true;
-    };
-  }, [paused]);
-  const refetch = useCallback(() => {
-    if (!idleRef.current) setAttempt((n) => n + 1);
-  }, []);
+  const refetch = useCallback(() => setAttempt((n) => n + 1), []);
 
   // Issue #111 — the state names the request it describes (reference, params
   // key, attempt) and whether that request settled. A render reports

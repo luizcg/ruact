@@ -2305,10 +2305,14 @@ it never reports a value or an error settled before the pause. A request for
 the same params still in flight is joined, as on any mount.
 
 **`refetch()` while paused** sends nothing and changes nothing: there is no
-request to run again. Whether the hook is paused is read when `refetch()` is
-called, so a call queued in a transition that commits after a resume sends
-nothing either. It stays the same function, and the first request after the
-pause is sent once.
+request to run again. It stays the same function, and the first request after
+the pause is sent once. It is the plain attempt bump of the #111 entry, with
+no check of whether the hook is paused when it is called: a query hidden by
+`<Suspense>` or `<Activity>` is still active, and a `refetch()` it gets then
+(after a mutation, or from a child's layout effect during the reveal) must
+send its request. A call made while paused but applied by a transition that
+commits after a resume therefore counts then, and sends one more request;
+that is accepted.
 
 **Only `null`.** `undefined` is not a pause, so a missing import is not taken
 for one: it fails as before.

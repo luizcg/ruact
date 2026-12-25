@@ -820,48 +820,158 @@ describe("useQuery with a null reference is paused (Issue #112)", () => {
     expect(result.current).toMatchObject({ data: ["for b"], loading: false, error: null });
   });
 
-  it("ignores a refetch while paused that a pending transition applies only after it resumed", async () => {
+  it("sends the request of a query without params on resume, and again after another pause", async () => {
+    const { ref, calls } = deferredReference();
+    const { rerender, result } = renderHook(({ r }) => useQuery(r), { initialProps: { r: ref } });
+    await waitFor(() => expect(calls).toHaveLength(1));
+    await act(async () => calls[0].resolve(["first"]));
+    expect(result.current).toMatchObject({ data: ["first"], loading: false, error: null });
+
+    for (const [index, answer] of [[1, "second"], [2, "third"]]) {
+      rerender({ r: null });
+      await act(async () => {});
+      expect(result.current).toMatchObject(PAUSED);
+      expect(calls).toHaveLength(index);
+
+      rerender({ r: ref });
+      await waitFor(() => expect(calls).toHaveLength(index + 1));
+      expect(result.current).toMatchObject({ data: undefined, loading: true, error: null });
+      await act(async () => calls[index].resolve([answer]));
+      expect(result.current).toMatchObject({ data: [answer], loading: false, error: null });
+    }
+    expect(calls).toHaveLength(3);
+  });
+
+  it("refetches as usual once a reference replaced null", async () => {
+    const { ref, calls } = deferredReference();
+    const { rerender, result } = recordRenders({ r: null, p: { q: "" } });
+    rerender({ r: ref, p: { q: "a" } });
+    await waitFor(() => expect(calls).toHaveLength(1));
+    await act(async () => calls[0].resolve(["for a"]));
+
+    act(() => result.current.refetch());
+    await waitFor(() => expect(calls).toHaveLength(2));
+    expect(calls[1].params).toEqual({ q: "a" });
+    expect(result.current).toMatchObject({ data: ["for a"], loading: true, error: null });
+    await act(async () => calls[1].resolve(["for a, again"]));
+    expect(result.current).toMatchObject({ data: ["for a, again"], loading: false, error: null });
+  });
+
+  it("reports no data and loading on the renders that resume to another term, until it answers", async () => {
+    const { ref, calls } = deferredReference();
+    const { renders, rerender, result } = recordRenders({ r: ref, p: { q: "a" } });
+    await waitFor(() => expect(calls).toHaveLength(1));
+    await act(async () => calls[0].resolve(["for a"]));
+
+    rerender({ r: null, p: { q: "" } });
+    await act(async () => {});
+
+    const resumedAt = renders.length;
+    rerender({ r: ref, p: { q: "b" } });
+    await waitFor(() => expect(calls).toHaveLength(2));
+    expect(calls[1].params).toEqual({ q: "b" });
+    expect(renders.length).toBeGreaterThan(resumedAt);
+    for (const r of renders.slice(resumedAt)) {
+      expect(r).toEqual({ paused: false, q: "b", data: undefined, loading: true, error: null });
+    }
+    await act(async () => calls[1].resolve(["for b"]));
+    expect(result.current).toMatchObject({ data: ["for b"], loading: false, error: null });
+  });
+
+  // A query that Suspense hides behind its fallback is still active: its
+  // passive effects stay connected, only its layout effects and refs are
+  // detached until the reveal. A refetch() it gets then is not a pause.
+  function suspendableList(Inner) {
     const { ref, calls } = deferredReference();
     let release;
     const held = new Promise((resolve) => {
       release = resolve;
     });
     const controls = {};
+    function Probe() {
+      const query = useQuery(ref, { q: "a" });
+      controls.query = query;
+      return Inner ? h(Inner, { refetch: query.refetch }) : null;
+    }
     function Gate({ waiting }) {
       if (waiting) use(held);
       return null;
     }
     function App() {
-      const [props, setProps] = useState({ r: null, p: { q: "" } });
       const [waiting, setWaiting] = useState(false);
-      const query = useQuery(props.r, props.p);
-      Object.assign(controls, { setProps, setWaiting });
-      // What the committed render returned: the suspended transition renders too.
-      useLayoutEffect(() => {
-        controls.query = query;
-      });
-      return h(Suspense, { fallback: null }, h(Gate, { waiting }));
+      controls.setWaiting = setWaiting;
+      return h(Suspense, { fallback: h("p", null, "fallback") }, h(Probe), h(Gate, { waiting }));
     }
-    render(h(App));
-    await act(async () => {});
+    const view = render(h(App));
+    return { ref, calls, controls, view, release: () => release() };
+  }
 
-    // The refetch goes into a transition that stays pending (it suspends),
-    // and the hook resumes in an urgent update meanwhile.
-    await act(async () => {
-      startTransition(() => {
-        controls.query.refetch();
-        controls.setWaiting(true);
-      });
-      controls.setProps({ r: ref, p: { q: "a" } });
-    });
-    expect(calls).toHaveLength(1);
-    await act(async () => calls[0].resolve(["for a"]));
-    expect(controls.query).toMatchObject({ data: ["for a"], loading: false, error: null });
+  it("sends the request of a refetch on an active query while Suspense shows the fallback, and reveals its data", async () => {
+    const { calls, controls, view, release } = suspendableList();
+    await waitFor(() => expect(calls).toHaveLength(1));
+    await act(async () => calls[0].resolve(["before the save"]));
+    expect(controls.query).toMatchObject({ data: ["before the save"], loading: false, error: null });
+
+    // An urgent update suspends the boundary that already showed the list.
+    await act(async () => controls.setWaiting(true));
+    expect(view.queryByText("fallback")).not.toBeNull();
+
+    // A save answered meanwhile asks for the list again.
+    await act(async () => controls.query.refetch());
+    await act(async () => release());
+    await waitFor(() => expect(view.queryByText("fallback")).toBeNull());
+    await waitFor(() => expect(calls).toHaveLength(2));
+    expect(calls[1].params).toEqual({ q: "a" });
+    await act(async () => calls[1].resolve(["after the save"]));
+    expect(controls.query).toMatchObject({ data: ["after the save"], loading: false, error: null });
+    expect(calls).toHaveLength(2);
+  });
+
+  it.each([
+    [
+      "layout effect",
+      (armed) =>
+        function Child({ refetch }) {
+          useLayoutEffect(() => {
+            if (armed.current) {
+              armed.current = false;
+              refetch();
+            }
+          });
+          return null;
+        },
+    ],
+    [
+      "callback ref",
+      (armed) =>
+        function Child({ refetch }) {
+          return h("span", {
+            ref: (node) => {
+              if (node && armed.current) {
+                armed.current = false;
+                refetch();
+              }
+            },
+          });
+        },
+    ],
+  ])("sends the request of a refetch from a child's %s while Suspense reveals the query", async (_name, makeChild) => {
+    const armed = { current: false };
+    const { calls, controls, view, release } = suspendableList(makeChild(armed));
+    await waitFor(() => expect(calls).toHaveLength(1));
+    await act(async () => calls[0].resolve(["before"]));
+
+    await act(async () => controls.setWaiting(true));
+    expect(view.queryByText("fallback")).not.toBeNull();
+    armed.current = true;
 
     await act(async () => release());
-    await act(async () => {});
-    expect(calls).toHaveLength(1);
-    expect(controls.query).toMatchObject({ data: ["for a"], loading: false, error: null });
+    await waitFor(() => expect(view.queryByText("fallback")).toBeNull());
+    expect(armed.current).toBe(false);
+    await waitFor(() => expect(calls).toHaveLength(2));
+    await act(async () => calls[1].resolve(["after"]));
+    expect(controls.query).toMatchObject({ data: ["after"], loading: false, error: null });
+    expect(calls).toHaveLength(2);
   });
 
   it.each([
