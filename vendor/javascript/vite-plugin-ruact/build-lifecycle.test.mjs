@@ -562,6 +562,9 @@ describe("a production build's client manifest (issue #106)", () => {
         resolve = res;
         reject = rej;
       });
+      // A test may reject a gate before the hook that waits on it has run: the
+      // hook still gets the rejection, and it is not reported as unhandled.
+      promise.catch(() => {});
       return { promise, resolve, reject };
     }
 
