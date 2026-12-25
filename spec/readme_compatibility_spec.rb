@@ -26,7 +26,10 @@ RSpec.describe "README.md Compatibility table", :story_23_118 do
   let(:cells) { workflow.dig("jobs", "rspec", "strategy", "matrix") || {} }
 
   # The gems whose dependency would put a bound on the Rails an app can use.
-  let(:rails_gems) { %w[rails railties actionpack actionview activesupport activerecord] }
+  let(:rails_gems) do
+    %w[rails railties actioncable actionmailbox actionmailer actionpack actiontext actionview
+       activejob activemodel activerecord activestorage activesupport]
+  end
 
   let(:facts) do
     # A single ">= X"; anything else raises NoMatchingPatternError, naming it.
@@ -34,7 +37,7 @@ RSpec.describe "README.md Compatibility table", :story_23_118 do
     {
       ruby: Array(cells["ruby"]).map(&:to_s),
       rails: Array(cells["rails"]).map(&:to_s),
-      ruby_floor: ruby_floor.to_s.delete_suffix(".0"),
+      ruby_floor: ruby_floor.to_s.sub(/\A(\d+\.\d+)\.0\z/, '\1'),
       rails_bound: gemspec.runtime_dependencies.any? { |dependency| rails_gems.include?(dependency.name) }
     }
   end
@@ -67,6 +70,8 @@ RSpec.describe "README.md Compatibility table", :story_23_118 do
     elsif !compatibility_row(markdown, "Rails").to_a[2].to_s.include?("The gemspec sets no Rails bound")
       problems << "the Rails row does not say \"The gemspec sets no Rails bound\""
     end
+    bound = markdown[/Rails\s*(?:>=|<=|~>|>|<)\s*\d+(?:\.\d+)*/]
+    problems << "the README states a Rails bound (#{bound.inspect}) the gemspec does not declare" if bound
     problems
   end
 
@@ -101,6 +106,14 @@ RSpec.describe "README.md Compatibility table", :story_23_118 do
         ["installs on >= 7.2; #{rails_cell}", "un#{rails_cell}"].each do |cell|
           edited = readme.sub(/^\| Rails \|[^|]*\|/, "| Rails | #{cell} |")
           expect(drift(edited, facts)).to include(a_string_starting_with("the Rails row's version cell"))
+        end
+      end
+    end
+
+    it "fails when the README states a Rails bound elsewhere" do
+      aggregate_failures do
+        ["Rails >= 7.2", "Rails < 8.2"].each do |bound|
+          expect(drift("#{readme}\nRequires #{bound}.\n", facts)).to include(a_string_including(bound.inspect))
         end
       end
     end
