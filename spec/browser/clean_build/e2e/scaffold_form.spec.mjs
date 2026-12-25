@@ -325,7 +325,8 @@ const valid = { invalid: "false", description: "" };
 
 // The message's text is drawn below both the label and the control, not beside
 // them. Its glyphs are measured, not its element's box: an inline element that
-// starts with a line break begins on the line before its text.
+// starts with a line break begins on the line before its text. A message with
+// no glyph drawn (hidden, or empty) fails: there is no line to measure.
 async function expectOwnLine(page, message, label, control) {
   const [top, l, c] = await Promise.all([
     page.getByText(message, { exact: true }).evaluate((element) => {
@@ -341,6 +342,7 @@ async function expectOwnLine(page, message, label, control) {
     label.boundingBox(),
     control.boundingBox(),
   ]);
+  expect(Number.isFinite(top), `"${message}" is drawn`).toBe(true);
   expect(top, `"${message}" below its label`).toBeGreaterThanOrEqual(l.y + l.height);
   expect(top, `"${message}" below its control`).toBeGreaterThanOrEqual(c.y + c.height);
 }
@@ -402,6 +404,9 @@ for (const v of variants) {
 
       await expect.poll(() => axField(page, "textbox", "Body")).toEqual(invalid("Body can't be blank"));
       await expect.poll(() => axField(page, "textbox", "Title")).toEqual(valid);
+      // No description in the tree could also be a reference to a missing
+      // element: the control names none.
+      await expect(page.getByLabel("Title")).not.toHaveAttribute("aria-describedby");
       await expect(page.getByText("Title can't be blank", { exact: true })).toHaveCount(0);
       await expect(page.getByLabel("Title")).toHaveValue(recordTitle);
 
@@ -445,6 +450,7 @@ for (const v of [
       await Promise.all([page.waitForResponse(isCreate), createButton.click()]);
       await expect.poll(() => axField(page, "combobox", "Post")).toEqual(invalid("Post must exist"));
       await expect.poll(() => axField(page, "combobox", "Author")).toEqual(valid);
+      await expect(page.locator("#author_id")).not.toHaveAttribute("aria-describedby");
       await expect(page.getByText("Author must exist", { exact: true })).toHaveCount(0);
       await expect(page.getByLabel("Name", { exact: true })).toHaveValue("Left without an author");
     }

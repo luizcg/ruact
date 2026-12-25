@@ -4,6 +4,8 @@ require "spec_helper"
 require "tmpdir"
 require "fileutils"
 require "stringio"
+require "open3"
+require "json"
 require "generators/ruact/scaffold/scaffold_generator"
 
 # Story 10.1 — the `ruact:scaffold` generator. These specs run the REAL
@@ -2256,11 +2258,12 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
           expect(form).not_to include('errorsFor("author")')
         end
 
-        it "reads several keys of the errors map, in order" do
+        it "reads several keys of the errors map, in order, and only the map's own" do
           typed = language[:javascript] ? "" : ": string[]"
-          expect(form).to include(
-            "const errorsFor = (...attrs#{typed}) => attrs.flatMap((attr) => errors[attr] ?? []);"
-          )
+          expect(form).to include(<<-TSX)
+  const errorsFor = (...attrs#{typed}) =>
+    attrs.flatMap((attr) => (Object.prototype.hasOwnProperty.call(errors, attr) ? errors[attr] : []));
+          TSX
         end
 
         it "keeps each label's text to the label alone", :aggregate_failures do
@@ -2297,6 +2300,60 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
         )}
       </p>
             TSX
+          end
+        end
+      end
+    end
+
+    # Issue #114 — the errors map is a plain object: a name every object has
+    # (`constructor`, `toString`) is found on it unless the lookup reads only
+    # the map's own keys. A `constructor:references` field reads "constructor".
+    # And "base" is the record-level key the block at the top of the form
+    # shows: a `base:references` field does not read it too.
+    describe "keys a field must not read" do
+      [{}, { shadcn: true }].product([{}, { javascript: true }]).each do |design, language|
+        flags = (design.keys + language.keys).join(" and ")
+        context "with #{flags.empty? ? 'the defaults' : flags}" do
+          let(:form) do
+            form_for(%w[Race title:string constructor:references base:references], design.merge(language))
+          end
+
+          # Runs the form's own `errorsFor`, as generated, in Node, over the
+          # errors map the server sent (`wire`, parsed from JSON as the runtime
+          # does), and returns what it gives for `keys`.
+          def errors_for(wire, *keys)
+            definition = form[/^  const errorsFor = .*?;$/m]
+            expect(definition).not_to be_nil
+            script = <<~JS
+              const errors = JSON.parse(#{JSON.generate(JSON.generate(wire))});
+              #{definition.sub('(...attrs: string[])', '(...attrs)')}
+              process.stdout.write(JSON.stringify(errorsFor(...#{JSON.generate(keys)}), (_, value) =>
+                typeof value === "function" ? `function ${value.name}` : value));
+            JS
+            out, err, status = Open3.capture3("node", "--input-type=module", stdin_data: script)
+            expect(status).to be_success, err
+            JSON.parse(out)
+          end
+
+          it "finds no message under a name every object has", :aggregate_failures do
+            expect(errors_for({}, "constructor_id", "constructor")).to eq([])
+            expect(errors_for({ "title" => ["Title can't be blank"] }, "toString", "hasOwnProperty", "valueOf",
+                              "__proto__", "isPrototypeOf")).to eq([])
+            expect(errors_for({ "constructor" => ["Constructor must exist"] }, "constructor_id", "constructor"))
+              .to eq(["Constructor must exist"])
+            expect(errors_for({ "title" => ["Title can't be blank"], "base" => ["Locked"] }, "title"))
+              .to eq(["Title can't be blank"])
+          end
+
+          it "reads the constructor field's column and association" do
+            expect(form.scan('errorsFor("constructor_id", "constructor")').size).to eq(4)
+          end
+
+          it "leaves the record-level key to the block at the top, at a field named base", :aggregate_failures do
+            expect(form.scan('errorsFor("base")').size).to eq(2)
+            expect(form.scan('errorsFor("base_id")').size).to eq(4)
+            expect(form.scan('errorsFor("base_id", "base")')).to be_empty
+            expect(form.scan("aria-invalid=").size).to eq(3)
           end
         end
       end

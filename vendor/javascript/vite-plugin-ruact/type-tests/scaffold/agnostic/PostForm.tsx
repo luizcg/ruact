@@ -120,8 +120,11 @@ export function PostForm({ initial = null, authorOptions = [] }: { initial?: Pos
     }
   }
 
-  // The messages for these keys of the errors map, in order.
-  const errorsFor = (...attrs: string[]) => attrs.flatMap((attr) => errors[attr] ?? []);
+  // The messages for these keys of the errors map, in order. Only the map's
+  // own keys count: it is a plain object, so `errors["constructor"]` would be
+  // the Object function, not a field's messages.
+  const errorsFor = (...attrs: string[]) =>
+    attrs.flatMap((attr) => (Object.prototype.hasOwnProperty.call(errors, attr) ? errors[attr] : []));
 
   return (
     <form onSubmit={handleSubmit}>

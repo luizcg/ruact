@@ -10,6 +10,10 @@ module Ruact
       # its own file to keep {ScaffoldGenerator} within its class-length budget;
       # reopens the generator class so `TYPE_MAP` resolves by lexical scope.
       class ScaffoldAttribute
+        # The key of the FR98 errors map that holds the record's own messages
+        # (Rails' `errors.add(:base, ...)`), shown above the fields.
+        RECORD_ERRORS_KEY = "base"
+
         attr_reader :name, :type
 
         def initialize(name, type)
@@ -111,9 +115,11 @@ module Ruact
 
         # The keys of the FR98 errors map this field shows: its column's, and
         # for a `references` the association's too, since a required
-        # `belongs_to` reports on `author`, not on `author_id`.
+        # `belongs_to` reports on `author`, not on `author_id`. Except "base":
+        # that key holds the record-level messages the form shows at its top,
+        # so a `base:references` field reads `base_id` only.
         def error_keys
-          reference? ? [column_name, name] : [column_name]
+          reference? && name != RECORD_ERRORS_KEY ? [column_name, name] : [column_name]
         end
 
         # The id of the element holding this field's messages, which the

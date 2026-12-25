@@ -143,8 +143,11 @@ export function <%= class_name %>Form({ <%= form_props_params.join(", ") %> }<% 
     }
   }
 
-  // The messages for these keys of the errors map, in order.
-  const errorsFor = (...attrs<% if typescript? %>: string[]<% end %>) => attrs.flatMap((attr) => errors[attr] ?? []);
+  // The messages for these keys of the errors map, in order. Only the map's
+  // own keys count: it is a plain object, so `errors["constructor"]` would be
+  // the Object function, not a field's messages.
+  const errorsFor = (...attrs<% if typescript? %>: string[]<% end %>) =>
+    attrs.flatMap((attr) => (Object.prototype.hasOwnProperty.call(errors, attr) ? errors[attr] : []));
 
   return (
     <form onSubmit={handleSubmit} className="mx-auto max-w-xl space-y-6 px-4 py-8">
