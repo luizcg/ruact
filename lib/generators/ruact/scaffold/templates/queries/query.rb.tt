@@ -3,18 +3,53 @@
 # Read side of the CRUD. Each public instance method becomes one named GET
 # route when mounted with `ruact_queries <%= query_class_name %>`:
 #
+<% if paginated? -%>
+#   GET /q/<%= js_search_alias %>  → <%= query_class_name %>#<%= query_search_method %>(q:, cursor:)  → useQuery(<%= js_search_alias %>, { q, cursor })  (list search box and pages)
+#
+# NOTE: there is deliberately NO whole-list query — the index's first page is
+# server-rendered as props (see <%= controller_class_name %>Controller#index). A query is only the
+# right tool when the *client* drives the read; here that's the search box and
+# the pages after the first.
+class <%= query_class_name %> < ApplicationQuery
+  # Rows per page of the index and the search.
+  PER_PAGE = <%= per_page %>
+
+  # One page of +scope+, highest primary key first: the records whose key is
+  # below +cursor+ (from the first record when there is none), and the cursor
+  # of the next page, the last record's key as a string, or nil on the last
+  # page. One record more than a page says whether another follows. The key
+  # alone orders the pages (`reorder`: a default scope's order does not apply);
+  # `arel_table` quotes any key name.
+  def self.page(scope, cursor = nil)
+    key = <%= class_name %>.arel_table[<%= class_name %>.primary_key]
+    scope = scope.where(key.lt(cursor)) if cursor.present?
+    records = scope.reorder(key.desc).limit(PER_PAGE + 1).to_a
+    return [records, nil] if records.size <= PER_PAGE
+
+    records = records.first(PER_PAGE)
+    [records, records.last.id.to_s]
+  end
+
+<% else -%>
 #   GET /q/<%= js_search_alias %>  → <%= query_class_name %>#<%= query_search_method %>(q:)  → useQuery(<%= js_search_alias %>, { q })  (list search box)
 #
 # NOTE: there is deliberately NO whole-list query — the index list is
 # server-rendered as props (see <%= controller_class_name %>Controller#index). A query is only the
 # right tool when the *client* drives the read; here that's the search box.
 class <%= query_class_name %> < ApplicationQuery
+<% end -%>
   # Client-driven search (FR88 kwargs). A blank/nil `q` returns the whole list;
   # otherwise a case-insensitive match over the model's string/text columns. THIS
   # is what justifies a query — the result depends on live client input, not on
   # what the server already had. Rows are the SAME shape the index serializes, so
   # the search results and the server-rendered props are interchangeable.
+<% if paginated? -%>
+  # It answers one page: `rows`, and `next_cursor` to pass as +cursor+ for the
+  # next one (nil on the last).
+  def <%= query_search_method %>(q:, cursor: nil)
+<% else -%>
   def <%= query_search_method %>(q:)
+<% end -%>
     term = q.to_s.strip
     scope =
 <% if searchable_attributes.empty? -%>
@@ -39,11 +74,16 @@ class <%= query_class_name %> < ApplicationQuery
         <%= class_name %>.where(clause, needle: needle)
       end
 <% end -%>
+<% if paginated? -%>
+    records, next_cursor = self.class.page(scope, cursor)
+    { rows: records.map { |record| as_row(record) }, next_cursor: next_cursor }
+<% else -%>
     # Order by the primary key (always present; `id` in an ordinary app),
     # highest first, without assuming timestamps: the order
     # <%= controller_class_name %>Controller#index uses, so the search and the index list records
     # the same way. `arel_table` quotes any key name.
     scope.order(<%= class_name %>.arel_table[<%= class_name %>.primary_key].desc).map { |record| as_row(record) }
+<% end -%>
   end
 
   private

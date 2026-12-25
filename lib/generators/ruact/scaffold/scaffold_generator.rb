@@ -82,6 +82,11 @@ module Ruact
                                              "anyway (emits an in-file warning banner when @/components/ui/* is " \
                                              "missing). No effect on the default (agnostic) path."
 
+      # Issue #116 — opt-in pages for the index and the search. A string, read
+      # by {#per_page}: Thor's numeric type would take `2.5` or `-1`.
+      class_option :per_page, type: :string, banner: "N",
+                              desc: "Page the list and the search: at most N rows per response, by primary key"
+
       desc "Generates a complete CRUD skeleton (controller, route, ERB views, React components) on the v2 contract"
 
       # Story 10.3 — the shadcn Form view-model helpers (import predicates, prop
@@ -309,6 +314,7 @@ module Ruact
         def parse_attributes!
           assert_flat_resource_name!
           assert_supported_attribute_types!
+          per_page # Issue #116 — a bad `--per-page` stops the run before any write
           # Story 14.3 — capture the RAW `field:type` strings before `super`
           # turns `attributes` into Rails `GeneratedAttribute`s. These verbatim
           # args are what `resource` re-parses into its own attributes (correct
@@ -475,6 +481,28 @@ module Ruact
 
         def component_ext
           typescript? ? "tsx" : "jsx"
+        end
+
+        # Issue #116 — the page size `--per-page=N` asks for, or `nil` without
+        # the option. Anything but a positive whole number raises
+        # `Thor::Error`; {#parse_attributes!} calls this before any task runs.
+        def per_page
+          value = options[:per_page]
+          return nil if value.nil?
+
+          number = value.to_s.strip
+          return Integer(number, 10) if number.match?(/\A\d+\z/) && number.to_i.positive?
+
+          # A bare `--per-page` reaches here as its own name.
+          got = value.to_s == "per_page" ? "no number" : value.to_s.inspect
+          raise Thor::Error, <<~MSG.chomp
+            ruact:scaffold — --per-page takes a positive whole number of rows, e.g. --per-page=20 (got #{got}).
+          MSG
+        end
+
+        # Issue #116 — whether the list and the search come in pages.
+        def paginated?
+          !per_page.nil?
         end
 
         # `post` → `posts` file stem for nested paths (controller + views dir).

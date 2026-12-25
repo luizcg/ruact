@@ -36,7 +36,15 @@
 #      while a term's first response is held; issue #113 — in both, the row ids
 #      read on opening the index, while searching and after clearing: highest
 #      id first, and under a column sort, ties in that order; a record outside
-#      the term listed again once the box is cleared
+#      the term listed again once the box is cleared; issue #116 — paged lists
+#      of three rows (Article's default one and a `--shadcn` Memo's), walked
+#      forward and back on the index and through a search, through deletions,
+#      failed and held pages, double clicks, a new term, a column sort and a
+#      reload, each response holding three rows at most
+#      (e2e/scaffold_pages.spec.mjs), and the documentation's steps to leave a
+#      large column out of the list, applied to an unpaged scaffold (Brief) and
+#      a paged one (Report): the column absent from the index and the search,
+#      present on show and edit
 #   6. the post, read back from the production database
 #   7. issue #108 — the Getting Started Home page (added after the scaffold)
 #      and the controller test Rails generates for it, from a clean checkout
@@ -48,7 +56,8 @@
 #      scaffold with every supported attribute type, a `references` to a
 #      model Rails generated (`Author`) and one to Post, and each one passes
 #      (Post's destroy test among them, with Entry's fixtures referencing
-#      Post's)
+#      Post's); issue #116 — and those of a paged scaffold of the same types
+#      (Ledger, `--per-page=2`)
 #
 # Git is checked after the build too: the client manifest it writes must be
 # ignored, like node_modules (issue #109).
@@ -269,6 +278,60 @@ bin/rails generate ruact:scaffold Incident failure:string save_failure:string co
   >"$WORK/scaffold-incident.log"
 bin/rails generate ruact:scaffold Outage failure:string save_failure:string console:string --shadcn \
   >"$WORK/scaffold-outage.log"
+# Issue #116 — paged lists of three rows, both variants, walked by
+# e2e/scaffold_pages.spec.mjs; a paged scaffold of every supported type, whose
+# Minitest controller test runs below; and a --per-page that is not a positive
+# whole number, which must stop the generator before it writes anything.
+bin/rails generate ruact:scaffold Article title:string body:text --per-page=3 >"$WORK/scaffold-article.log"
+bin/rails generate ruact:scaffold Memo title:string body:text --shadcn --per-page=3 >"$WORK/scaffold-memo.log"
+bin/rails generate ruact:scaffold Ledger name:string notes:text published:boolean views:integer \
+  ratio:float price:decimal published_on:date published_at:datetime author:references \
+  post:references --per-page=2 >"$WORK/scaffold-ledger.log"
+for query in articles memos; do
+  grep -q "PER_PAGE = 3$" "app/queries/${query}_query.rb" || { echo "$query is not paged by three" >&2; exit 1; }
+done
+git status --porcelain --untracked-files=all >"$WORK/status.before-bad-per-page"
+# Rails' generators exit 0 on a generator error: the message and the files say.
+bin/rails generate ruact:scaffold Broken title:string --per-page=0 >"$WORK/scaffold-broken.log" 2>&1 || true
+grep -q -- "--per-page takes a positive whole number of rows" "$WORK/scaffold-broken.log" ||
+  { cat "$WORK/scaffold-broken.log" >&2; echo "--per-page=0 stopped without saying why" >&2; exit 1; }
+git status --porcelain --untracked-files=all | cmp -s - "$WORK/status.before-bad-per-page" ||
+  { echo "--per-page=0 wrote files before stopping" >&2; exit 1; }
+echo "--per-page=0 stopped the generator before it wrote anything"
+# Issue #116 — the steps the guide (Full CRUD with Scaffold, "Leave a large
+# column out of the list") gives to take body out of the list and the search,
+# applied to an unpaged scaffold and a paged one.
+bin/rails generate ruact:scaffold Brief title:string body:text >"$WORK/scaffold-brief.log"
+bin/rails generate ruact:scaffold Report title:string body:text --per-page=3 >"$WORK/scaffold-report.log"
+for model in Brief Report; do
+  ruby - "$model" <<'RUBY'
+model = ARGV[0]
+plural = model.downcase + "s"
+edit = lambda do |path, from, to|
+  text = File.read(path)
+  abort "#{path}: the guide's step does not apply (#{from.inspect})" unless text.sub!(from, to)
+  File.write(path, text)
+end
+# 1. The view's rows hash.
+edit.call("app/views/#{plural}/index.html.erb", %(, "body" => #{model.downcase}.body), "")
+# 2. The query's row and the columns the search matches.
+edit.call("app/queries/#{plural}_query.rb", /^ *body: record\.body\n/, "")
+edit.call("app/queries/#{plural}_query.rb", "%w[title body]", "%w[title]")
+# 3. The List: the row type, the Body header and its cell.
+list = "app/javascript/components/#{model}List.tsx"
+edit.call(list, "; body: string | null }", " }")
+edit.call(list, %r{^ *<th>\n *<button type="button" onClick=\{\(\) => toggleSort\("body"\)\}>\n *Body\n *</button>\n *</th>\n}, "")
+edit.call(list, %r{^ *<td>\{String\(row\.body \?\? ""\)\}</td>\n}, "")
+# 4. Not read from the database either.
+select = "select(#{model}.column_names - %w[body])"
+if File.read("app/queries/#{plural}_query.rb").include?("def self.page")
+  edit.call("app/queries/#{plural}_query.rb", "records = scope.reorder(", "records = scope.#{select}.reorder(")
+else
+  edit.call("app/controllers/#{plural}_controller.rb", "@#{plural} = #{model}.order(", "@#{plural} = #{model}.#{select}.order(")
+  edit.call("app/queries/#{plural}_query.rb", "    scope.order(", "    scope.#{select}.order(")
+end
+RUBY
+done
 # Validations, so the browser check can submit an invalid record (issue #110)
 # and correct one field of two (issue #114).
 for model in post note; do
@@ -433,11 +496,13 @@ echo "bin/rails test built the client and passed"
 step "the scaffolds' Minitest controller tests, unedited, in that run (issue #117)"
 for test in PostsControllerTest#test_should_get_index PostsControllerTest#test_should_create_post \
   PostsControllerTest#test_should_destroy_post EntriesControllerTest#test_should_get_index \
-  EntriesControllerTest#test_should_create_entry EntriesControllerTest#test_should_destroy_entry; do
+  EntriesControllerTest#test_should_create_entry EntriesControllerTest#test_should_destroy_entry \
+  LedgersControllerTest#test_should_get_index LedgersControllerTest#test_should_create_ledger \
+  LedgersControllerTest#test_should_destroy_ledger; do
   grep -q "^$test = .* = \.$" "$WORK/test-suite.log" || {
     cat "$WORK/test-suite.log" >&2
     echo "bin/rails test did not pass $test" >&2
     exit 1
   }
 done
-echo "the Post and Entry controller tests the scaffold wrote ran and passed"
+echo "the Post, Entry and Ledger controller tests the scaffold wrote ran and passed"

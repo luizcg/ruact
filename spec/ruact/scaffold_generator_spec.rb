@@ -2564,6 +2564,295 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
   end
 
   # ---------------------------------------------------------------------------
+  # Issue #116 — `--per-page=N` pages the index and the search, by primary key.
+  # Without it the scaffold writes what it wrote before. The generated query
+  # and the index expression run against strict SQLite; the browser check
+  # (spec/browser/clean_build) walks the pages of both list variants.
+  # ---------------------------------------------------------------------------
+  describe "the list and the search come in pages under --per-page (Issue #116)", :story_22_116 do
+    let(:five_posts) do
+      <<~RUBY
+        [["Beta", "one nota"], ["Alpha", "two nota"], ["Gamma", "three"], ["Alpha", "four nota"], ["Delta", "five nota"]]
+          .each { |title, body| Post.create!(title: title, body: body) }
+      RUBY
+    end
+
+    def list_for(args, options)
+      run_scaffold(args, options)
+      read("app/javascript/components/#{args.first}List.#{options[:javascript] ? 'jsx' : 'tsx'}")
+    end
+
+    describe "the option" do
+      %w[0 -1 2.5 abc 1e3].push("").each do |value|
+        it "stops before writing anything for --per-page=#{value.inspect}", :aggregate_failures do
+          expect { build(%w[Post title:string], ["--per-page=#{value}"]) }
+            .to raise_error(Thor::Error,
+                            /--per-page takes a positive whole number of rows.*got #{Regexp.escape(value.inspect)}/)
+          expect(Dir.children(app_root)).to eq(["config"])
+        end
+      end
+
+      it "names a bare --per-page as no number" do
+        expect { build(%w[Post title:string], ["--per-page"]) }
+          .to raise_error(Thor::Error, /got no number/)
+      end
+
+      it "takes a positive whole number, as a word or a value", :aggregate_failures do
+        expect(build(%w[Post title:string], ["--per-page=20"]).send(:per_page)).to eq(20)
+        expect(build(%w[Post title:string], ["--per-page", "7"]).send(:per_page)).to eq(7)
+        expect(build(%w[Post title:string], per_page: 3).send(:per_page)).to eq(3)
+        expect(build(%w[Post title:string], []).send(:per_page)).to be_nil
+      end
+    end
+
+    it "writes nothing of the pages without the option" do
+      run_scaffold(%w[Post title:string body:text])
+      written = Dir.glob(File.join(app_root, "**/*"), File::FNM_DOTMATCH).select { |f| File.file?(f) }
+      expect(written.map { |f| File.read(f) }.grep(/PER_PAGE|cursor|Cursor|reorder/)).to be_empty
+    end
+
+    [{}, { shadcn: true }].product([{}, { javascript: true }]).each do |design, language|
+      flags = (design.keys + language.keys).join(" and ")
+      context "with #{flags.empty? ? 'the defaults' : flags}" do
+        let(:options) { design.merge(language).merge(per_page: "3") }
+        let(:list) { list_for(%w[Post title:string body:text], options) }
+
+        it "pages the index through the query, with its next cursor", :aggregate_failures do
+          list
+          expect(read("app/controllers/posts_controller.rb"))
+            .to include("@posts, @next_cursor = PostsQuery.page(Post.all)")
+          expect(read("app/views/posts/index.html.erb"))
+            .to include("<PostList posts={rows} nextCursor={@next_cursor} />")
+          query = read("app/queries/posts_query.rb")
+          expect(query).to include("PER_PAGE = 3\n")
+          expect(query).to include("def search_posts(q:, cursor: nil)")
+          expect(query).to include("scope = scope.where(key.lt(cursor)) if cursor.present?")
+          expect(query).to include("records = scope.reorder(key.desc).limit(PER_PAGE + 1).to_a")
+          expect(query).to include("{ rows: records.map { |record| as_row(record) }, next_cursor: next_cursor }")
+        end
+
+        it "asks the query while searching or past the first page, the first page's cursor left out",
+           :aggregate_failures do
+          expect(list).to include("const asking = searching || cursor !== null;")
+          expect(list).to match(/useQuery(<PostPage>)?\(asking \? searchPosts : null, \{ q: q\.trim\(\), cursor/)
+          expect(list).to include("(asking ? searchPosts : null, { q: q.trim(), cursor: cursor ?? undefined });")
+          code = list.lines.grep_v(%r{\A\s*//}).join
+          expect(code.scan("useQuery").size).to eq(2) # the import and the one call
+        end
+
+        it "goes back to the first page when the term changes, spaces aside" do
+          expect(list).to include("if (e.target.value.trim() !== q.trim()) setCursors([null]);")
+        end
+
+        it "moves between pages from the render's own cursors, never while a page loads", :aggregate_failures do
+          expect(list).to include("disabled={cursors.length === 1 || pageLoading} " \
+                                  "onClick={() => setCursors(cursors.slice(0, -1))}")
+          expect(list).to include("disabled={nextCursor === null || pageLoading} " \
+                                  "onClick={() => setCursors([...cursors, nextCursor])}")
+          expect(list).to include("const pageLoading = asking && searchLoading;")
+        end
+
+        it "hides the page a failure left behind, and its next cursor, until a response replaces it",
+           :aggregate_failures do
+          expect(list).to include("const stalePage = failedPage !== null && failedPage.page === searchData;")
+          expect(list)
+            .to include("const source = asking ? (stalePage ? [] : searchData?.rows ?? initialRows) : initialRows;")
+          expect(list).to include(
+            "const nextCursor = asking ? (stalePage ? null : searchData?.next_cursor ?? null) : firstNextCursor;"
+          )
+          expect(list).to include("const searchFailed = asking && searchError != null;")
+          expect(list).to include('"Could not load the posts."')
+        end
+
+        it "says a page left empty is empty, and keeps the controls" do
+          expect(list).to include('morePages ? "No posts left on this page."')
+        end
+      end
+    end
+
+    it "types the page in the .tsx output", :aggregate_failures do
+      list = list_for(%w[Post title:string], per_page: "3")
+      expect(list).to include("type PostPage = { rows: PostRow[]; next_cursor: string | null };")
+      expect(list).to include("}: { posts?: PostRow[]; nextCursor?: string | null; emptyLabel?: string }) {")
+      expect(list).to include("useState<(string | null)[]>([null]);")
+      # FR100: the view passes `nextCursor`, which the contract must know.
+      expect(list).to include('props: { posts: "required", nextCursor: "optional" },')
+    end
+
+    it "pages a resource other than Post through its own query and accessor", :aggregate_failures do
+      list = list_for(%w[BlogPost title:string], per_page: "5", shadcn: true)
+      expect(read("app/controllers/blog_posts_controller.rb"))
+        .to include("@blog_posts, @next_cursor = BlogPostsQuery.page(BlogPost.all)")
+      expect(read("app/queries/blog_posts_query.rb")).to include("key = BlogPost.arel_table[BlogPost.primary_key]")
+      expect(read("app/views/blog_posts/index.html.erb"))
+        .to include("<BlogPostList blogPosts={rows} nextCursor={@next_cursor} />")
+      expect(list).to include("useQuery<BlogPostPage>(asking ? searchBlogPosts : null,")
+    end
+
+    # Runs the scaffold in a directory of its own and returns +path+ there.
+    def generated_alone(args, options, path, test_framework: :rspec)
+      Dir.mktmpdir("ruact_scaffold_spec") do |root|
+        FileUtils.mkdir_p(File.join(root, "config"))
+        File.write(File.join(root, "config/routes.rb"), "Rails.application.routes.draw do\nend\n")
+        gen = described_class.new(args, options, destination_root: root)
+        allow(gen).to receive(:host_test_framework).and_return(test_framework)
+        silently do
+          %i[create_controller add_resource_route create_queries add_query_route create_views create_components
+             create_smoke_spec create_controller_test].each { |task| gen.public_send(task) }
+        end
+        File.read(File.join(root, path))
+      end
+    end
+
+    it "writes the request spec and the Minitest controller test it writes without the option", :aggregate_failures do
+      args = %w[Post title:string author:references]
+      spec = "spec/requests/posts_spec.rb"
+      test = "test/controllers/posts_controller_test.rb"
+      expect(generated_alone(args, { per_page: "2" }, spec)).to eq(generated_alone(args, {}, spec))
+      expect(generated_alone(args, { per_page: "2" }, test, test_framework: :test_unit))
+        .to eq(generated_alone(args, {}, test, test_framework: :test_unit))
+    end
+
+    {
+      "type-tests/scaffold" => [%w[Post title:string body:text published:boolean views:integer published_at:datetime
+                                   author:references], { shadcn: true }],
+      "type-tests/scaffold/agnostic" => [%w[Post title:string body:text published:boolean views:integer
+                                            published_on:date published_at:datetime author:references], {}]
+    }.each do |dir, (args, options)|
+      it "PostList.tsx under --per-page=20 stays byte-identical to #{dir}/PaginatedPostList.tsx" do
+        fixture_path = "vendor/javascript/vite-plugin-ruact/#{dir}/PaginatedPostList.tsx"
+        fixture = File.read(File.expand_path("../../#{fixture_path}", __dir__))
+        expect(generated_alone(args, options.merge(per_page: "20"), "app/javascript/components/PostList.tsx"))
+          .to eq(fixture), "Generated PostList.tsx (--per-page=20) drifted from #{fixture_path}: regenerate it " \
+                           "and re-run `npm run typecheck`."
+      end
+    end
+
+    # Runs the generated query and the index expression in a separate Ruby
+    # process on strict in-memory SQLite (no Active Record state leaks into
+    # this suite) and returns what +body+ prints. +body+ sees `index` (the
+    # controller's expression), `query` (a query instance) and `walk(q)` (the
+    # ids of each page of a search for +q+, following the next cursors).
+    def run_paged(args, body, per_page: 2, **schema)
+      columns = schema.fetch(:columns, "t.string :title\n t.text :body")
+      model = schema.fetch(:model, "")
+      key = schema[:key]
+      run_scaffold(args, per_page: per_page.to_s)
+      name = args.first
+      plural = name.underscore.pluralize
+      controller = read("app/controllers/#{plural}_controller.rb")
+      index_expr = controller[/^\s*@#{plural}, @next_cursor = (.+)$/, 1]
+      raise "no paged index in the controller" unless index_expr
+
+      script = <<~RUBY
+        require "active_record"
+        require "json"
+        ActiveRecord::Base.establish_connection(adapter: "sqlite3", database: ":memory:", strict: true)
+        ActiveRecord::Base.connection.create_table(:#{plural}#{', id: false' if key}) do |t|
+          #{"t.primary_key #{key.inspect}" if key}
+          #{columns}
+        end
+        class #{name} < ActiveRecord::Base
+          #{"self.primary_key = #{key.inspect}" if key}
+          #{model}
+        end
+        class ApplicationQuery; end
+        load #{File.join(app_root, "app/queries/#{plural}_query.rb").inspect}
+        query = #{name.pluralize}Query.new
+        index = -> { #{index_expr} }
+        walk = lambda do |q|
+          pages = []
+          cursor = nil
+          loop do
+            page = query.#{"search_#{plural}"}(q: q, **(cursor ? { cursor: cursor } : {}))
+            raise "a page of \#{page[:rows].size} rows" if page[:rows].size > #{per_page}
+            pages << page[:rows].map { |row| row[:id] }
+            break unless (cursor = page[:next_cursor])
+            raise "a cursor that is not a string: \#{cursor.inspect}" unless cursor.is_a?(String)
+          end
+          pages
+        end
+        #{body}
+      RUBY
+      out, err, status = Open3.capture3(RbConfig.ruby, stdin_data: script)
+      raise "the paging script failed: #{err}" unless status.success?
+
+      JSON.parse(out)
+    end
+
+    it "cuts the index and each search into pages of at most N rows, highest primary key first" do
+      result = run_paged(%w[Post title:string body:text], <<~RUBY)
+        #{five_posts}
+        records, cursor = index.call
+        print JSON.generate(index: records.map(&:id), cursor: cursor, blank: walk.call(""), term: walk.call("nota"),
+                            none: walk.call("nothing"))
+      RUBY
+      expect(result).to eq("index" => [5, 4], "cursor" => "4", "blank" => [[5, 4], [3, 2], [1]],
+                           "term" => [[5, 4], [2, 1]], "none" => [[]])
+    end
+
+    it "answers one page, without a next cursor, when the records fill it exactly" do
+      result = run_paged(%w[Post title:string body:text], <<~RUBY, per_page: 5)
+        #{five_posts}
+        records, cursor = index.call
+        print JSON.generate(index: records.map(&:id), cursor: cursor, blank: walk.call(""))
+      RUBY
+      expect(result).to eq("index" => [5, 4, 3, 2, 1], "cursor" => nil, "blank" => [[5, 4, 3, 2, 1]])
+    end
+
+    it "orders the pages by the primary key alone, a default scope's order left out" do
+      result = run_paged(%w[Post title:string body:text], <<~RUBY, model: "default_scope { order(title: :asc) }")
+        #{five_posts}
+        print JSON.generate(index: index.call.first.map(&:id), blank: walk.call(""), term: walk.call("nota"))
+      RUBY
+      expect(result).to eq("index" => [5, 4], "blank" => [[5, 4], [3, 2], [1]], "term" => [[5, 4], [2, 1]])
+    end
+
+    it "keeps every other record reachable once after a deletion on a later page" do
+      result = run_paged(%w[Post title:string body:text], <<~RUBY)
+        #{five_posts}
+        second = query.search_posts(q: "", cursor: "4") # page 2: [3, 2]
+        Post.destroy(3)
+        after_it = query.search_posts(q: "", cursor: second[:next_cursor])
+        again = query.search_posts(q: "", cursor: "4")
+        print JSON.generate(second: second[:rows].map { |r| r[:id] }, after_it: after_it[:rows].map { |r| r[:id] },
+                            again: again[:rows].map { |r| r[:id] }, walk: walk.call(""))
+      RUBY
+      expect(result).to eq("second" => [3, 2], "after_it" => [1], "again" => [2, 1], "walk" => [[5, 4], [2, 1]])
+    end
+
+    it "pages by a primary key that is not named id (primary_key_prefix_type and a quoted name)", :aggregate_failures do
+      [{ key: "post_id" }, { key: "código" }].each do |opts|
+        result = run_paged(%w[Post title:string body:text], <<~RUBY, **opts)
+          #{five_posts}
+          print JSON.generate(key: Post.primary_key, blank: walk.call(""), term: walk.call("nota"))
+        RUBY
+        expect(result).to eq("key" => opts[:key], "blank" => [[5, 4], [3, 2], [1]], "term" => [[5, 4], [2, 1]])
+      end
+    end
+
+    it "pages a model without text columns: a term matches nothing, a blank box pages every record" do
+      result = run_paged(%w[Tag count:integer], <<~RUBY, columns: "t.integer :count")
+        3.times { |n| Tag.create!(count: n) }
+        print JSON.generate(index: index.call.first.map(&:id), blank: walk.call(""), term: query.search_tags(q: "1"))
+      RUBY
+      expect(result)
+        .to eq("index" => [3, 2], "blank" => [[3, 2], [1]], "term" => { "rows" => [], "next_cursor" => nil })
+    end
+
+    it "serializes a references column in each paged row" do
+      columns = "t.string :title\n t.integer :author_id"
+      result = run_paged(%w[Entry title:string author:references], <<~RUBY, columns: columns)
+        3.times { |n| Entry.create!(title: "Entry \#{n}", author_id: 40 + n) }
+        print JSON.generate(query.search_entries(q: ""))
+      RUBY
+      expect(result).to eq("rows" => [{ "id" => 3, "title" => "Entry 2", "author_id" => 42 },
+                                      { "id" => 2, "title" => "Entry 1", "author_id" => 41 }],
+                           "next_cursor" => "2")
+    end
+  end
+
+  # ---------------------------------------------------------------------------
   # Issue #110 — the CHANGELOG's upgrade path re-runs the scaffold with
   # `--skip --skip-collision-check` after deleting the form. `--skip` keeps a
   # controller and a request spec that were there before the run; a first run
