@@ -19,7 +19,9 @@
 #      and the development-only function absent from its output
 #   5. the production server, with no Vite dev server running and no
 #      SECRET_KEY_BASE_DUMMY, and the scaffold's form submitted in Chromium
-#      (e2e/scaffold_form.spec.mjs)
+#      (e2e/scaffold_form.spec.mjs); issue #110 — both form variants (Post's
+#      default one, and a `--shadcn` Note on local stand-ins for the shadcn/ui
+#      primitives) through failed, rejected and invalid saves
 #   6. the post, read back from the production database
 #   7. issue #108 — the Getting Started Home page (added after the scaffold)
 #      and the controller test Rails generates for it, from a clean checkout
@@ -181,6 +183,63 @@ bin/rails generate model Author name:string >"$WORK/author.log"
 bin/rails generate ruact:scaffold Entry name:string notes:text published:boolean views:integer \
   ratio:float price:decimal published_on:date published_at:datetime author:references \
   post:references >"$WORK/scaffold-entry.log"
+# Issue #110 — the shadcn form too, on local stand-ins for the shadcn/ui
+# primitives the scaffold imports (plain elements: the form's own code is what
+# the browser check exercises). They are in place before the scaffold, so its
+# pre-flight finds a complete setup.
+mkdir -p app/javascript/components/ui
+echo '{}' >components.json
+cat >app/javascript/components/ui/button.tsx <<'TSX'
+export function Button({ asChild, variant, size, children, ...props }) {
+  return asChild ? children : <button {...props}>{children}</button>
+}
+TSX
+cat >app/javascript/components/ui/label.tsx <<'TSX'
+export function Label(props) { return <label {...props} /> }
+TSX
+cat >app/javascript/components/ui/input.tsx <<'TSX'
+export function Input(props) { return <input {...props} /> }
+TSX
+cat >app/javascript/components/ui/textarea.tsx <<'TSX'
+export function Textarea(props) { return <textarea {...props} /> }
+TSX
+cat >app/javascript/components/ui/badge.tsx <<'TSX'
+export function Badge({ variant, ...props }) { return <span {...props} /> }
+TSX
+cat >app/javascript/components/ui/table.tsx <<'TSX'
+export function Table(props) { return <table {...props} /> }
+export function TableHeader(props) { return <thead {...props} /> }
+export function TableBody(props) { return <tbody {...props} /> }
+export function TableRow(props) { return <tr {...props} /> }
+export function TableHead(props) { return <th {...props} /> }
+export function TableCell(props) { return <td {...props} /> }
+TSX
+cat >app/javascript/components/ui/dropdown-menu.tsx <<'TSX'
+export function DropdownMenu({ children }) { return <span>{children}</span> }
+export function DropdownMenuTrigger({ asChild, children }) { return asChild ? children : <button>{children}</button> }
+export function DropdownMenuContent({ align, children }) { return <span>{children}</span> }
+export function DropdownMenuItem({ asChild, onSelect, children, ...props }) {
+  return asChild ? children : <button type="button" onClick={(e) => onSelect?.(e)} {...props}>{children}</button>
+}
+TSX
+cat >app/javascript/components/ui/alert-dialog.tsx <<'TSX'
+export function AlertDialog({ open, children }) { return open ? <div role="alertdialog">{children}</div> : null }
+export function AlertDialogContent({ children }) { return <div>{children}</div> }
+export function AlertDialogHeader({ children }) { return <div>{children}</div> }
+export function AlertDialogFooter({ children }) { return <div>{children}</div> }
+export function AlertDialogTitle({ children }) { return <h2>{children}</h2> }
+export function AlertDialogDescription({ children }) { return <p>{children}</p> }
+export function AlertDialogCancel(props) { return <button type="button" {...props} /> }
+export function AlertDialogAction(props) { return <button type="button" {...props} /> }
+TSX
+bin/rails generate ruact:scaffold Note title:string body:text --shadcn >"$WORK/scaffold-note.log"
+grep -q 'from "@/components/ui/button"' app/javascript/components/NoteForm.tsx ||
+  { echo "the --shadcn scaffold wrote no shadcn form" >&2; exit 1; }
+# A validation, so the browser check can submit an invalid record (issue #110).
+for model in post note; do
+  ruby -i -pe '$_ += "  validates :title, presence: true\n" if $_.start_with?("class ")' "app/models/$model.rb"
+  grep -q "validates :title" "app/models/$model.rb" || { echo "no validation added to $model" >&2; exit 1; }
+done
 bin/rails db:migrate >"$WORK/migrate.log"
 
 step "the Getting Started Home page, with the controller test Rails generates (issue #108)"

@@ -2112,4 +2112,71 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
       end
     end
   end
+
+  # ---------------------------------------------------------------------------
+  # Issue #110 — a request that fails gives the form back. The call rejects (no
+  # response, a non-2xx, an unreadable 2xx); the form re-enables, keeps the
+  # draft, logs the raw error and says whether the record may already be saved.
+  # The browser check (spec/browser/clean_build) drives both variants.
+  # ---------------------------------------------------------------------------
+  describe "a failed save gives the form back (Issue #110)", :story_22_110 do
+    def form_for(args, options)
+      run_scaffold(args, options)
+      read("app/javascript/components/#{args.first}Form.#{options[:javascript] ? 'jsx' : 'tsx'}")
+    end
+
+    def handler(form)
+      form[/async function handleSubmit.*?\n  }\n/m]
+    end
+
+    [{}, { shadcn: true }].product([{}, { javascript: true }]).each do |design, language|
+      flags = (design.keys + language.keys).join(" and ")
+      context "with #{flags.empty? ? 'the defaults' : flags}" do
+        let(:form) { form_for(%w[Post title:string body:text], design.merge(language)) }
+
+        it "re-enables the form whatever the call does, and clears the last message first", :aggregate_failures do
+          body = handler(form)
+          expect(body).to match(/setFailure\(null\);.*try \{.*await createPost.*\} catch \(error\) \{/m)
+          expect(body).to match(/\} finally \{\n\s*setSaving\(false\);\n\s*\}/)
+          expect(body.scan("setSaving(false)").size).to eq(1)
+        end
+
+        it "keeps the draft and does not send the request again on its own", :aggregate_failures do
+          failed = handler(form)[/catch \(error\) \{.*?\}/m]
+          expect(failed).to include("console.error(error);")
+          expect(failed).to include("setFailure(saveFailure(error, initial != null));")
+          expect(failed).not_to match(/set(Title|Body)\(/)
+          expect(form).not_to include("setTimeout")
+          expect(form.scan("await createPost(").size).to eq(1)
+        end
+
+        it "tells an unknown outcome (no status, 408, 5xx) from a rejected request", :aggregate_failures do
+          expect(form).to include("if (status !== null && status !== 408 && status < 500) {")
+          expect(form).to include("The server rejected the request (status ${status}).")
+          expect(form).to include('"The server did not confirm the save"')
+          expect(form).to include('const what = editing ? "your changes" : "the post";')
+        end
+
+        it "shows the message as an alert, linking a create to the index", :aggregate_failures do
+          expect(form).to include('<p role="alert"')
+          expect(form).to include("{failure.mayBeSaved && initial == null && (")
+          expect(form).to match(%r{<a href="/posts"[^>]*>list of posts</a> before you submit again})
+        end
+
+        it "types the failure only in TypeScript" do
+          if language[:javascript]
+            expect(form).not_to match(/SaveFailure|: unknown|as \{ status/)
+          else
+            expect(form).to include("type SaveFailure = { message: string; mayBeSaved: boolean };")
+          end
+        end
+      end
+    end
+
+    it "names a multi-word resource and its index in the message", :aggregate_failures do
+      form = form_for(%w[BlogPost title:string], {})
+      expect(form).to include('"the blog post"')
+      expect(form).to include('<a href="/blog_posts">list of blog posts</a>')
+    end
+  end
 end

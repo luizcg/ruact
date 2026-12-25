@@ -15,8 +15,9 @@
 // SERVER-SIDE via `redirect_to` (the `$redirect` the runtime follows) — there is
 // no client URL building here. On a validation failure the SAME response carries
 // the FR98 attribute-keyed `errors` map, surfaced inline per field (the client
-// stays on the form). (The richer shadcn controls are the opt-in `--shadcn` path
-// — Story 14.5.)
+// stays on the form). A request that fails gives the form back with the draft
+// and a message saying whether the record may already be saved. (The richer
+// shadcn controls are the opt-in `--shadcn` path — Story 14.5.)
 //
 // Client-side validation is intentionally NOT here — it is server-only with a
 // full round-trip. The controlled `useState` keeps this dependency-free.
@@ -26,6 +27,8 @@ import { create<%= class_name %>, update<%= class_name %> } from "@/.ruact/serve
 
 type <%= class_name %>Row = { <%= ts_row_fields %> };
 
+type SaveFailure = { message: string; mayBeSaved: boolean };
+
 // FR100 — opt-in call-site contract: `initial` is OPTIONAL (`new` omits it,
 // `edit` passes the serialized record); each `references` field adds an
 // optional `<name>Options` prop the new/edit views pass. A typo'd prop name
@@ -34,6 +37,24 @@ export const __ruactContract = {
   props: <%= form_contract_props %>,
 };
 <% end -%>
+
+// A save that fails rejects: with the response's `status` when the server
+// answered with an error, without one when no response came back or a
+// successful one could not be read. Without a status, or with a 408 or a 5xx,
+// the server may have saved the record before the failure; any other status
+// means it refused the request.
+function saveFailure(error<% if typescript? %>: unknown<% end %>, editing<% if typescript? %>: boolean<% end %>)<% if typescript? %>: SaveFailure<% end %> {
+  const status =
+    error != null && typeof error === "object" && typeof (error<% if typescript? %> as { status?: unknown }<% end %>).status === "number"
+      ? (error<% if typescript? %> as { status: number }<% end %>).status
+      : null;
+  if (status !== null && status !== 408 && status < 500) {
+    return { message: `The server rejected the request (status ${status}).`, mayBeSaved: false };
+  }
+  const cause = status === null ? "The server did not confirm the save" : `The server answered ${status}`;
+  const what = editing ? "your changes" : "the <%= human_name.downcase %>";
+  return { message: `${cause}: ${what} may already be saved.`, mayBeSaved: true };
+}
 
 export function <%= class_name %>Form({ <%= form_props_params.join(", ") %> }<% if typescript? %>: <%= form_props_type %><% end %>) {
 <% scaffold_attributes.each do |attr| -%>
@@ -48,11 +69,14 @@ export function <%= class_name %>Form({ <%= form_props_params.join(", ") %> }<% 
   // FR98 — keyed { [attr]: string[] }; `{}` means "no errors" (always present).
   const [errors, setErrors] = useState<% if typescript? %><Record<string, string[]>><% end %>({});
   const [saving, setSaving] = useState(false);
+  // A request that failed: what the form says about it (null: none).
+  const [failure, setFailure] = useState<% if typescript? %><SaveFailure | null><% end %>(null);
 
   async function handleSubmit(event<% if typescript? %>: FormEvent<% end %>) {
     event.preventDefault();
     setSaving(true);
     setErrors({});
+    setFailure(null);
 
     const payload = {
 <% scaffold_attributes.each do |attr| -%>
@@ -61,15 +85,21 @@ export function <%= class_name %>Form({ <%= form_props_params.join(", ") %> }<% 
     };
 
     // On success the server returns a `$redirect` and the runtime navigates
-    // away (the code below does not run); on a validation failure we get the
-    // keyed `errors` map back instead.
-    const result = (initial != null
-      ? await update<%= class_name %>({ id: initial.id, ...payload })
-      : await create<%= class_name %>(payload))<% if typescript? %> as { errors?: Record<string, string[]> } | null<% end %>;
-
-    setSaving(false);
-    if (result && result.errors) {
-      setErrors(result.errors);
+    // away; on a validation failure we get the keyed `errors` map back instead.
+    // A request that fails rejects: the form keeps the draft, says what
+    // happened, and waits for the user to submit again.
+    try {
+      const result = (initial != null
+        ? await update<%= class_name %>({ id: initial.id, ...payload })
+        : await create<%= class_name %>(payload))<% if typescript? %> as { errors?: Record<string, string[]> } | null<% end %>;
+      if (result && result.errors) {
+        setErrors(result.errors);
+      }
+    } catch (error) {
+      console.error(error);
+      setFailure(saveFailure(error, initial != null));
+    } finally {
+      setSaving(false);
     }
   }
 
@@ -161,6 +191,17 @@ export function <%= class_name %>Form({ <%= form_props_params.join(", ") %> }<% 
       </p>
 <% end -%>
 <% end -%>
+
+      {failure != null && (
+        <p role="alert">
+          {failure.message}
+          {failure.mayBeSaved && initial == null && (
+            <span>
+              {" "}Check the <a href="/<%= plural_name %>">list of <%= human_name.pluralize.downcase %></a> before you submit again, or it may be saved twice.
+            </span>
+          )}
+        </p>
+      )}
 
       <p>
         <button type="submit" disabled={saving}>

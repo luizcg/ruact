@@ -10,8 +10,9 @@
 // SERVER-SIDE via `redirect_to` (the `$redirect` the runtime follows) — there is
 // no client URL building here. On a validation failure the SAME response carries
 // the FR98 attribute-keyed `errors` map, surfaced inline per field (the client
-// stays on the form). (The richer shadcn controls are the opt-in `--shadcn` path
-// — Story 14.5.)
+// stays on the form). A request that fails gives the form back with the draft
+// and a message saying whether the record may already be saved. (The richer
+// shadcn controls are the opt-in `--shadcn` path — Story 14.5.)
 //
 // Client-side validation is intentionally NOT here — it is server-only with a
 // full round-trip. The controlled `useState` keeps this dependency-free.
@@ -20,6 +21,8 @@ import { createPost, updatePost } from "@/.ruact/server-functions";
 
 type PostRow = { id: number; title: string | null; body: string | null; published: boolean | null; views: number | null; published_on: string | null; published_at: string | null; author_id: number | null };
 
+type SaveFailure = { message: string; mayBeSaved: boolean };
+
 // FR100 — opt-in call-site contract: `initial` is OPTIONAL (`new` omits it,
 // `edit` passes the serialized record); each `references` field adds an
 // optional `<name>Options` prop the new/edit views pass. A typo'd prop name
@@ -27,6 +30,24 @@ type PostRow = { id: number; title: string | null; body: string | null; publishe
 export const __ruactContract = {
   props: { initial: "optional", authorOptions: "optional" },
 };
+
+// A save that fails rejects: with the response's `status` when the server
+// answered with an error, without one when no response came back or a
+// successful one could not be read. Without a status, or with a 408 or a 5xx,
+// the server may have saved the record before the failure; any other status
+// means it refused the request.
+function saveFailure(error: unknown, editing: boolean): SaveFailure {
+  const status =
+    error != null && typeof error === "object" && typeof (error as { status?: unknown }).status === "number"
+      ? (error as { status: number }).status
+      : null;
+  if (status !== null && status !== 408 && status < 500) {
+    return { message: `The server rejected the request (status ${status}).`, mayBeSaved: false };
+  }
+  const cause = status === null ? "The server did not confirm the save" : `The server answered ${status}`;
+  const what = editing ? "your changes" : "the post";
+  return { message: `${cause}: ${what} may already be saved.`, mayBeSaved: true };
+}
 
 export function PostForm({ initial = null, authorOptions = [] }: { initial?: PostRow | null; authorOptions?: { id: number; label: string }[] }) {
   // String-valued state: native controls bind `string` (numbers + refs arrive on
@@ -51,11 +72,14 @@ export function PostForm({ initial = null, authorOptions = [] }: { initial?: Pos
   // FR98 — keyed { [attr]: string[] }; `{}` means "no errors" (always present).
   const [errors, setErrors] = useState<Record<string, string[]>>({});
   const [saving, setSaving] = useState(false);
+  // A request that failed: what the form says about it (null: none).
+  const [failure, setFailure] = useState<SaveFailure | null>(null);
 
   async function handleSubmit(event: FormEvent) {
     event.preventDefault();
     setSaving(true);
     setErrors({});
+    setFailure(null);
 
     const payload = {
       title: title,
@@ -68,15 +92,21 @@ export function PostForm({ initial = null, authorOptions = [] }: { initial?: Pos
     };
 
     // On success the server returns a `$redirect` and the runtime navigates
-    // away (the code below does not run); on a validation failure we get the
-    // keyed `errors` map back instead.
-    const result = (initial != null
-      ? await updatePost({ id: initial.id, ...payload })
-      : await createPost(payload)) as { errors?: Record<string, string[]> } | null;
-
-    setSaving(false);
-    if (result && result.errors) {
-      setErrors(result.errors);
+    // away; on a validation failure we get the keyed `errors` map back instead.
+    // A request that fails rejects: the form keeps the draft, says what
+    // happened, and waits for the user to submit again.
+    try {
+      const result = (initial != null
+        ? await updatePost({ id: initial.id, ...payload })
+        : await createPost(payload)) as { errors?: Record<string, string[]> } | null;
+      if (result && result.errors) {
+        setErrors(result.errors);
+      }
+    } catch (error) {
+      console.error(error);
+      setFailure(saveFailure(error, initial != null));
+    } finally {
+      setSaving(false);
     }
   }
 
@@ -203,6 +233,17 @@ export function PostForm({ initial = null, authorOptions = [] }: { initial?: Pos
           <span key={i}>{message}</span>
         ))}
       </p>
+
+      {failure != null && (
+        <p role="alert">
+          {failure.message}
+          {failure.mayBeSaved && initial == null && (
+            <span>
+              {" "}Check the <a href="/posts">list of posts</a> before you submit again, or it may be saved twice.
+            </span>
+          )}
+        </p>
+      )}
 
       <p>
         <button type="submit" disabled={saving}>
