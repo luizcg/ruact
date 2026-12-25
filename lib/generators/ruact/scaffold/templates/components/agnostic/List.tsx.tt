@@ -8,6 +8,18 @@
 // <%= class_name %> list — a DESIGN-SYSTEM-AGNOSTIC table (Story 14.4 / FR103). The
 // default scaffold ships plain, native HTML elements styled by the browser /
 // Rails-default CSS — NO shadcn/ui, NO Tailwind, NO table-engine dependency. The
+<% if paginated? -%>
+// first page arrives as SERVER-RENDERED props (`<%= js_collection_prop %>`, and `nextCursor` for the
+// page after it); there is no client query for the initial render. A query only
+// enters when the *client* drives the read: the search box and the Previous /
+// Next buttons call useQuery(<%= js_search_alias %>, { q, cursor }), which answers one page of
+// rows and the cursor of the next (a blank box on the first page sends no
+// request). Per-row delete drives a controlled <%= class_name %>DeleteDialog (DELETE
+// /<%= plural_name %>/:id via the destroy<%= class_name %> action); on `{ ok: true }` the row is
+// removed from the displayed rows IN PLACE (no reload, no URL built). Column
+// sorting is CLIENT-ONLY: it orders the rows of the page shown. (The richer
+// shadcn DataTable styling is the opt-in `--shadcn` path — Story 14.5.)
+<% else -%>
 // collection arrives as a SERVER-RENDERED prop (`<%= js_collection_prop %>`); there is no client query
 // for the initial render. A query only enters when the *client* drives the read:
 // the search box calls useQuery(<%= js_search_alias %>, { q }) and swaps in filtered rows as
@@ -18,18 +30,32 @@
 // sorting is CLIENT-ONLY — the dataset is the index payload; server-side
 // sort/pagination is Phase-3 territory. (The richer shadcn DataTable styling is
 // the opt-in `--shadcn` path — Story 14.5.)
+<% end -%>
 import { useState } from "react";
 import { <%= js_search_alias %>, destroy<%= class_name %>, useQuery } from "@/.ruact/server-functions";
 import { <%= class_name %>DeleteDialog } from "./<%= class_name %>DeleteDialog";
 <% if typescript? -%>
 
 type <%= class_name %>Row = { <%= ts_row_fields %> };
+<% if paginated? -%>
 
+// One page of <%= query_class_name %>#<%= query_search_method %>: its rows, and the cursor of the
+// next page (null on the last).
+type <%= class_name %>Page = { rows: <%= class_name %>Row[]; next_cursor: string | null };
+<% end -%>
+
+<% if paginated? -%>
+// FR100 — opt-in call-site contract: `<%= js_collection_prop %>` is required, `nextCursor` optional.
+// The index view passes `<<%= class_name %>List <%= js_collection_prop %>={rows} nextCursor={@next_cursor} />`
+// (satisfied); a call site that omits `<%= js_collection_prop %>` fails at preprocess time, not as a
+// silent `undefined` in the browser.
+<% else -%>
 // FR100 — opt-in call-site contract: `<%= js_collection_prop %>` is required. The index view passes
 // `<<%= class_name %>List <%= js_collection_prop %>={rows} />` (satisfied); a call site that omits it
 // fails at preprocess time, not as a silent `undefined` in the browser.
+<% end -%>
 export const __ruactContract = {
-  props: { <%= js_collection_prop %>: "required" },
+  props: { <%= js_collection_prop %>: "required"<% if paginated? %>, nextCursor: "optional"<% end %> },
 };
 <% end -%>
 
@@ -148,10 +174,23 @@ function RowActions({ record, onDeleted }<% if typescript? %>: {
 
 export function <%= class_name %>List({
   <%= js_collection_prop %>: initialRows = [],
+<% if paginated? -%>
+  nextCursor: firstNextCursor = null,
+<% end -%>
   emptyLabel = "No <%= plural_name %> yet — create one.",
-}<% if typescript? %>: { <%= js_collection_prop %>?: <%= class_name %>Row[]; emptyLabel?: string }<% end %>) {
+}<% if typescript? %>: { <%= js_collection_prop %>?: <%= class_name %>Row[];<% if paginated? %> nextCursor?: string | null;<% end %> emptyLabel?: string }<% end %>) {
   const [q, setQ] = useState("");
   const searching = q.trim().length > 0;
+<% if paginated? -%>
+
+  // Pages, cut by primary key: the cursor of each page from the first to the
+  // one shown, `null` for the first. Next adds the shown page's next cursor and
+  // Previous drops the last one, each from this render's list, so a second
+  // click before the next render sets the same pages. A new term goes back to
+  // the first page, and so does a reload: the pages live in this state only.
+  const [cursors, setCursors] = useState<% if typescript? %><(string | null)[]><% end %>([null]);
+  const cursor = cursors[cursors.length - 1];
+<% end -%>
 
   // Ids deleted IN PLACE — a single tombstone list (not a second row cache)
   // applied to whichever source is displayed, so a delete removes the row
@@ -165,6 +204,41 @@ export function <%= class_name %>List({
   // order (the sort is stable).
   const [sort, setSort] = useState<% if typescript? %><{ key: string; dir: "asc" | "desc" } | null><% end %>(null);
 
+<% if paginated? -%>
+  // Client-driven read (AC5) — while searching, and on a page after the first.
+  // On the first page a blank box (or one of spaces) passes `null`, which
+  // pauses useQuery: no request, no data, and the server-rendered rows are
+  // shown. The first page's `null` cursor is left out of the request.
+  const asking = searching || cursor !== null;
+  const {
+    data: searchData,
+    loading: searchLoading,
+    error: searchError,
+    refetch: retrySearch,
+  } = useQuery<% if typescript? %><<%= class_name %>Page><% end %>(asking ? <%= js_search_alias %> : null, { q: q.trim(), cursor: cursor ?? undefined });
+
+  // A failed request keeps the last page that arrived, and that page belongs
+  // to an earlier term or page. Remember it when the failure lands and show
+  // none of its rows: not beside the error, and not while a retry, another
+  // page or the next term is in flight. Only a response replaces it. The first
+  // page with a blank box forgets the failure.
+  const [failedPage, setFailedPage] = useState<% if typescript? %><{ page: <%= class_name %>Page | undefined } | null><% end %>(null);
+  if (asking && searchError != null && (failedPage === null || failedPage.page !== searchData)) {
+    setFailedPage({ page: searchData });
+  } else if (!asking && failedPage !== null) {
+    setFailedPage(null);
+  }
+  const searchFailed = asking && searchError != null;
+  const stalePage = failedPage !== null && failedPage.page === searchData;
+  const pageLoading = asking && searchLoading;
+
+  // Until the first response arrives there are no results yet: the
+  // server-rendered rows stay, with "Searching…" or "Loading…". The next
+  // cursor is the shown page's own: none while its rows are hidden.
+  const source = asking ? (stalePage ? [] : searchData?.rows ?? initialRows) : initialRows;
+  const nextCursor = asking ? (stalePage ? null : searchData?.next_cursor ?? null) : firstNextCursor;
+  const morePages = cursors.length > 1 || nextCursor !== null;
+<% else -%>
   // Client-driven read (AC5) — only while searching. A blank box (or one of
   // spaces) passes `null`, which pauses useQuery: no request, no data, and the
   // server-rendered rows are shown.
@@ -191,6 +265,7 @@ export function <%= class_name %>List({
   // Until a search's first response arrives there are no results yet: the
   // server-rendered rows stay, with "Searching…".
   const source = searching ? (staleRows ? [] : searchData ?? initialRows) : initialRows;
+<% end -%>
   const rows = removedIds.length === 0 ? source : source.filter((row) => !removedIds.includes(row.id));
   // Always sort a COPY — never mutate the prop/source array.
   const sortedRows = sort ? [...rows].sort((a, b) => compareRows(a, b, sort)) : rows;
@@ -215,6 +290,33 @@ export function <%= class_name %>List({
         <a href="/<%= plural_name %>/new">+ New <%= human_name.downcase %></a>
       </p>
 
+<% if paginated? -%>
+      <input
+        type="search"
+        value={q}
+        onChange={(e) => {
+          setQ(e.target.value);
+          // A new term (spaces aside) starts again from its first page.
+          if (e.target.value.trim() !== q.trim()) setCursors([null]);
+        }}
+        placeholder="Search <%= plural_name %>…"
+      />
+
+      {pageLoading && <p>{searching ? "Searching…" : "Loading…"}</p>}
+      {searchFailed && (
+        <div>
+          <p role="alert">
+            {searching ? `Could not load the <%= plural_name %> matching “${q.trim()}”.` : "Could not load the <%= plural_name %>."}
+          </p>
+          <button type="button" onClick={retrySearch}>
+            Retry
+          </button>
+        </div>
+      )}
+      {!pageLoading && !searchFailed && rows.length === 0 && (
+        <p>{morePages ? "No <%= plural_name %> left on this page." : searching ? `No <%= plural_name %> match “${q.trim()}”.` : emptyLabel}</p>
+      )}
+<% else -%>
       <input
         type="search"
         value={q}
@@ -235,6 +337,7 @@ export function <%= class_name %>List({
       {searching && !searchLoading && !searchFailed && rows.length === 0 && (
         <p>No <%= plural_name %> match “{q.trim()}”.</p>
       )}
+<% end -%>
 
       {sortedRows.length > 0 && (
         <table>
@@ -279,6 +382,20 @@ export function <%= class_name %>List({
           </tbody>
         </table>
       )}
+<% if paginated? -%>
+
+      {morePages && (
+        <nav aria-label="Pages">
+          <button type="button" disabled={cursors.length === 1 || pageLoading} onClick={() => setCursors(cursors.slice(0, -1))}>
+            Previous
+          </button>
+          {" "}
+          <button type="button" disabled={nextCursor === null || pageLoading} onClick={() => setCursors([...cursors, nextCursor])}>
+            Next
+          </button>
+        </nav>
+      )}
+<% end -%>
     </section>
   );
 }

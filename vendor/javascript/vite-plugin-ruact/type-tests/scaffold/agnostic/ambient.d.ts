@@ -56,7 +56,9 @@ declare module "@/.ruact/server-functions" {
   // The codegen exports `searchPosts` from `PostsQuery#search_posts(q:)`,
   // typed from the declared `(q:)` kwarg (Story 13.4). The scaffold names the
   // query after the resource: query names share one namespace.
-  export const searchPosts: (params: { q: Wire }) => Promise<unknown>;
+  // Issue #116 — under `--per-page` (PaginatedPostList.tsx) the method also
+  // takes an optional `cursor:` keyword, which the codegen types as optional.
+  export const searchPosts: (params: { q: Wire; cursor?: Wire }) => Promise<unknown>;
 
   // Action accessors the generated Form imports. Actions are NOT typed by FR99
   // (only queries are — Story 13.4 decision A), so the accessors take a loose
