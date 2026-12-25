@@ -348,7 +348,7 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
       expect(list).to include("useQuery<PostRow[]>(searchPosts, { q: q.trim() })")
       # while q is non-blank → query results; otherwise the server-rendered posts
       # (Story 10.4 applies a removed-ids tombstone so a delete drops a row in place).
-      expect(list).to include("const source = searching ? searchData ?? [] : initialRows;")
+      expect(list).to include("const source = searching ? (staleRows ? [] : searchData ?? []) : initialRows;")
     end
 
     it "names the search accessor and the collection prop after a multi-word model", :aggregate_failures do
@@ -483,7 +483,7 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
 
         expect(list).to include("  #{prop}: initialRows = [],")
         expect(list).not_to match(/^\s*#{prop} = \[\],/)
-        expect(list).to include("searchData ?? [] : initialRows;")
+        expect(list).to include("searchData ?? []) : initialRows;")
       end
     end
   end
@@ -896,7 +896,7 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
       expect(list).to include("const [removedIds, setRemovedIds] = useState<number[]>([]);")
       expect(list).to include("setRemovedIds((current) => (current.includes(id) ? current : [...current, id]));")
       # the tombstone filters WHICHEVER source is shown — search results included
-      expect(list).to include("const source = searching ? searchData ?? [] : initialRows;")
+      expect(list).to include("const source = searching ? (staleRows ? [] : searchData ?? []) : initialRows;")
       expect(list).to include("source.filter((row) => !removedIds.includes(row.id))")
     end
 
@@ -2357,6 +2357,68 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
           end
         end
       end
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Issue #111 — a failed search says so. The list reads `error` and `refetch`
+  # from useQuery: an alert with a Retry button and no rows when a search fails,
+  # none of the rows that failure left behind while a retry or the next term is
+  # in flight, and "No … match" only after a search that succeeded. The browser
+  # check (spec/browser/clean_build) drives both variants.
+  # ---------------------------------------------------------------------------
+  describe "a failed search says so instead of showing old rows (Issue #111)", :story_22_111 do
+    def list_for(args, options)
+      run_scaffold(args, options)
+      read("app/javascript/components/#{args.first}List.#{options[:javascript] ? 'jsx' : 'tsx'}")
+    end
+
+    [{}, { shadcn: true }].product([{}, { javascript: true }]).each do |design, language|
+      flags = (design.keys + language.keys).join(" and ")
+      context "with #{flags.empty? ? 'the defaults' : flags}" do
+        let(:list) { list_for(%w[Post title:string body:text], design.merge(language)) }
+
+        it "reads the error and the retry from useQuery", :aggregate_failures do
+          expect(list).to match(/error: searchError,\n\s*refetch: retrySearch,\n\s*\} = useQuery/)
+          expect(list).to include("const searchFailed = searching && searchError != null;")
+        end
+
+        it "remembers the rows a failure left behind and shows none of them until a response replaces them",
+           :aggregate_failures do
+          expect(list).to include(
+            "if (searchError != null && (failedRows === null || failedRows.rows !== searchData)) {\n    " \
+            "setFailedRows({ rows: searchData });\n  }"
+          )
+          expect(list).to include("const staleRows = failedRows !== null && failedRows.rows === searchData;")
+          expect(list).to include("const source = searching ? (staleRows ? [] : searchData ?? []) : initialRows;")
+        end
+
+        it "shows a generic alert naming the term, with a Retry button, and never the server's message",
+           :aggregate_failures do
+          failure = list[/\{searchFailed && \(.*?\n      \)\}/m]
+          expect(failure).not_to be_nil
+          expect(failure)
+            .to match(%r{<p role="alert"[^>]*>\s*Could not load the posts matching “\{q\.trim\(\)\}”\.\s*</p>})
+          expect(failure).to match(/onClick=\{retrySearch\}>\s*Retry\s*</)
+          expect(failure).not_to include("searchError")
+          expect(failure).not_to include("message")
+        end
+
+        it "says nothing matched only after a search that succeeded" do
+          expect(list).to include("{searching && !searchLoading && !searchFailed && rows.length === 0 && (")
+        end
+
+        it "shows the error only while searching, so a cleared box shows every row without it" do
+          expect(list.scan("{searchFailed && (").size).to eq(1)
+        end
+      end
+    end
+
+    it "types the remembered rows in the .tsx output and leaves them untyped in .jsx", :aggregate_failures do
+      expect(list_for(%w[Post title:string], {}))
+        .to include("useState<{ rows: PostRow[] | undefined } | null>(null);")
+      expect(list_for(%w[Post title:string], javascript: true))
+        .to include("const [failedRows, setFailedRows] = useState(null);")
     end
   end
 

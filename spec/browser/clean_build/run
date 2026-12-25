@@ -26,7 +26,11 @@
 #      issue #114 — in both variants, each validation message on its own line,
 #      tied to its field in Chromium's accessibility tree, the field marked
 #      invalid until it passes, and a required `belongs_to` left empty (Entry's,
-#      and a `--shadcn` Review's) reported at the association's field
+#      and a `--shadcn` Review's) reported at the association's field;
+#      issue #111 — both list variants (Post's and Note's) through a search
+#      that fails first, one that fails after a success, an empty result, a
+#      retry and a clearing, with searches aborted or held in Chromium
+#      (e2e/scaffold_list.spec.mjs)
 #   6. the post, read back from the production database
 #   7. issue #108 — the Getting Started Home page (added after the scaffold)
 #      and the controller test Rails generates for it, from a clean checkout

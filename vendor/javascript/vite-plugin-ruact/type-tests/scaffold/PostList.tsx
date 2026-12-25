@@ -213,9 +213,25 @@ export function PostList({
 
   // Client-driven read (AC5) — only meaningful while searching. When q is blank
   // the box is idle and we fall back to the server-rendered rows.
-  const { data: searchData, loading: searchLoading } = useQuery<PostRow[]>(searchPosts, { q: q.trim() });
+  const {
+    data: searchData,
+    loading: searchLoading,
+    error: searchError,
+    refetch: retrySearch,
+  } = useQuery<PostRow[]>(searchPosts, { q: q.trim() });
 
-  const source = searching ? searchData ?? [] : initialRows;
+  // A failed search keeps the last rows that arrived, and those belong to an
+  // earlier term (or to the whole list). Remember them when the failure lands
+  // and show none of them: not beside the error, and not while a retry or the
+  // next term is in flight. Only a response replaces them.
+  const [failedRows, setFailedRows] = useState<{ rows: PostRow[] | undefined } | null>(null);
+  if (searchError != null && (failedRows === null || failedRows.rows !== searchData)) {
+    setFailedRows({ rows: searchData });
+  }
+  const searchFailed = searching && searchError != null;
+  const staleRows = failedRows !== null && failedRows.rows === searchData;
+
+  const source = searching ? (staleRows ? [] : searchData ?? []) : initialRows;
   const rows = removedIds.length === 0 ? source : source.filter((row) => !removedIds.includes(row.id));
   // Always sort a COPY — never mutate the prop/source array.
   const sortedRows = sort ? [...rows].sort((a, b) => compareRows(a, b, sort)) : rows;
@@ -251,8 +267,18 @@ export function PostList({
       />
 
       {searching && searchLoading && <p className="text-sm text-muted-foreground">Searching…</p>}
+      {searchFailed && (
+        <div className="mb-4 flex items-center gap-3">
+          <p role="alert" className="text-sm text-destructive">
+            Could not load the posts matching “{q.trim()}”.
+          </p>
+          <Button variant="outline" onClick={retrySearch}>
+            Retry
+          </Button>
+        </div>
+      )}
       {!searching && rows.length === 0 && <p className="text-sm text-muted-foreground">{emptyLabel}</p>}
-      {searching && !searchLoading && rows.length === 0 && (
+      {searching && !searchLoading && !searchFailed && rows.length === 0 && (
         <p className="text-sm text-muted-foreground">No posts match “{q.trim()}”.</p>
       )}
 

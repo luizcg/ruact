@@ -24,7 +24,7 @@
 // React is declared as a `peerDependency` (every host already has it; the
 // runtime never bundles its own copy). The mutation path
 // (`_makeServerFunction`) stays React-free.
-import { useState, useEffect } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
 const RUNTIME_VERSION = 1;
 
@@ -343,7 +343,7 @@ function dedupedQuery(reference, params) {
  * Story 9.5 — React hook for reading a server query. Pass a query reference
  * (the codegen-emitted `_makeQuery` accessor) and optional params; the hook
  * issues `GET /q/<jsId>` on mount (and whenever the serialized params change)
- * and returns `{ data, loading, error }`:
+ * and returns `{ data, loading, error, refetch }`:
  *
  *   - `loading` is true until the first resolution;
  *   - `data` carries the JSON-decoded response on success (and the last
@@ -359,9 +359,16 @@ function dedupedQuery(reference, params) {
  * once the request settles the shared entry is dropped, so a fresh mount
  * refetches — there is no TTL cache and no stale-while-revalidate.
  *
+ * Issue #111 — `refetch()` runs the request again with the params and
+ * reference of the latest render (a retry after a failure, say). It is the
+ * same function on every render. It behaves like a params change: `loading`
+ * turns true, `error` null, `data` keeps its last value until the response
+ * arrives, and the response it replaces is dropped. A request for the same
+ * params still in flight is joined, not sent twice.
+ *
  * @param {(params?: Record<string, unknown>) => Promise<unknown>} reference
  * @param {Record<string, unknown>} [params]
- * @returns {{ data: unknown, loading: boolean, error: unknown }}
+ * @returns {{ data: unknown, loading: boolean, error: unknown, refetch: () => void }}
  */
 export function useQuery(reference, params) {
   const [state, setState] = useState({ data: undefined, loading: true, error: null });
@@ -373,6 +380,12 @@ export function useQuery(reference, params) {
   // the dedup registry uses, so the effect dependency and the shared-request
   // identity stay in lockstep.
   const paramsKey = canonicalParamsKey(params);
+
+  // Issue #111 — each `refetch()` bumps this counter, which re-runs the effect
+  // below with the current reference and params. The setter is stable, so
+  // `refetch` is the same function for the life of the component.
+  const [attempt, setAttempt] = useState(0);
+  const refetch = useCallback(() => setAttempt((n) => n + 1), []);
 
   useEffect(() => {
     let active = true;
@@ -387,11 +400,12 @@ export function useQuery(reference, params) {
     return () => {
       active = false;
     };
-    // `params` is intentionally tracked via the serialized `paramsKey`.
+    // `params` is intentionally tracked via the serialized `paramsKey`;
+    // `attempt` only triggers the re-run.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [reference, paramsKey]);
+  }, [reference, paramsKey, attempt]);
 
-  return state;
+  return useMemo(() => ({ ...state, refetch }), [state, refetch]);
 }
 
 // Story 8.2 — picks the argument the wire request should serialize from

@@ -2245,3 +2245,32 @@ first-class pattern again, manual row-hash kept as the no-model equivalent) ship
 the same story, resolving `deferred-work.md` #7.
 
 ADR addendum (2026-07-11).
+
+### 2026-12-24 — Issue #111 — `useQuery` returns `refetch`
+
+**The shape.** `useQuery(reference, params?) → { data, loading, error, refetch }`.
+The `{ data, loading, error }` statements above (clarification #4 and the
+Story 9-0 addendum) describe the hook before this entry. `data`, `loading` and
+`error` keep their meaning; after a failure `data` still holds the last
+successful value.
+
+**`refetch()`** runs the request again with the reference and params of the
+latest render. It bumps a counter in the effect's dependencies, so it:
+
+- is the same function on every render;
+- goes through the same in-flight de-duplication: a request for the same
+  params still in flight is joined, not sent twice;
+- keeps the last `data` while it runs, with `loading` true and `error` null,
+  like a params change;
+- has its response dropped when the params change or another `refetch`
+  supersedes it, like any superseded response.
+
+It takes no arguments and returns nothing: a retry of the current request, not
+a fetch with other params, and not a second way (a promise) to read a result
+the state already carries.
+
+**Why.** The scaffold's list shows a Retry button after a failed search. Without
+`refetch`, retrying the same term meant changing the reference's identity in
+generated code, which also defeats de-duplication.
+
+ADR addendum (2026-12-24).

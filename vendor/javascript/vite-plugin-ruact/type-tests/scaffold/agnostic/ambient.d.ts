@@ -74,5 +74,5 @@ declare module "@/.ruact/server-functions" {
   export function useQuery<T = unknown>(
     reference: (...args: never[]) => Promise<unknown>,
     params?: Record<string, unknown>,
-  ): { data: T | undefined; loading: boolean; error: unknown };
+  ): { data: T | undefined; loading: boolean; error: unknown; refetch: () => void };
 }
