@@ -208,8 +208,9 @@ export function PostList({
   const [removedIds, setRemovedIds] = useState<number[]>([]);
 
   // Sort state (AC2) — the active column key + direction, or null when unsorted
-  // (server/insertion order). A new key sorts ascending; clicking the same key
-  // again flips asc↔desc.
+  // (the server's order: highest id first). A new key sorts ascending; clicking
+  // the same key again flips asc↔desc. Rows with equal values keep the server's
+  // order (the sort is stable).
   const [sort, setSort] = useState<{ key: string; dir: "asc" | "desc" } | null>(null);
 
   // Client-driven read (AC5) — only while searching. A blank box (or one of

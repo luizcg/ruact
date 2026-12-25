@@ -105,7 +105,7 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
     end
 
     it "sets ivars on GET actions with no explicit ruact_render call", :aggregate_failures do
-      expect(controller).to include("@posts = Post.all")
+      expect(controller).to include("@posts = Post.order(id: :desc)")
       # No real `ruact_render` CALL (the doc comment mentions it inside backticks).
       expect(controller).not_to match(/^\s*ruact_render\b/)
     end
@@ -2474,6 +2474,70 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
         .to include("useQuery<BlogPostRow[]>(searching ? searchBlogPosts : null, { q: q.trim() });")
       expect(list_for(%w[BlogPost title:string], shadcn: true, javascript: true))
         .to include("useQuery(searching ? searchBlogPosts : null, { q: q.trim() });")
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Issue #113 — the index and the search list rows in one order: `id`, highest
+  # first. The generated index expression and query run against SQLite, with
+  # and without a model default scope that orders the records itself.
+  # ---------------------------------------------------------------------------
+  describe "a scaffolded index and search share one row order (Issue #113)", :story_22_113 do
+    [{}, { shadcn: true }].each do |design|
+      it "orders the index and the search by id, highest first#{' (--shadcn)' if design[:shadcn]}",
+         :aggregate_failures do
+        run_scaffold(%w[Post title:string body:text], design)
+        controller = read("app/controllers/posts_controller.rb")
+        query = read("app/queries/posts_query.rb")
+
+        expect(controller).to include("@posts = Post.order(id: :desc)")
+        expect(controller).not_to include("Post.all")
+        expect(query).to include("scope.order(id: :desc)")
+      end
+    end
+
+    # Runs the generated `index` expression and `search_posts` in a separate
+    # Ruby process (no Active Record state leaks into this suite) and returns
+    # the ids each one lists, in order.
+    def ids_in_order(default_scope:)
+      run_scaffold(%w[Post title:string body:text])
+      index_expr = read("app/controllers/posts_controller.rb")[/^\s*@posts = (.+)$/, 1]
+      script = <<~RUBY
+        require "active_record"
+        require "json"
+        ActiveRecord::Base.establish_connection(adapter: "sqlite3", database: ":memory:")
+        ActiveRecord::Base.connection.create_table(:posts) do |t|
+          t.string :title
+          t.text :body
+        end
+        class Post < ActiveRecord::Base
+          #{'default_scope { order(title: :asc) }' if default_scope}
+        end
+        class ApplicationQuery; end
+        load #{File.join(app_root, 'app/queries/posts_query.rb').inspect}
+        # Inserted out of title order, with a tie on "Beta".
+        [["Beta", "one nota"], ["Alpha", "two nota"], ["Beta", "three nota"]].each do |title, body|
+          Post.create!(title: title, body: body)
+        end
+        query = PostsQuery.new
+        print JSON.generate(
+          index: (#{index_expr}).map(&:id),
+          blank: query.search_posts(q: "").map { |row| row[:id] },
+          term: query.search_posts(q: "nota").map { |row| row[:id] }
+        )
+      RUBY
+      out, err, status = Open3.capture3(RbConfig.ruby, stdin_data: script)
+      raise "the order script failed: #{err}" unless status.success?
+
+      JSON.parse(out)
+    end
+
+    it "lists the same ids in the same order on the index, a blank search and a search keeping every record" do
+      expect(ids_in_order(default_scope: false)).to eq("index" => [3, 2, 1], "blank" => [3, 2, 1], "term" => [3, 2, 1])
+    end
+
+    it "keeps a default scope's order first in both, id breaking its ties highest first" do
+      expect(ids_in_order(default_scope: true)).to eq("index" => [2, 3, 1], "blank" => [2, 3, 1], "term" => [2, 3, 1])
     end
   end
 

@@ -11,6 +11,10 @@
 // for a term of spaces, none when the box is cleared, one request per term
 // value, and the server-rendered rows (without the rows deleted in the page)
 // while a term's first response is pending.
+//
+// Issue #113 — the index and a search that keeps the same records list them in
+// one order, highest id first, and clearing the box returns to it; a column
+// sort applies over that order, rows with equal values keeping it.
 import { expect, test } from "@playwright/test";
 
 const variants = [
@@ -22,7 +26,7 @@ let serial = 0;
 const unique = () => `${Date.now().toString(36)}${++serial}`;
 
 for (const v of variants) {
-  test.describe(`the ${v.form} list (${v.plural}), issues #111 and #112`, () => {
+  test.describe(`the ${v.form} list (${v.plural}), issues #111, #112 and #113`, () => {
     const isSearch = (url) => url.pathname === `/q/search${v.Plural}`;
     const searchBox = (page) => page.getByRole("searchbox");
     const alert = (page) => page.getByRole("alert");
@@ -30,12 +34,23 @@ for (const v of variants) {
     const cell = (page, text) => page.getByRole("cell", { name: text, exact: true });
     const noMatch = (page) => page.getByText(`No ${v.plural} match`);
 
-    async function create(page, recordTitle) {
+    // Creates a record through the form and returns its id.
+    async function create(page, recordTitle, body = "A row for the search.") {
       await page.goto(`/${v.plural}/new`);
       await page.getByLabel("Title").fill(recordTitle);
-      await page.getByLabel("Body").fill("A row for the search.");
+      await page.getByLabel("Body").fill(body);
       await page.getByRole("button", { name: `Create ${v.singular}` }).click();
       await expect(page).toHaveURL(new RegExp(`/${v.plural}/\\d+$`));
+      return Number(new URL(page.url()).pathname.split("/").pop());
+    }
+
+    // The ids the table lists, in order, keeping only `ids`: other cases
+    // create rows too.
+    async function idsListed(page, ids) {
+      const listed = await page
+        .locator("tbody tr")
+        .evaluateAll((rows) => rows.map((row) => Number(row.querySelector("td")?.textContent?.trim())));
+      return listed.filter((id) => ids.includes(id));
     }
 
     // Lets the page finish what the last input set off, then proves the
@@ -451,6 +466,68 @@ for (const v of variants) {
       await expect(cell(page, kept)).toBeVisible();
       await expect(cell(page, bystander)).toHaveCount(0);
       expect(terms).toEqual([token, kept]);
+    });
+
+    // Issue #113 — one row order for the index and the search.
+
+    // Searches for `term` and waits for its response: `count` rows, no
+    // "Searching…".
+    async function searchFor(page, term, count) {
+      await searchBox(page).fill(term);
+      await expect(page.getByText("Searching…")).toHaveCount(0);
+      await expect(page.getByRole("row")).toHaveCount(count + 1); // the header and the matches
+    }
+
+    async function clearSearch(page) {
+      await searchBox(page).fill("");
+      await letEffectsRun(page);
+      await expect(page.getByText("Searching…")).toHaveCount(0);
+    }
+
+    test("opening the index, a search keeping the same records and its clearing list them highest id first", async ({ page }) => {
+      const token = unique();
+      const first = await create(page, `Café ${token}`, `Primeira nota ${token}`);
+      const second = await create(page, `Livro ${token}`, `Segunda nota ${token}`);
+      const ids = [first, second];
+      expect(second).toBeGreaterThan(first);
+
+      await openIndex(page);
+      await expect.poll(() => idsListed(page, ids)).toEqual([second, first]);
+
+      await searchFor(page, `nota ${token}`, 2);
+      expect(await idsListed(page, ids)).toEqual([second, first]);
+
+      await clearSearch(page);
+      await expect.poll(() => idsListed(page, ids)).toEqual([second, first]);
+    });
+
+    test("a column sort applies over the default order through a search and its clearing, ties highest id first", async ({ page }) => {
+      const token = unique();
+      // Created out of title order, two with the same title.
+      const betaFirst = await create(page, `Beta ${token}`, "The first beta.");
+      const alpha = await create(page, `Alpha ${token}`, "The alpha.");
+      const betaSecond = await create(page, `Beta ${token}`, "The second beta.");
+      const ids = [betaFirst, alpha, betaSecond];
+      const sortByTitle = () => page.getByRole("button", { name: "Title", exact: true }).click();
+
+      await openIndex(page);
+      await expect.poll(() => idsListed(page, ids)).toEqual([betaSecond, alpha, betaFirst]);
+
+      await sortByTitle();
+      const ascending = [alpha, betaSecond, betaFirst];
+      await expect.poll(() => idsListed(page, ids)).toEqual(ascending);
+      await searchFor(page, token, 3);
+      expect(await idsListed(page, ids)).toEqual(ascending);
+      await clearSearch(page);
+      await expect.poll(() => idsListed(page, ids)).toEqual(ascending);
+
+      await sortByTitle();
+      const descending = [betaSecond, betaFirst, alpha];
+      await expect.poll(() => idsListed(page, ids)).toEqual(descending);
+      await searchFor(page, token, 3);
+      expect(await idsListed(page, ids)).toEqual(descending);
+      await clearSearch(page);
+      await expect.poll(() => idsListed(page, ids)).toEqual(descending);
     });
   });
 }
