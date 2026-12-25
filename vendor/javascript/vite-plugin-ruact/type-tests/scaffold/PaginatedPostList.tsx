@@ -1,23 +1,15 @@
 "use client";
 
-// Post list — a shadcn `table` primitive (a styled HTML table) plus a
-// small GENERATED client-side sort. There is NO table-engine dependency: the
-// scaffold stays dep-free (no react-table runtime), matching the dep-free
-// Form and the native date inputs. The first page arrives as SERVER-RENDERED
-// props (`posts`, and `nextCursor` for the page after it); there is no client
-// query for the initial render. A query only enters when the *client* drives
-// the read: the search box and the Previous / Next buttons call
-// useQuery(searchPosts, { q, cursor }), which answers one page of rows and the
-// cursor of the next. A blank box on the first page sends no request.
-// Per-row delete drives a controlled PostDeleteDialog (DELETE
-// /posts/:id via the destroyPost action); on `{ ok: true }` the row is
-// removed from the displayed rows IN PLACE (no reload, no URL built). Column
-// sorting is CLIENT-ONLY: it orders the rows of the page shown.
-//
-// The `@/components/ui/table` primitive (and the Badge/Button/DropdownMenu
-// primitives below) is installed by Story 10.5 (`npx shadcn add table`). A
-// freshly scaffolded app will not resolve these until 10.5 lands; that is
-// expected (the end-to-end live demo is Story 10.7).
+// Post list: a shadcn/ui table, with the column sort written out below
+// (no table library).
+// The first page arrives as the `posts` prop, rendered on the server,
+// with `nextCursor`, the cursor of the page after it. The search box and
+// Previous / Next ask PostsQuery#search_posts through
+// useQuery(searchPosts, { q, cursor }), which answers one page and the next
+// cursor; on the first page, a blank box sends no request. The sort orders the
+// rows of the page shown.
+// A row's Delete opens PostDeleteDialog; once destroyPost succeeds,
+// the row leaves the list without a reload.
 import { useState } from "react";
 import { searchPosts, destroyPost, useQuery } from "@/.ruact/server-functions";
 import { PostDeleteDialog } from "./PostDeleteDialog";
@@ -44,10 +36,9 @@ type PostRow = { id: number; title: string | null; body: string | null; publishe
 // next page (null on the last).
 type PostPage = { rows: PostRow[]; next_cursor: string | null };
 
-// FR100 — opt-in call-site contract: `posts` is required, `nextCursor` optional.
-// The index view passes `<PostList posts={rows} nextCursor={@next_cursor} />`
-// (satisfied); a call site that omits `posts` fails at preprocess time, not as a
-// silent `undefined` in the browser.
+// The props an ERB view may pass. ruact checks each <PostList> tag against
+// them when it compiles the view, so a missing `posts` or a misspelled prop
+// fails there instead of arriving as `undefined`.
 export const __ruactContract = {
   props: { posts: "required", nextCursor: "optional" },
 };
@@ -118,13 +109,10 @@ function deleteSucceeded(result: unknown): boolean {
   );
 }
 
-// Per-row actions (AC5) — Edit + a Delete TRIGGER that opens the controlled
-// AlertDialog. Each row owns its OWN dialog `open` state (one independent
-// useState), so the dialog opens for exactly one row. `onConfirm` calls
-// destroyPost and, on a server-owned success, asks the List to drop the row
-// in place via `onDeleted`. The same component renders BOTH the inline (≥ md) and
-// the overflow-menu (< md) layouts. The trigger is never unmounted, so Radix
-// returns focus to it on close.
+// A row's Edit link and Delete button, inline from the md breakpoint and in a
+// menu below it. Each row has its own dialog state, so the dialog opens for one
+// row. `onConfirm` calls destroyPost and, on success, asks the list to drop
+// the row (`onDeleted`).
 function RowActions({ record, onDeleted }: {
   record: PostRow;
   onDeleted: (id: number) => void;
@@ -221,13 +209,13 @@ export function PostList({
   // search results.
   const [removedIds, setRemovedIds] = useState<number[]>([]);
 
-  // Sort state (AC2) — the active column key + direction, or null when unsorted
+  // The active column key and direction, or null when unsorted
   // (the server's order: highest id first). A new key sorts ascending; clicking
   // the same key again flips asc↔desc. Rows with equal values keep the server's
   // order (the sort is stable).
   const [sort, setSort] = useState<{ key: string; dir: "asc" | "desc" } | null>(null);
 
-  // Client-driven read (AC5) — while searching, and on a page after the first.
+  // The query runs while searching, and on a page after the first.
   // On the first page a blank box (or one of spaces) passes `null`, which
   // pauses useQuery: no request, no data, and the server-rendered rows are
   // shown. The first page's `null` cursor is left out of the request.

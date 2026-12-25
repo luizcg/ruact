@@ -1,20 +1,11 @@
 "use client";
 
-// Post delete confirmation — a CONTROLLED shadcn AlertDialog. The
-// PARENT owns `open` and provides `onConfirm`; this component owns only its local
-// submit/error state. `onConfirm` performs the destroyPost call (DELETE
-// /posts/:id) and reports `{ ok, error? }`:
-//
-//   - on success the parent closes the dialog (in-list removal of the row, or the
-//     server-driven `$redirect` the runtime follows) — no URL is built here;
-//   - on failure the dialog STAYS OPEN and shows the message inline (the gem's
-//     structured-error shape: the exception message in development, the generic
-//     server message in production).
-//
-// There is no Rails `method=delete` fallback — the destroyPost action
-// is the only path. Cancel / Escape / outside-click close via `onOpenChange(false)`
-// without deleting; focus returns to the row's Delete trigger (Radix default —
-// the trigger is never unmounted while the dialog animates).
+// Post delete confirmation: a shadcn/ui AlertDialog. The list owns `open`
+// and passes `onConfirm`, which calls destroyPost and reports
+// `{ ok, error? }`. On success the list closes the dialog and drops the row; on
+// failure the dialog stays open with the message (the exception's in
+// development, a generic one in production). Cancel and Escape close it without
+// deleting.
 import { useState } from "react";
 import {
   AlertDialog,
@@ -27,12 +18,8 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 
-type PostRow = { id: number; title: string | null; body: string | null; published: boolean | null; views: number | null; published_at: string | null; author_id: number | null };
-
-// FR100 — opt-in call-site contract. INERT for this component: it is rendered
-// only from PostList.tsx (JSX), never from an ERB `<Component>` tag,
-// so the 13.5 preprocess validator never runs against it. Retained for uniformity
-// with the List/Form.
+// The props an ERB view would pass. PostList renders this dialog itself, so
+// ruact has no view tag to check against them.
 export const __ruactContract = {
   props: { post: "required" },
 };
@@ -45,16 +32,15 @@ export function PostDeleteDialog({
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  post: PostRow;
+  post: { title: string | null };
   onConfirm: () => Promise<{ ok: boolean; error?: string }>;
 }) {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   async function handleConfirm(event: { preventDefault: () => void }) {
-    // Keep the dialog open across the async destroy — Radix's AlertDialogAction
-    // would otherwise close it on click. The PARENT closes it (via onOpenChange)
-    // only after a successful delete; a failure leaves it open with the message.
+    // AlertDialogAction closes the dialog on click: keep it open while the
+    // delete runs. The list closes it after a success.
     event.preventDefault();
     setError(null);
     setSubmitting(true);

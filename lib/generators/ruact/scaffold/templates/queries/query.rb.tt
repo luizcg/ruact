@@ -1,16 +1,22 @@
 # frozen_string_literal: true
 
-# Read side of the CRUD. Each public instance method becomes one named GET
-# route when mounted with `ruact_queries <%= query_class_name %>`:
+# The read side of the <%= plural_name %> list. `ruact_queries <%= query_class_name %>` in
+# config/routes.rb makes each public instance method a GET route, called from
+# React through `@/.ruact/server-functions`:
 #
 <% if paginated? -%>
-#   GET /q/<%= js_search_alias %>  → <%= query_class_name %>#<%= query_search_method %>(q:, cursor:)  → useQuery(<%= js_search_alias %>, { q, cursor })  (list search box and pages)
+#   <%= query_search_method %>(q:, cursor:)  GET /q/<%= js_search_alias %>  the search box and the pages
 #
-# NOTE: there is deliberately NO whole-list query — the index's first page is
-# server-rendered as props (see <%= controller_class_name %>Controller#index). A query is only the
-# right tool when the *client* drives the read; here that's the search box and
-# the pages after the first.
+# <%= controller_class_name %>Controller#index loads the first page itself, with `page`
+# below, and the index view builds its rows with `row`.
+<% else -%>
+#   <%= query_search_method %>(q:)  GET /q/<%= js_search_alias %>  the search box
+#
+# <%= controller_class_name %>Controller#index loads the index's records itself, and the
+# index view builds their rows with `row` below.
+<% end -%>
 class <%= query_class_name %> < ApplicationQuery
+<% if paginated? -%>
   # Rows per page of the index and the search.
   PER_PAGE = <%= per_page %>
 
@@ -30,42 +36,42 @@ class <%= query_class_name %> < ApplicationQuery
     [records, records.last.id.to_s]
   end
 
-<% else -%>
-#   GET /q/<%= js_search_alias %>  → <%= query_class_name %>#<%= query_search_method %>(q:)  → useQuery(<%= js_search_alias %>, { q })  (list search box)
-#
-# NOTE: there is deliberately NO whole-list query — the index list is
-# server-rendered as props (see <%= controller_class_name %>Controller#index). A query is only the
-# right tool when the *client* drives the read; here that's the search box.
-class <%= query_class_name %> < ApplicationQuery
 <% end -%>
-  # Client-driven search (FR88 kwargs). A blank/nil `q` returns the whole list;
-  # otherwise a case-insensitive match over the model's string/text columns. THIS
-  # is what justifies a query — the result depends on live client input, not on
-  # what the server already had. Rows are the SAME shape the index serializes, so
-  # the search results and the server-rendered props are interchangeable.
+<% row_comment.each do |line| -%>
+  # <%= line %>
+<% end -%>
+  def self.row(record)
+    {
+      id: record.id,
+<% scaffold_attributes.each do |attr| -%>
+      <%= attr.column_name %>: <%= row_value_expr('record', attr) %>,
+<% end -%>
+    }
+  end
+
 <% if paginated? -%>
-  # It answers one page: `rows`, and `next_cursor` to pass as +cursor+ for the
-  # next one (nil on the last).
+  # The records matching +q+ (all of them when it is blank), one page at a
+  # time: `rows`, and `next_cursor` to pass as +cursor+ for the next page (nil
+  # on the last).
   def <%= query_search_method %>(q:, cursor: nil)
 <% else -%>
+  # The records matching +q+, or all of them when it is blank.
   def <%= query_search_method %>(q:)
 <% end -%>
     term = q.to_s.strip
     scope =
 <% if searchable_attributes.empty? -%>
-      # No string/text columns to match on — a text search can only match
-      # nothing, so a non-blank query returns an empty set (a blank box is idle).
+      # No string or text column to match: a term matches nothing.
       term.empty? ? <%= class_name %>.all : <%= class_name %>.none
 <% else -%>
       if term.empty?
         <%= class_name %>.all
       else
-        # `sanitize_sql_like` escapes user-supplied `%`/`_` (with `!`) so they
-        # match literally; the value is bound (`:needle`), never interpolated.
-        # `ESCAPE '!'` is explicit so the escape is honored on SQLite too (it has
-        # no default LIKE escape char, unlike Postgres/MySQL). Column names are
-        # quoted per-adapter so a column that is a SQL reserved word (`order`,
-        # `select`, …) does not break the query.
+        # A case-insensitive match on the string and text columns. The term is
+        # bound (:needle), never written into the SQL, and its % and _ match
+        # themselves: escaped with "!", named in ESCAPE because SQLite has no
+        # default escape character. Quoting the column names keeps a column
+        # named like an SQL keyword (order, select) working.
         needle = "%#{<%= class_name %>.sanitize_sql_like(term.downcase, "!")}%"
         columns = %w[<%= searchable_attributes.map(&:column_name).join(' ') %>]
         clause = columns.map do |column|
@@ -76,27 +82,11 @@ class <%= query_class_name %> < ApplicationQuery
 <% end -%>
 <% if paginated? -%>
     records, next_cursor = self.class.page(scope, cursor)
-    { rows: records.map { |record| as_row(record) }, next_cursor: next_cursor }
+    { rows: records.map { |record| self.class.row(record) }, next_cursor: next_cursor }
 <% else -%>
-    # Order by the primary key (always present; `id` in an ordinary app),
-    # highest first, without assuming timestamps: the order
-    # <%= controller_class_name %>Controller#index uses, so the search and the index list records
-    # the same way. `arel_table` quotes any key name.
-    scope.order(<%= class_name %>.arel_table[<%= class_name %>.primary_key].desc).map { |record| as_row(record) }
+    # Highest primary key first, the order of the index, so a search that
+    # matches the same records lists them the same way.
+    scope.order(<%= class_name %>.arel_table[<%= class_name %>.primary_key].desc).map { |record| self.class.row(record) }
 <% end -%>
-  end
-
-  private
-
-  # The wire row — must match <%= controller_class_name %>Controller#index's serialization
-  # (the `serialized_row` grain) so query results and server-rendered props are
-  # interchangeable in <%= class_name %>List.
-  def as_row(record)
-    {
-      id: record.id,
-<% scaffold_attributes.each do |attr| -%>
-      <%= attr.column_name %>: <%= row_value_expr('record', attr) %><%= attr == scaffold_attributes.last ? '' : ',' %>
-<% end -%>
-    }
   end
 end

@@ -1,5 +1,5 @@
-<%%# <%= class_name %> edit — the shared form with the record serialized to a plain
-    row hash (initial != null = edit mode). No as_json on the model. %>
+<%%# <%= class_name %> edit: the shared form, given the record as its first values
+    (every column, converted as in <%= query_class_name %>.row). %>
 <%% initial = <%= serialized_row("@#{singular_name}") %> %>
 <% reference_attributes.each do |ref| -%>
 <%% <%= ref.options_ivar %> = @<%= ref.options_ivar %> %>

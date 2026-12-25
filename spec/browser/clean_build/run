@@ -44,10 +44,14 @@
 #      (e2e/scaffold_pages.spec.mjs), and the documentation's steps to leave a
 #      large column out of the list, applied to an unpaged scaffold (Brief), a
 #      paged one (Report) and a paged `--shadcn` one (Bulletin): the column absent
-#      from the index and the search, present on show and edit; and the
+#      from the index and the search, present on show and edit; issue #115 —
+#      and to a body that is the only column searched, without pages (Gazette)
+#      and with them (Journal): a term answers no rows; and the
 #      components those steps edited type-checked with TypeScript against
 #      React's types, the routes' generated server functions and typed
-#      stand-ins for the shadcn/ui parts (typecheck/ui/)
+#      stand-ins for the shadcn/ui parts (typecheck/ui/); issue #115 — a field
+#      added to the query's row method of an unpaged scaffold (Card) and a paged
+#      `--shadcn` one (Ticket), on the index and in the search
 #   6. the post, read back from the production database
 #   7. issue #108 — the Getting Started Home page (added after the scaffold)
 #      and the controller test Rails generates for it, from a clean checkout
@@ -66,7 +70,7 @@
 # ignored, like node_modules (issue #109).
 #
 # Needs Ruby, Node and network access for `rails new`'s bundle. Uses port 4193
-# and requires 5173 (Vite's) to be free. Each run works in a directory of its
+# (or CLEAN_BUILD_PORT) and requires 5173 (Vite's) to be free. Each run works in a directory of its
 # own, created here and never reused: a new child of CLEAN_BUILD_DIR (kept), or
 # a temporary directory outside the gem's tree (the gem's own rspec and
 # rubocop must not see it), removed after a run that passed. Nothing that
@@ -86,7 +90,7 @@ cd "$(dirname "$0")"
 HARNESS=$PWD
 GEM_ROOT=$(cd ../../.. && pwd)
 RAILS_VERSION=${RAILS_VERSION:-8.1}
-PORT=4193
+PORT=${CLEAN_BUILD_PORT:-4193}
 POST_TITLE="Built from a clean checkout $(date +%s)"
 
 # The app is generated and run on its own bundle, never this shell's.
@@ -303,11 +307,16 @@ git status --porcelain --untracked-files=all | cmp -s - "$WORK/status.before-bad
 echo "--per-page=0 stopped the generator before it wrote anything"
 # Issue #116 — the steps the guide (Full CRUD with Scaffold, "Leave a large
 # column out of the list") gives to take body out of the list and the search,
-# applied to an unpaged scaffold, a paged one and a paged --shadcn one.
+# applied to an unpaged scaffold, a paged one and a paged --shadcn one. Issue
+# #115 — the steps as the guide gives them for the one row definition, and
+# for a body that is the only column the search matches, without pages
+# (Gazette) and with them (Journal).
 bin/rails generate ruact:scaffold Brief title:string body:text >"$WORK/scaffold-brief.log"
 bin/rails generate ruact:scaffold Report title:string body:text --per-page=3 >"$WORK/scaffold-report.log"
 bin/rails generate ruact:scaffold Bulletin title:string body:text --shadcn --per-page=3 >"$WORK/scaffold-bulletin.log"
-for model in Brief Report Bulletin; do
+bin/rails generate ruact:scaffold Gazette body:text published:boolean >"$WORK/scaffold-gazette.log"
+bin/rails generate ruact:scaffold Journal body:text published:boolean --per-page=3 >"$WORK/scaffold-journal.log"
+for model in Brief Report Bulletin Gazette Journal; do
   ruby - "$model" <<'RUBY'
 model = ARGV[0]
 plural = model.downcase + "s"
@@ -316,15 +325,22 @@ edit = lambda do |path, from, to|
   abort "#{path}: the guide's step does not apply (#{from.inspect})" unless text.sub!(from, to)
   File.write(path, text)
 end
-# 1. The view's rows hash.
-edit.call("app/views/#{plural}/index.html.erb", %(, "body" => #{model.downcase}.body), "")
-# 2. The query's row and the columns the search matches.
-edit.call("app/queries/#{plural}_query.rb", /^ *body: record\.body\n/, "")
-edit.call("app/queries/#{plural}_query.rb", "%w[title body]", "%w[title]")
-# 3. The List: the row type, the Body header and its cell (a <th> and a
+# 1. The query: the row the index and each search send, and the columns the
+# search matches.
+query = "app/queries/#{plural}_query.rb"
+edit.call(query, /^ *body: record\.body,\n/, "")
+if File.read(query).include?("%w[title body]")
+  edit.call(query, "%w[title body]", "%w[title]")
+else
+  # body was the only column searched: the branch the guide gives.
+  edit.call(query, /^    scope =\n      if term\.empty\?\n.*?^      end\n/m,
+            "    scope =\n      # No string or text column to match: a term matches nothing.\n" \
+            "      term.empty? ? #{model}.all : #{model}.none\n")
+end
+# 2. The List: the row type, the Body header and its cell (a <th> and a
 # <td>, or with --shadcn a <TableHead> and the <TableCell> around a <span>).
 list = "app/javascript/components/#{model}List.tsx"
-edit.call(list, "; body: string | null }", " }")
+edit.call(list, "; body: string | null", "")
 if File.read(list).include?('from "@/components/ui/table"')
   edit.call(list, %r{^ *<TableHead>\n *<Button [^>\n]*onClick=\{\(\) => toggleSort\("body"\)\}>\n *Body\n *</Button>\n *</TableHead>\n}, "")
   edit.call(list, %r{^ *<TableCell>\n *<span>\{String\(row\.body \?\? ""\)\}</span>\n *</TableCell>\n}, "")
@@ -332,8 +348,16 @@ else
   edit.call(list, %r{^ *<th>\n *<button type="button" onClick=\{\(\) => toggleSort\("body"\)\}>\n *Body\n *</button>\n *</th>\n}, "")
   edit.call(list, %r{^ *<td>\{String\(row\.body \?\? ""\)\}</td>\n}, "")
 end
-# 4. The DeleteDialog's own row type, which the List hands each row to.
-edit.call("app/javascript/components/#{model}DeleteDialog.tsx", "; body: string | null }", " }")
+# The DeleteDialog reads the title, or with no title the body: then it shows
+# the id, and the Minitest test's check of the body on the index goes.
+singular = model.downcase
+dialog = "app/javascript/components/#{model}DeleteDialog.tsx"
+if File.read(dialog).include?("#{singular}.body")
+  edit.call(dialog, "#{singular}: { body: string | null }", "#{singular}: { id: number }")
+  edit.call(dialog, "#{singular}.body", "#{singular}.id")
+  edit.call("test/controllers/#{plural}_controller_test.rb",
+            /^ *# The fixtures' rows reach the page.*\n *assert response\.body\.include\?\(@#{singular}\.body\),\n.*\n/, "")
+end
 # Not read from the database either.
 select = "select(#{model}.column_names - %w[body])"
 if File.read("app/queries/#{plural}_query.rb").include?("def self.page")
@@ -342,6 +366,18 @@ else
   edit.call("app/controllers/#{plural}_controller.rb", "@#{plural} = #{model}.order(", "@#{plural} = #{model}.#{select}.order(")
   edit.call("app/queries/#{plural}_query.rb", "    scope.order(", "    scope.#{select}.order(")
 end
+RUBY
+done
+# Issue #115 — one row definition: a field added to the query's row method
+# reaches the index and the search, without and with pages.
+bin/rails generate ruact:scaffold Card title:string body:text >"$WORK/scaffold-card.log"
+bin/rails generate ruact:scaffold Ticket title:string body:text --shadcn --per-page=3 >"$WORK/scaffold-ticket.log"
+for plural in cards tickets; do
+  ruby - "$plural" <<'RUBY'
+path = "app/queries/#{ARGV[0]}_query.rb"
+text = File.read(path)
+abort "#{path}: no row method to add a field to" unless text.sub!("      id: record.id,\n", "      id: record.id,\n      shout: record.title.to_s.upcase,\n")
+File.write(path, text)
 RUBY
 done
 # Validations, so the browser check can submit an invalid record (issue #110)
@@ -410,7 +446,7 @@ step "the components the guide's steps edited, type-checked (issue #116)"
 # stand-ins of typecheck/ui/, in place of the app's untyped ones.
 test -f app/javascript/.ruact/server-functions.ts || { echo "no server-functions.ts to type-check against" >&2; exit 1; }
 typecheck_files=
-for model in Brief Report Bulletin; do
+for model in Brief Report Bulletin Gazette Journal; do
   for component in List DeleteDialog; do
     typecheck_files+="${typecheck_files:+, }\"$APP/app/javascript/components/$model$component.tsx\""
   done
@@ -443,7 +479,7 @@ JSON
   echo "the components the guide's steps edited do not type-check" >&2
   exit 1
 }
-echo "the edited List and DeleteDialog of Brief, Report and Bulletin type-check"
+echo "the edited List and DeleteDialog of Brief, Report, Bulletin, Gazette and Journal type-check"
 
 step "a clean checkout: none of the build's inputs or outputs"
 rm -rf node_modules public/assets public/react-client-manifest.json app/javascript/.ruact tmp/cache
