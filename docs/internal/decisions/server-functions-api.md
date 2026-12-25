@@ -2290,19 +2290,25 @@ ADR addendum (2026-12-24).
 With a query reference the hook behaves as the #111 entry above says. With
 `null` it is paused: it sends no request and, from the first render with
 `null`, returns `data: undefined`, `loading: false`, `error: null`, whatever
-the params. No new argument and no option: the condition goes where the
-reference does, `useQuery(term ? searchUsers : null, { term })`.
+the params, which it does not read. No new argument and no option: the
+condition goes where the reference does,
+`useQuery(term ? searchUsers : null, { term })`.
 
 **What a pause drops.** Pausing forgets the data and the outcome the hook had,
-and a response still in flight when it pauses is dropped. A reference after
+and a response still in flight when it pauses is dropped, unless the hook
+resumes to the same params while that request is still in flight (it joins
+it, below). The paused render drops them itself, not an effect: effects are
+disconnected inside a hidden `<Activity>`. A reference after
 `null` requests as usual, from that render on like a params change
 (`loading: true`, `error: null`), but with `data` undefined rather than kept:
 it never reports a value or an error settled before the pause. A request for
 the same params still in flight is joined, as on any mount.
 
 **`refetch()` while paused** sends nothing and changes nothing: there is no
-request to run again. It stays the same function, and the first request after
-the pause is sent once.
+request to run again. Whether the hook is paused is read when `refetch()` is
+called, so a call queued in a transition that commits after a resume sends
+nothing either. It stays the same function, and the first request after the
+pause is sent once.
 
 **Only `null`.** `undefined` is not a pause, so a missing import is not taken
 for one: it fails as before.

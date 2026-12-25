@@ -38,11 +38,28 @@ for (const v of variants) {
       await expect(page).toHaveURL(new RegExp(`/${v.plural}/\\d+$`));
     }
 
+    // Lets the page finish what the last input set off, then proves the
+    // network saw it. React renders the input and runs its effects; a search
+    // they send leaves within the next microtasks. Two frames and a task
+    // later, the page requests a marker URL: Playwright reports a page's
+    // requests in the order they were sent, so once the marker is seen, a
+    // stray search sent before it has been counted too.
+    async function letEffectsRun(page) {
+      const marker = `/up?settle=${unique()}`;
+      const seen = page.waitForRequest((request) => request.url().endsWith(marker));
+      await page.evaluate(async (url) => {
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 0))));
+        await fetch(url);
+      }, marker);
+      await seen;
+    }
+
     // The index, rendered in the browser and with nothing left on the network.
     async function openIndex(page) {
       await page.goto(`/${v.plural}`);
       await expect(searchBox(page)).toBeVisible();
       await page.waitForLoadState("networkidle");
+      await letEffectsRun(page);
     }
 
     // The term of every search the page sends from here on, in order.
@@ -221,7 +238,7 @@ for (const v of variants) {
       // Searches still fail: the unfiltered view is the server-rendered rows,
       // and clearing the box asks for nothing.
       await searchBox(page).fill("");
-      await page.waitForLoadState("networkidle");
+      await letEffectsRun(page);
 
       await expect(cell(page, recordTitle)).toBeVisible();
       await expect(alert(page)).toHaveCount(0);
@@ -325,7 +342,7 @@ for (const v of variants) {
       await openIndex(page);
 
       await searchBox(page).fill("   ");
-      await page.waitForLoadState("networkidle");
+      await letEffectsRun(page);
       await expect(cell(page, recordTitle)).toBeVisible();
       await expect(page.getByText("Searching…")).toHaveCount(0);
       await expect(noMatch(page)).toHaveCount(0);
@@ -334,7 +351,7 @@ for (const v of variants) {
       await searchBox(page).fill(recordTitle);
       await expect(page.getByRole("row")).toHaveCount(2);
       await searchBox(page).fill("   ");
-      await page.waitForLoadState("networkidle");
+      await letEffectsRun(page);
       await expect(cell(page, recordTitle)).toBeVisible();
       await expect(page.getByText("Searching…")).toHaveCount(0);
       expect(terms).toEqual([recordTitle]);
@@ -390,16 +407,39 @@ for (const v of variants) {
       await expect(cell(page, deleted)).toHaveCount(0);
       await expect(cell(page, kept)).toBeVisible();
 
+      // While the search is held: the server-rendered rows, without the deleted one.
+      let hold = await holdSearches(page);
       await searchBox(page).fill(token);
+      await expect.poll(() => hold.held.length).toBe(1);
+      await expect(page.getByText("Searching…")).toBeVisible();
+      await expect(cell(page, kept)).toBeVisible();
+      await expect(cell(page, deleted)).toHaveCount(0);
+      hold.release();
+      await expect(page.getByText("Searching…")).toHaveCount(0);
       await expect(page.getByRole("row")).toHaveCount(2); // the header and the match
       await expect(cell(page, kept)).toBeVisible();
       await expect(cell(page, deleted)).toHaveCount(0);
 
       await searchBox(page).fill("");
-      await page.waitForLoadState("networkidle");
+      await letEffectsRun(page);
       await expect(cell(page, kept)).toBeVisible();
       await expect(cell(page, deleted)).toHaveCount(0);
       expect(terms).toEqual([token]);
+
+      // A search after the clearing starts again from those rows, still
+      // without the deleted one, while it is held.
+      await page.unrouteAll();
+      hold = await holdSearches(page);
+      await searchBox(page).fill(kept);
+      await expect.poll(() => hold.held.length).toBe(1);
+      await expect(page.getByText("Searching…")).toBeVisible();
+      await expect(cell(page, kept)).toBeVisible();
+      await expect(cell(page, deleted)).toHaveCount(0);
+      hold.release();
+      await expect(page.getByText("Searching…")).toHaveCount(0);
+      await expect(page.getByRole("row")).toHaveCount(2);
+      await expect(cell(page, kept)).toBeVisible();
+      expect(terms).toEqual([token, kept]);
     });
   });
 }

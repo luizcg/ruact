@@ -7,7 +7,8 @@
 // `renderHook` can drive the hook through React's effect lifecycle.
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { act, renderHook, waitFor } from "@testing-library/react";
+import { act, render, renderHook, waitFor } from "@testing-library/react";
+import { Activity, Suspense, createElement as h, startTransition, use, useLayoutEffect, useState } from "react";
 
 import { useQuery, _makeQuery, RuactActionError, __internals } from "./index.js";
 
@@ -817,5 +818,115 @@ describe("useQuery with a null reference is paused (Issue #112)", () => {
     expect(calls[1].params).toEqual({ q: "b" });
     await act(async () => calls[1].resolve(["for b"]));
     expect(result.current).toMatchObject({ data: ["for b"], loading: false, error: null });
+  });
+
+  it("ignores a refetch while paused that a pending transition applies only after it resumed", async () => {
+    const { ref, calls } = deferredReference();
+    let release;
+    const held = new Promise((resolve) => {
+      release = resolve;
+    });
+    const controls = {};
+    function Gate({ waiting }) {
+      if (waiting) use(held);
+      return null;
+    }
+    function App() {
+      const [props, setProps] = useState({ r: null, p: { q: "" } });
+      const [waiting, setWaiting] = useState(false);
+      const query = useQuery(props.r, props.p);
+      Object.assign(controls, { setProps, setWaiting });
+      // What the committed render returned: the suspended transition renders too.
+      useLayoutEffect(() => {
+        controls.query = query;
+      });
+      return h(Suspense, { fallback: null }, h(Gate, { waiting }));
+    }
+    render(h(App));
+    await act(async () => {});
+
+    // The refetch goes into a transition that stays pending (it suspends),
+    // and the hook resumes in an urgent update meanwhile.
+    await act(async () => {
+      startTransition(() => {
+        controls.query.refetch();
+        controls.setWaiting(true);
+      });
+      controls.setProps({ r: ref, p: { q: "a" } });
+    });
+    expect(calls).toHaveLength(1);
+    await act(async () => calls[0].resolve(["for a"]));
+    expect(controls.query).toMatchObject({ data: ["for a"], loading: false, error: null });
+
+    await act(async () => release());
+    await act(async () => {});
+    expect(calls).toHaveLength(1);
+    expect(controls.query).toMatchObject({ data: ["for a"], loading: false, error: null });
+  });
+
+  it.each([
+    ["data", (call) => call.resolve(["for a"]), { data: ["for a"], loading: false, error: null }],
+    ["error", (call) => call.reject(new TypeError("Failed to fetch")), { loading: false, error: expect.any(TypeError) }],
+  ])("drops the %s when it pauses inside a hidden Activity, so revealing it with the same query does not report it", async (_name, settle, settledShape) => {
+    const { ref, calls } = deferredReference();
+    const renders = [];
+    function Probe({ r, p }) {
+      const value = useQuery(r, p);
+      renders.push({ paused: r === null, q: p.q, data: value.data, loading: value.loading, error: value.error });
+      return null;
+    }
+    const view = render(h(Activity, { mode: "visible" }, h(Probe, { r: ref, p: { q: "a" } })));
+    await waitFor(() => expect(calls).toHaveLength(1));
+    await act(async () => settle(calls[0]));
+    expect(renders.at(-1)).toMatchObject(settledShape);
+
+    // Hidden, the effects are disconnected: the pause happens in a render alone.
+    const hiddenAt = renders.length;
+    view.rerender(h(Activity, { mode: "hidden" }, h(Probe, { r: null, p: { q: "" } })));
+    await act(async () => {});
+    expect(renders.slice(hiddenAt).some((r) => r.paused)).toBe(true);
+    for (const r of renders.slice(hiddenAt)) expect(r).toEqual({ paused: true, q: "", ...PAUSED });
+
+    const revealedAt = renders.length;
+    view.rerender(h(Activity, { mode: "visible" }, h(Probe, { r: ref, p: { q: "a" } })));
+    await waitFor(() => expect(calls).toHaveLength(2));
+    expect(renders.length).toBeGreaterThan(revealedAt);
+    for (const r of renders.slice(revealedAt)) {
+      expect(r).toEqual({ paused: false, q: "a", data: undefined, loading: true, error: null });
+    }
+    await act(async () => calls[1].resolve(["for a, again"]));
+    expect(renders.at(-1)).toMatchObject({ data: ["for a, again"], loading: false, error: null });
+  });
+
+  it("does not read the params, so params the wire cannot encode do not throw", async () => {
+    globalThis.fetch = vi.fn();
+    // A lone surrogate makes encodeURIComponent throw.
+    const { result, rerender } = renderHook(({ p }) => useQuery(null, p), { initialProps: { p: { q: "\uD800" } } });
+    const untouchable = {
+      get q() {
+        throw new Error("read the params");
+      },
+    };
+    rerender({ p: untouchable });
+    await act(async () => {});
+    expect(result.current).toMatchObject(PAUSED);
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+  });
+
+  it("neither throws nor fetches for params that cannot be shared (an array, an object value)", async () => {
+    globalThis.fetch = vi.fn();
+    const { result, rerender } = renderHook(({ p }) => useQuery(null, p), { initialProps: { p: [1, 2] } });
+    rerender({ p: { q: ["a"] } });
+    rerender({ p: { q: { nested: true } } });
+    await act(async () => {});
+    expect(result.current).toMatchObject(PAUSED);
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+  });
+
+  it("still fails for an undefined reference instead of pausing", () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    globalThis.fetch = vi.fn();
+    expect(() => renderHook(() => useQuery(undefined, { q: "" }))).toThrow(TypeError);
+    expect(globalThis.fetch).not.toHaveBeenCalled();
   });
 });

@@ -100,11 +100,12 @@ export function _makeQuery(descriptor: {
  * is true, `error` null and `data` the last value. A request for the same
  * params still in flight is joined, not sent twice.
  *
- * Issue #112 — a `null` reference pauses the hook: no request, and from the
- * first render with `null` `data` is `undefined`, `loading` `false` and
- * `error` `null`, whatever the params. Pausing drops the data and the outcome,
- * and a response still in flight is dropped. A reference after `null`
- * requests as usual (`loading` true from that render) and never reports an
+ * Issue #112 — a `null` reference pauses the hook: no request, the params
+ * not read, and from the first render with `null` `data` is `undefined`,
+ * `loading` `false` and `error` `null`. Pausing drops the data and the
+ * outcome, and a response still in flight is dropped; resuming to the same
+ * params while that request is still in flight joins it. A reference after
+ * `null` requests as usual (`loading` true from that render) and never reports an
  * outcome settled before the pause. `refetch()` while paused does nothing.
  * Write `useQuery(term ? searchUsers : null, { term })` to ask only when there
  * is something to ask.
