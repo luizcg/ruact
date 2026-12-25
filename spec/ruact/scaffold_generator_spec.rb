@@ -105,7 +105,7 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
     end
 
     it "sets ivars on GET actions with no explicit ruact_render call", :aggregate_failures do
-      expect(controller).to include("@posts = Post.order(id: :desc)")
+      expect(controller).to include("@posts = Post.order(Post.primary_key => :desc)")
       # No real `ruact_render` CALL (the doc comment mentions it inside backticks).
       expect(controller).not_to match(/^\s*ruact_render\b/)
     end
@@ -389,8 +389,8 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
       expect(query).to include("needle: needle")
     end
 
-    it "orders by id (no timestamps assumption)" do
-      expect(query).to include("scope.order(id: :desc)")
+    it "orders by the primary key (no timestamps assumption)" do
+      expect(query).to include("scope.order(Post.primary_key => :desc)")
       expect(query).not_to include("created_at")
     end
 
@@ -2478,34 +2478,40 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
   end
 
   # ---------------------------------------------------------------------------
-  # Issue #113 — the index and the search list rows in one order: `id`, highest
-  # first. The generated index expression and query run against SQLite, with
-  # and without a model default scope that orders the records itself.
+  # Issue #113 — the index and the search list rows in one order: the model's
+  # primary key (`id` in an ordinary app), highest first. The generated index
+  # expression and query run against SQLite, with and without a model default
+  # scope that orders the records itself, and with a key named `post_id`.
   # ---------------------------------------------------------------------------
   describe "a scaffolded index and search share one row order (Issue #113)", :story_22_113 do
     [{}, { shadcn: true }].each do |design|
-      it "orders the index and the search by id, highest first#{' (--shadcn)' if design[:shadcn]}",
+      it "orders the index and the search by the primary key, highest first#{' (--shadcn)' if design[:shadcn]}",
          :aggregate_failures do
         run_scaffold(%w[Post title:string body:text], design)
         controller = read("app/controllers/posts_controller.rb")
         query = read("app/queries/posts_query.rb")
 
-        expect(controller).to include("@posts = Post.order(id: :desc)")
+        expect(controller).to include("@posts = Post.order(Post.primary_key => :desc)")
         expect(controller).not_to include("Post.all")
-        expect(query).to include("scope.order(id: :desc)")
+        expect(query).to include("scope.order(Post.primary_key => :desc)")
       end
     end
 
     # Runs the generated `index` expression and `search_posts` in a separate
     # Ruby process (no Active Record state leaks into this suite) and returns
-    # the ids each one lists, in order.
-    def ids_in_order(default_scope:)
+    # the primary key column and the ids each one lists, in order. SQLite runs
+    # in strict mode, so a column the table lacks raises as on PostgreSQL or
+    # MySQL instead of being read as a string literal. With +prefixed_key+ the
+    # app sets `primary_key_prefix_type = :table_name_with_underscore`, so the
+    # table's key, created as Rails' migration creates it, is `post_id`.
+    def ids_in_order(default_scope: false, prefixed_key: false)
       run_scaffold(%w[Post title:string body:text])
       index_expr = read("app/controllers/posts_controller.rb")[/^\s*@posts = (.+)$/, 1]
       script = <<~RUBY
         require "active_record"
         require "json"
-        ActiveRecord::Base.establish_connection(adapter: "sqlite3", database: ":memory:")
+        ActiveRecord::Base.establish_connection(adapter: "sqlite3", database: ":memory:", strict: true)
+        #{'ActiveRecord::Base.primary_key_prefix_type = :table_name_with_underscore' if prefixed_key}
         ActiveRecord::Base.connection.create_table(:posts) do |t|
           t.string :title
           t.text :body
@@ -2521,6 +2527,7 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
         end
         query = PostsQuery.new
         print JSON.generate(
+          key: Post.primary_key,
           index: (#{index_expr}).map(&:id),
           blank: query.search_posts(q: "").map { |row| row[:id] },
           term: query.search_posts(q: "nota").map { |row| row[:id] }
@@ -2533,11 +2540,17 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
     end
 
     it "lists the same ids in the same order on the index, a blank search and a search keeping every record" do
-      expect(ids_in_order(default_scope: false)).to eq("index" => [3, 2, 1], "blank" => [3, 2, 1], "term" => [3, 2, 1])
+      expect(ids_in_order).to eq("key" => "id", "index" => [3, 2, 1], "blank" => [3, 2, 1], "term" => [3, 2, 1])
     end
 
     it "keeps a default scope's order first in both, id breaking its ties highest first" do
-      expect(ids_in_order(default_scope: true)).to eq("index" => [2, 3, 1], "blank" => [2, 3, 1], "term" => [2, 3, 1])
+      expect(ids_in_order(default_scope: true))
+        .to eq("key" => "id", "index" => [2, 3, 1], "blank" => [2, 3, 1], "term" => [2, 3, 1])
+    end
+
+    it "orders by the model's primary key when it is not named id (primary_key_prefix_type)" do
+      expect(ids_in_order(prefixed_key: true))
+        .to eq("key" => "post_id", "index" => [3, 2, 1], "blank" => [3, 2, 1], "term" => [3, 2, 1])
     end
   end
 

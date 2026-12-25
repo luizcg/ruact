@@ -13,8 +13,9 @@
 // while a term's first response is pending.
 //
 // Issue #113 — the index and a search that keeps the same records list them in
-// one order, highest id first, and clearing the box returns to it; a column
-// sort applies over that order, rows with equal values keeping it.
+// one order, highest id first, and clearing the box returns to it with the
+// records the search left out; a column sort applies over that order, rows with
+// equal values keeping it.
 import { expect, test } from "@playwright/test";
 
 const variants = [
@@ -484,21 +485,28 @@ for (const v of variants) {
       await expect(page.getByText("Searching…")).toHaveCount(0);
     }
 
+    // A record no search term of these cases matches (each term ends with the
+    // digits of `unique()`; this text has none): listed on opening the index and
+    // after clearing, never while searching.
+    const createOutsider = (page) => create(page, "Outside the search", "No term here.");
+
     test("opening the index, a search keeping the same records and its clearing list them highest id first", async ({ page }) => {
       const token = unique();
       const first = await create(page, `Café ${token}`, `Primeira nota ${token}`);
       const second = await create(page, `Livro ${token}`, `Segunda nota ${token}`);
-      const ids = [first, second];
+      const outsider = await createOutsider(page);
+      const ids = [first, second, outsider];
       expect(second).toBeGreaterThan(first);
+      expect(outsider).toBeGreaterThan(second);
 
       await openIndex(page);
-      await expect.poll(() => idsListed(page, ids)).toEqual([second, first]);
+      await expect.poll(() => idsListed(page, ids)).toEqual([outsider, second, first]);
 
       await searchFor(page, `nota ${token}`, 2);
       expect(await idsListed(page, ids)).toEqual([second, first]);
 
       await clearSearch(page);
-      await expect.poll(() => idsListed(page, ids)).toEqual([second, first]);
+      await expect.poll(() => idsListed(page, ids)).toEqual([outsider, second, first]);
     });
 
     test("a column sort applies over the default order through a search and its clearing, ties highest id first", async ({ page }) => {
@@ -507,25 +515,28 @@ for (const v of variants) {
       const betaFirst = await create(page, `Beta ${token}`, "The first beta.");
       const alpha = await create(page, `Alpha ${token}`, "The alpha.");
       const betaSecond = await create(page, `Beta ${token}`, "The second beta.");
-      const ids = [betaFirst, alpha, betaSecond];
+      const outsider = await createOutsider(page);
+      const ids = [betaFirst, alpha, betaSecond, outsider];
+      const without = (list) => list.filter((id) => id !== outsider);
       const sortByTitle = () => page.getByRole("button", { name: "Title", exact: true }).click();
 
       await openIndex(page);
-      await expect.poll(() => idsListed(page, ids)).toEqual([betaSecond, alpha, betaFirst]);
+      await expect.poll(() => idsListed(page, ids)).toEqual([outsider, betaSecond, alpha, betaFirst]);
 
+      // "Outside the search" sorts after the "Beta" titles.
       await sortByTitle();
-      const ascending = [alpha, betaSecond, betaFirst];
+      const ascending = [alpha, betaSecond, betaFirst, outsider];
       await expect.poll(() => idsListed(page, ids)).toEqual(ascending);
       await searchFor(page, token, 3);
-      expect(await idsListed(page, ids)).toEqual(ascending);
+      expect(await idsListed(page, ids)).toEqual(without(ascending));
       await clearSearch(page);
       await expect.poll(() => idsListed(page, ids)).toEqual(ascending);
 
       await sortByTitle();
-      const descending = [betaSecond, betaFirst, alpha];
+      const descending = [outsider, betaSecond, betaFirst, alpha];
       await expect.poll(() => idsListed(page, ids)).toEqual(descending);
       await searchFor(page, token, 3);
-      expect(await idsListed(page, ids)).toEqual(descending);
+      expect(await idsListed(page, ids)).toEqual(without(descending));
       await clearSearch(page);
       await expect.poll(() => idsListed(page, ids)).toEqual(descending);
     });
