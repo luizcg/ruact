@@ -47,7 +47,9 @@
 #      from the index and the search, present on show and edit; and the
 #      components those steps edited type-checked with TypeScript against
 #      React's types, the routes' generated server functions and typed
-#      stand-ins for the shadcn/ui parts (typecheck/ui/)
+#      stand-ins for the shadcn/ui parts (typecheck/ui/); issue #115 — a field
+#      added to the query's row method of an unpaged scaffold (Card) and a paged
+#      `--shadcn` one (Ticket), on the index and in the search
 #   6. the post, read back from the production database
 #   7. issue #108 — the Getting Started Home page (added after the scaffold)
 #      and the controller test Rails generates for it, from a clean checkout
@@ -66,7 +68,7 @@
 # ignored, like node_modules (issue #109).
 #
 # Needs Ruby, Node and network access for `rails new`'s bundle. Uses port 4193
-# and requires 5173 (Vite's) to be free. Each run works in a directory of its
+# (or CLEAN_BUILD_PORT) and requires 5173 (Vite's) to be free. Each run works in a directory of its
 # own, created here and never reused: a new child of CLEAN_BUILD_DIR (kept), or
 # a temporary directory outside the gem's tree (the gem's own rspec and
 # rubocop must not see it), removed after a run that passed. Nothing that
@@ -86,7 +88,7 @@ cd "$(dirname "$0")"
 HARNESS=$PWD
 GEM_ROOT=$(cd ../../.. && pwd)
 RAILS_VERSION=${RAILS_VERSION:-8.1}
-PORT=4193
+PORT=${CLEAN_BUILD_PORT:-4193}
 POST_TITLE="Built from a clean checkout $(date +%s)"
 
 # The app is generated and run on its own bundle, never this shell's.
@@ -303,7 +305,8 @@ git status --porcelain --untracked-files=all | cmp -s - "$WORK/status.before-bad
 echo "--per-page=0 stopped the generator before it wrote anything"
 # Issue #116 — the steps the guide (Full CRUD with Scaffold, "Leave a large
 # column out of the list") gives to take body out of the list and the search,
-# applied to an unpaged scaffold, a paged one and a paged --shadcn one.
+# applied to an unpaged scaffold, a paged one and a paged --shadcn one. Issue
+# #115 — the steps as the guide gives them for the one row definition.
 bin/rails generate ruact:scaffold Brief title:string body:text >"$WORK/scaffold-brief.log"
 bin/rails generate ruact:scaffold Report title:string body:text --per-page=3 >"$WORK/scaffold-report.log"
 bin/rails generate ruact:scaffold Bulletin title:string body:text --shadcn --per-page=3 >"$WORK/scaffold-bulletin.log"
@@ -316,12 +319,11 @@ edit = lambda do |path, from, to|
   abort "#{path}: the guide's step does not apply (#{from.inspect})" unless text.sub!(from, to)
   File.write(path, text)
 end
-# 1. The view's rows hash.
-edit.call("app/views/#{plural}/index.html.erb", %(, "body" => #{model.downcase}.body), "")
-# 2. The query's row and the columns the search matches.
-edit.call("app/queries/#{plural}_query.rb", /^ *body: record\.body\n/, "")
+# 1. The query: the row the index and each search send, and the columns the
+# search matches.
+edit.call("app/queries/#{plural}_query.rb", /^ *body: record\.body,\n/, "")
 edit.call("app/queries/#{plural}_query.rb", "%w[title body]", "%w[title]")
-# 3. The List: the row type, the Body header and its cell (a <th> and a
+# 2. The List: the row type, the Body header and its cell (a <th> and a
 # <td>, or with --shadcn a <TableHead> and the <TableCell> around a <span>).
 list = "app/javascript/components/#{model}List.tsx"
 edit.call(list, "; body: string | null }", " }")
@@ -332,8 +334,7 @@ else
   edit.call(list, %r{^ *<th>\n *<button type="button" onClick=\{\(\) => toggleSort\("body"\)\}>\n *Body\n *</button>\n *</th>\n}, "")
   edit.call(list, %r{^ *<td>\{String\(row\.body \?\? ""\)\}</td>\n}, "")
 end
-# 4. The DeleteDialog's own row type, which the List hands each row to.
-edit.call("app/javascript/components/#{model}DeleteDialog.tsx", "; body: string | null }", " }")
+# The DeleteDialog reads the title only, so it takes the row as it is.
 # Not read from the database either.
 select = "select(#{model}.column_names - %w[body])"
 if File.read("app/queries/#{plural}_query.rb").include?("def self.page")
@@ -342,6 +343,18 @@ else
   edit.call("app/controllers/#{plural}_controller.rb", "@#{plural} = #{model}.order(", "@#{plural} = #{model}.#{select}.order(")
   edit.call("app/queries/#{plural}_query.rb", "    scope.order(", "    scope.#{select}.order(")
 end
+RUBY
+done
+# Issue #115 — one row definition: a field added to the query's row method
+# reaches the index and the search, without and with pages.
+bin/rails generate ruact:scaffold Card title:string body:text >"$WORK/scaffold-card.log"
+bin/rails generate ruact:scaffold Ticket title:string body:text --shadcn --per-page=3 >"$WORK/scaffold-ticket.log"
+for plural in cards tickets; do
+  ruby - "$plural" <<'RUBY'
+path = "app/queries/#{ARGV[0]}_query.rb"
+text = File.read(path)
+abort "#{path}: no row method to add a field to" unless text.sub!("      id: record.id,\n", "      id: record.id,\n      shout: record.title.to_s.upcase,\n")
+File.write(path, text)
 RUBY
 done
 # Validations, so the browser check can submit an invalid record (issue #110)

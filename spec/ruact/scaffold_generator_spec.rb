@@ -126,10 +126,12 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
       expect(controller).to include("Post.find(params[:id])")
     end
 
-    it "keeps every FR96 SignedGlobalID surface COMMENTED (opt-in, not default)", :aggregate_failures do
-      expect(controller).to include("# @post = Ruact.locate_signed(params[:post_ref], for: :post_ref)")
-      expect(controller).to include("# @post_ref = Ruact.signed_global_id(post, for: :post_ref")
-      expect(controller).to include("# def publish")
+    # Issue #115 — the signed-reference alternative is in the scaffold guide;
+    # the controller says why the raw :id matters and points there.
+    it "keeps signed references out of the live code, and points at the guide", :aggregate_failures do
+      expect(controller).to include("Records are found by the `:id` in the URL")
+      expect(controller).to include('"Signed references" in the scaffold guide')
+      expect(controller).not_to include("# def publish")
       # No LIVE signed-id surface leaks (every occurrence is on a comment line).
       controller.each_line do |line|
         if line.include?("Ruact.signed_global_id") || line.include?("Ruact.locate_signed")
@@ -213,7 +215,7 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
       form = read("app/javascript/components/PostForm.jsx")
       expect(form).not_to include("__ruactContract")
       expect(form).not_to include("type PostRow")
-      expect(form).to include("forfeits")
+      expect(form).to include("Generated with --javascript: plain JavaScript")
     end
   end
 
@@ -370,13 +372,13 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
       expect(query).to start_with("# frozen_string_literal: true")
       expect(query).to include("class PostsQuery < ApplicationQuery")
       expect(query).to include("def search_posts(q:)")
-      expect(query).to include("private")
-      expect(query).to include("def as_row(record)")
+      expect(query).to include("def self.row(record)")
+      expect(query).not_to include("as_row")
     end
 
     it "searches string/text columns only (AC5)", :aggregate_failures do
       # string (title) + text (body) are searchable; published/views are NOT in
-      # the searched-columns list (they still appear in the as_row serialization).
+      # the searched-columns list (they still appear in the row).
       expect(query).to include("columns = %w[title body]")
       expect(query).to include("LIKE :needle ESCAPE '!'")
     end
@@ -499,7 +501,7 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
     it "drops the TS-only markers but keeps the table primitive + sort + search wiring", :aggregate_failures do
       expect(list).not_to include("type PostRow")
       expect(list).not_to include("__ruactContract")
-      expect(list).to include("forfeits the FR99")
+      expect(list).to include("Generated with --javascript: plain JavaScript")
       # the sort state + comparator are untyped in .jsx (no generic annotations)
       expect(list).to include("const [sort, setSort] = useState(null);")
       expect(list).to include("const DATE_KEYS = new Set([]);")
@@ -717,9 +719,12 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
       expect(form).to include("authorOptions?: { id: number; label: string }[]")
     end
 
-    it "documents the >threshold server-search combobox opt-in trail" do
-      form = read("app/javascript/components/PostForm.tsx")
-      expect(form).to include("server-search combobox")
+    # Issue #115 — the larger-table alternative is in the scaffold guide, named
+    # once in the controller rather than at each select.
+    it "points at the guide for a larger table, once, in the controller", :aggregate_failures do
+      controller = read("app/controllers/posts_controller.rb")
+      expect(controller.scan('"Choosing a reference" in the scaffold guide').size).to eq(1)
+      expect(read("app/javascript/components/PostForm.tsx")).not_to include("combobox")
     end
   end
 
@@ -737,7 +742,7 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
       expect(form).not_to include("__ruactContract")
       expect(form).not_to include("type PostRow")
       expect(form).not_to include(": FormEvent")
-      expect(form).to include("forfeits")
+      expect(form).to include("Generated with --javascript: plain JavaScript")
       expect(form).to include('import { Input } from "@/components/ui/input"')
       expect(form).to include('import { Textarea } from "@/components/ui/textarea"')
       expect(form).to include('import { Switch } from "@/components/ui/switch"')
@@ -804,7 +809,9 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
       expect(dialog).to include("<AlertDialog open={open} onOpenChange={onOpenChange}>")
       expect(dialog).to include("open: boolean;")
       expect(dialog).to include("onOpenChange: (open: boolean) => void;")
-      expect(dialog).to include("post: PostRow;")
+      # Issue #115 — only the field the title reads.
+      expect(dialog).to include("post: { title: string | null };")
+      expect(dialog).not_to include("PostRow")
       expect(dialog).to include("onConfirm: () => Promise<{ ok: boolean; error?: string }>;")
     end
 
@@ -975,7 +982,7 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
       expect(dialog).not_to include("__ruactContract")
       expect(dialog).not_to include("type PostRow")
       expect(dialog).not_to include("Promise<{ ok")
-      expect(dialog).to include("forfeits")
+      expect(dialog).to include("Generated with --javascript: plain JavaScript")
       expect(dialog).to include('from "@/components/ui/alert-dialog"')
       expect(dialog).to include("const res = await onConfirm();")
     end
@@ -1035,7 +1042,7 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
 
     it "coerces date/datetime/decimal row values to their wire+control type", :aggregate_failures do
       run_scaffold(%w[Event name:string starts_at:datetime on:date price:decimal])
-      index = read("app/views/events/index.html.erb")
+      index = read("app/queries/events_query.rb")
       # datetime → datetime-local-valid string (no seconds/offset)
       expect(index).to include('starts_at&.strftime("%Y-%m-%dT%H:%M")')
       # date → YYYY-MM-DD
@@ -1043,7 +1050,7 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
       # decimal (BigDecimal serializes as a string) → number, matching ts:number
       expect(index).to include("price&.to_f")
       # a scalar string column is NOT wrapped
-      expect(index).to include('"name" => event.name')
+      expect(index).to include("name: record.name,")
     end
 
     it "renders inline errors for a boolean field too" do
@@ -1566,8 +1573,8 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
         expect(spec_file).not_to match(/^\s*#\s*rails db:migrate/)
       end
 
-      it "states the model + migration are generated by delegation to resource (FR102)" do
-        expect(spec_file).to include("delegates them to Rails' own `resource` generator")
+      it "needs only a migration and a built client, as its comment says" do
+        expect(spec_file).to include("They need rspec-rails, `bin/rails db:migrate`, and a built client")
       end
     end
 
@@ -1749,9 +1756,10 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
         %w[PostList PostForm PostDeleteDialog].each do |name|
           body = read("app/javascript/components/#{name}.tsx")
           expect(body).to start_with(%("use client";))
-          expect(body).to include("type PostRow = {")
+          expect(body).to include("type PostRow = {") unless name == "PostDeleteDialog"
           expect(body).to include("export const __ruactContract")
         end
+        expect(read("app/javascript/components/PostDeleteDialog.tsx")).to include("post: { title: string | null };")
         # the contract prop sets, exactly as the shadcn variants declared
         expect(read("app/javascript/components/PostList.tsx")).to include('posts: "required"')
         expect(read("app/javascript/components/PostForm.tsx")).to include('initial: "optional"')
@@ -1766,7 +1774,7 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
           body = read("app/javascript/components/#{name}.jsx")
           expect(body).not_to include("__ruactContract")
           expect(body).not_to include("type PostRow")
-          expect(body).to include("forfeits")
+          expect(body).to include("Generated with --javascript: plain JavaScript")
           # still agnostic — no shadcn even in .jsx
           expect(body).not_to include("@/components/ui")
         end
@@ -1852,7 +1860,7 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
         run_scaffold(canonical, shadcn: true)
         %w[PostList PostForm PostDeleteDialog].each do |name|
           body = read("app/javascript/components/#{name}.tsx")
-          expect(body).to include("type PostRow = {")
+          expect(body).to include("type PostRow = {") unless name == "PostDeleteDialog"
           expect(body).to include("export const __ruactContract")
         end
       end
@@ -1867,7 +1875,7 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
           body = read("app/javascript/components/#{name}.jsx")
           expect(body).not_to include("type PostRow")
           expect(body).not_to include("__ruactContract")
-          expect(body).to include("forfeits")
+          expect(body).to include("Generated with --javascript: plain JavaScript")
           # still shadcn even untyped
           expect(body).to include("@/components/ui")
         end
@@ -2628,7 +2636,8 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
           expect(query).to include("def search_posts(q:, cursor: nil)")
           expect(query).to include("scope = scope.where(key.lt(cursor)) if cursor.present?")
           expect(query).to include("records = scope.reorder(key.desc).limit(PER_PAGE + 1).to_a")
-          expect(query).to include("{ rows: records.map { |record| as_row(record) }, next_cursor: next_cursor }")
+          expect(query)
+            .to include("{ rows: records.map { |record| self.class.row(record) }, next_cursor: next_cursor }")
         end
 
         it "asks the query while searching or past the first page, the first page's cursor left out",
@@ -2944,6 +2953,220 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
 
       expect(read(controller_path)).to include("include Ruact::Server")
       expect(read(spec_path)).to include(%("Accept" => "application/json"))
+    end
+  end
+
+  # Issue #115 — the generated files speak to the people who maintain the
+  # app: no planning ids or project shorthand, no explanation repeated per
+  # field, and one definition of the row the index and the search send.
+  describe "readable generated code, one list row (Issue #115)", :story_22_115 do
+    let(:every_type) do
+      %w[Post title:string body:text published:boolean views:integer price:decimal published_on:date
+         published_at:datetime author:references editor:references]
+    end
+
+    # The vocabulary of the project's plans, which an app's code has no use for.
+    let(:internal_reference) do
+      Regexp.union(
+        /\bStory\b/, /\bEpic\b/, /\bN?FR\d+/, /\bAC\d/, /\bADR\b/, /\bv2\b/, /Bucket[- _]?(?:2|two)/i,
+        /\bPhase[- ]?\d/i, /golden/i, /\b(?:9|1\d|2\d)\.\d+[a-z]?\b/, /\bD\d\b/, /\b(?:REQ|INV)-\d/,
+        /issue #\d/i, /#1\d\d\b/, /review round/i, /forfeit/i, /\bINERT\b/
+      )
+    end
+
+    # Every file a run writes, by path, the routes included.
+    def written_files(args, options, test_framework)
+      Dir.mktmpdir("ruact_scaffold_spec") do |root|
+        FileUtils.mkdir_p(File.join(root, "config"))
+        File.write(File.join(root, "config/routes.rb"), "Rails.application.routes.draw do\nend\n")
+        gen = described_class.new(args, options, destination_root: root)
+        allow(gen).to receive(:host_test_framework).and_return(test_framework)
+        silently do
+          %i[create_controller add_resource_route create_queries add_query_route create_views create_components
+             create_smoke_spec create_controller_test].each { |task| gen.public_send(task) }
+        end
+        paths = Dir.glob("**/*", base: root).select { |path| File.file?(File.join(root, path)) }
+        paths.to_h { |path| [path, File.read(File.join(root, path))] }
+      end
+    end
+
+    # The comment lines of +text+, comment markers dropped.
+    def comment_lines(text)
+      text.each_line.filter_map do |line|
+        line[%r{\A\s*(?://|#|<%#|\{/\*)\s?(.*)}, 1]&.strip
+      end
+    end
+
+    combinations = [{}, { shadcn: true }, { shadcn: true, skip_shadcn_check: true }].product(
+      [{}, { javascript: true }], [{}, { per_page: "3" }], %i[rspec test_unit]
+    )
+    combinations.each do |design, language, paging, framework|
+      label = design.merge(language).merge(paging)
+      context "with #{label.empty? ? 'the defaults' : label.inspect} under #{framework}" do
+        let(:options) { design.merge(language).merge(paging) }
+        let(:files) do
+          [every_type, %w[Tally count:integer flag:boolean], %w[Thing]].each_with_object({}) do |args, all|
+            all.merge!(written_files(args, options, framework))
+          end
+        end
+
+        it "writes no internal reference in any file", :aggregate_failures do
+          expect(files.keys).to include("app/controllers/posts_controller.rb", "app/queries/posts_query.rb",
+                                        "config/routes.rb")
+          files.each do |path, text|
+            text.each_line.with_index(1) do |line, number|
+              expect(line).not_to match(internal_reference), "#{path}:#{number}: #{line.strip}"
+            end
+          end
+        end
+
+        it "explains nothing twice in a file" do
+          files.each do |path, text|
+            repeated = comment_lines(text).select { |line| line.length > 20 }.tally.select { |_, n| n > 1 }
+            expect(repeated).to be_empty, "#{path} repeats #{repeated.keys.inspect}"
+          end
+        end
+      end
+    end
+
+    it "says no internal reference in its help or its messages", :aggregate_failures do
+      texts = described_class.class_options.values.filter_map(&:description)
+      texts << described_class.desc
+      gen = build(%w[Post title:string], shadcn: true)
+      texts << gen.missing_shadcn_message << gen.partial_shadcn_message
+      [%w[Post title:money], %w[Admin::Post title:string]].each do |args|
+        build(args)
+      rescue Thor::Error => e
+        texts << e.message
+      end
+      begin
+        build(%w[Post title:string], per_page: "0")
+      rescue Thor::Error => e
+        texts << e.message
+      end
+      expect(texts.size).to be > 10
+      texts.each { |text| expect(text).not_to match(internal_reference), text }
+    end
+
+    it "explains the row's conversions once, above the row, and only those its columns need", :aggregate_failures do
+      query = written_files(every_type, {}, :rspec)["app/queries/posts_query.rb"]
+      expect(query.scan("YYYY-MM-DD\"").size).to eq(1)
+      expect(query).to include("decimals as numbers")
+      plain = written_files(%w[Post title:string], {}, :rspec)["app/queries/posts_query.rb"]
+      expect(plain).not_to include("It sends")
+      form = written_files(every_type, {}, :rspec)["app/javascript/components/PostForm.tsx"]
+      expect(form.scan("holds a string").size).to eq(1)
+    end
+
+    it "types the delete dialog's record with the one field its title reads", :aggregate_failures do
+      designs = [{}, { shadcn: true }]
+      { %w[Post title:string body:text] => "post: { title: string | null };",
+        %w[Note body:text views:integer] => "note: { body: string | null };",
+        %w[Tally count:integer] => "tally: { id: number };" }.each do |args, type|
+        path = "app/javascript/components/#{args.first}DeleteDialog.tsx"
+        designs.each do |design|
+          dialog = written_files(args, design, :rspec)[path]
+          expect(dialog).to include(type)
+          expect(dialog).not_to include("#{args.first}Row")
+        end
+      end
+    end
+
+    it "builds the index's rows and each search's with the query's row method", :aggregate_failures do
+      [{}, { per_page: "3" }].each do |paging|
+        files = written_files(%w[Post title:string], paging, :rspec)
+        expect(files["app/views/posts/index.html.erb"])
+          .to include("<% rows = @posts.map { |post| PostsQuery.row(post) } %>")
+        query = files["app/queries/posts_query.rb"]
+        expect(query).to include("def self.row(record)")
+        expect(query.scan("self.class.row(record)").size).to eq(1)
+        expect(query).not_to match(/^\s*private\b/)
+      end
+    end
+
+    # Runs the generated index view's rows, the search and the edit view's
+    # record in a separate Ruby process on strict in-memory SQLite, for one
+    # record with every type, and returns them as the browser receives them
+    # (JSON) and by Ruby class. +edit_row+ changes the query's row method
+    # before it runs.
+    def rows_on_sqlite(paging, edit_row: nil)
+      run_scaffold(every_type, paging)
+      query_path = File.join(app_root, "app/queries/posts_query.rb")
+      File.write(query_path, edit_row.call(File.read(query_path))) if edit_row
+      controller = read("app/controllers/posts_controller.rb")
+      index_assign = controller[/def index\n(?:\s*#.*\n)*\s*(@posts.+)$/, 1]
+      rows_expr = read("app/views/posts/index.html.erb")[/<% rows = (.+) %>/, 1]
+      initial_expr = read("app/views/posts/edit.html.erb")[/<% initial = (.+) %>/, 1]
+      raise "the index, its view or the edit view changed shape" unless index_assign && rows_expr && initial_expr
+
+      script = <<~RUBY
+        require "active_record"
+        require "json"
+        ActiveRecord::Base.establish_connection(adapter: "sqlite3", database: ":memory:", strict: true)
+        ActiveRecord::Base.connection.create_table(:posts) do |t|
+          t.string :title
+          t.text :body
+          t.boolean :published
+          t.integer :views
+          t.decimal :price, precision: 10, scale: 2
+          t.date :published_on
+          t.datetime :published_at
+          t.integer :author_id
+          t.integer :editor_id
+        end
+        class Post < ActiveRecord::Base; end
+        class ApplicationQuery; end
+        load #{query_path.inspect}
+        record = Post.create!(title: "A note", body: "Long text", published: true, views: 2**60,
+                              price: BigDecimal("12.50"), published_on: Date.new(2026, 12, 25),
+                              published_at: Time.utc(2026, 12, 25, 9, 30, 15), author_id: 7, editor_id: nil)
+        #{index_assign}
+        rows = #{rows_expr}
+        result = PostsQuery.new.search_posts(q: "note")
+        search = result.is_a?(Hash) ? result[:rows] : result
+        @post = Post.find(record.id)
+        initial = #{initial_expr}
+        classes = ->(row) { row.to_h { |key, value| [key.to_s, value.class.name] } }
+        print JSON.generate(index: rows, search: search, edit: [initial],
+                            index_classes: rows.map(&classes), search_classes: search.map(&classes),
+                            edit_classes: [classes.call(initial)])
+      RUBY
+      out, err, status = Open3.capture3(RbConfig.ruby, stdin_data: script)
+      raise "the row script failed: #{err}" unless status.success?
+
+      JSON.parse(out)
+    end
+
+    [{}, { per_page: "3" }].each do |paging|
+      context(paging.empty? ? "without pages" : "with --per-page") do
+        it "sends the same row from the index and the search, as the edit view serializes the record",
+           :aggregate_failures do
+          result = rows_on_sqlite(paging)
+          expect(result["index"]).to eq(result["search"])
+          expect(result["index_classes"]).to eq(result["search_classes"])
+          # The fields and values the list received before the row method:
+          # the edit view still builds them inline, from the same conversions.
+          expect(result["index"]).to eq(result["edit"])
+          expect(result["index_classes"]).to eq(result["edit_classes"])
+          expect(result["index"].first).to eq(
+            "id" => 1, "title" => "A note", "body" => "Long text", "published" => true, "views" => 2**60,
+            "price" => 12.5, "published_on" => "2026-12-25", "published_at" => "2026-12-25T09:30",
+            "author_id" => 7, "editor_id" => nil
+          )
+          expect(result["index_classes"].first).to include("views" => "Integer", "price" => "Float",
+                                                           "published_at" => "String", "published" => "TrueClass")
+        end
+
+        it "carries a field added to the row method on the index and in the search", :aggregate_failures do
+          add_field = lambda do |query|
+            query.sub("      id: record.id,\n", "      id: record.id,\n      slug: record.title.parameterize,\n")
+          end
+          result = rows_on_sqlite(paging, edit_row: add_field)
+          expect(result["index"].first).to include("slug" => "a-note")
+          expect(result["search"].first).to include("slug" => "a-note")
+          expect(result["edit"].first).not_to have_key("slug")
+        end
+      end
     end
   end
 end

@@ -15,6 +15,10 @@
 // applied by ./run to Brief (unpaged), Report (paged) and Bulletin (paged,
 // `--shadcn`): the body is absent from the index and the search, present on
 // show and edit.
+//
+// Issue #115 — the list's row is defined once, in the query's row method: a
+// field ./run added there for Card (unpaged) and Ticket (paged, `--shadcn`)
+// reaches the index page and each search response.
 import { execFileSync } from "node:child_process";
 import { expect, test } from "@playwright/test";
 
@@ -518,5 +522,32 @@ for (const resource of [
     await expect(page.locator("body")).toContainText(`Large body ${token}`);
     await page.goto(`/${resource.plural}/${id}/edit`);
     await expect(page.getByLabel("Body")).toHaveValue(body);
+  });
+}
+
+// One row definition: a field added to the query's row method.
+for (const resource of [
+  { model: "Card", plural: "cards", Plural: "Cards" },
+  { model: "Ticket", plural: "tickets", Plural: "Tickets" },
+]) {
+  test(`${resource.model}: a field added to the row method reaches the index and the search (issue #115)`, async ({ page }) => {
+    const token = unique();
+    const [id] = rails(`r = ${resource.model}.create!(title: "Row ${token}", body: "Body ${token}")
+      puts [r.id].to_json`);
+    const shout = `ROW ${token.toUpperCase()}`;
+
+    const index = await page.request.get(`/${resource.plural}`);
+    expect(index.ok()).toBe(true);
+    const html = await index.text();
+    expect(html).toContain(`Row ${token}`);
+    expect(html).toContain(shout);
+
+    await page.goto(`/${resource.plural}`);
+    await expect(page.getByRole("cell", { name: `Row ${token}`, exact: true })).toBeVisible();
+    const response = page.waitForResponse((r) => new URL(r.url()).pathname === `/q/search${resource.Plural}`);
+    await page.getByRole("searchbox").fill(token);
+    const json = await (await response).json();
+    const rows = Array.isArray(json) ? json : json.rows;
+    expect(rows).toEqual([{ id, title: `Row ${token}`, body: `Body ${token}`, shout }]);
   });
 }

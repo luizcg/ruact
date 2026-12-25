@@ -65,7 +65,8 @@ module Ruact
                             banner: "field:type field:type"
 
       class_option :javascript, type: :boolean, default: false,
-                                desc: "Emit untyped .jsx components instead of typed .tsx (forfeits FR99/FR100)"
+                                desc: "Emit untyped .jsx components instead of typed .tsx (no TypeScript types, " \
+                                      "no check of the props an ERB view passes)"
 
       # Story 14.5 (FR103b) — the explicit opt-in to the Epic 10 shadcn/ui design
       # system. Without it the scaffold emits design-system-agnostic components
@@ -74,8 +75,8 @@ module Ruact
       # ({#check_shadcn_setup}) runs. The pre-flight + `--skip-shadcn-check` are
       # meaningful ONLY under this flag (the default path never runs them).
       class_option :shadcn, type: :boolean, default: false,
-                            desc: "Opt in to the shadcn/ui design system: emit the Epic 10 " \
-                                  "DataTable/Form/AlertDialog components and run the shadcn dependency pre-flight"
+                            desc: "Opt in to the shadcn/ui design system: emit Table/Form/AlertDialog " \
+                                  "components built on shadcn/ui and check that its parts are installed"
 
       class_option :skip_shadcn_check, type: :boolean, default: false,
                                        desc: "Under --shadcn, skip the shadcn/ui dependency pre-flight and write " \
@@ -87,7 +88,7 @@ module Ruact
       class_option :per_page, type: :string, banner: "N",
                               desc: "Page the list and the search: at most N rows per response, by primary key"
 
-      desc "Generates a complete CRUD skeleton (controller, route, ERB views, React components) on the v2 contract"
+      desc "Generates a complete CRUD skeleton (model, controller, routes, query, ERB views, React components)"
 
       # Story 10.3 — the shadcn Form view-model helpers (import predicates, prop
       # signature, `references` options). Module-housed so they don't register as
@@ -579,9 +580,11 @@ module Ruact
         end
 
         # A Ruby hash literal serializing +var+ to plain row values (string keys),
-        # used by the index/edit ERB views — no `as_json` in the view. Each value
-        # is shaped so the wire value matches both the declared FR99 `<Model>Row`
-        # type AND the form input that binds it (see {#row_value_expr}).
+        # used by the edit ERB view — no `as_json` in the view. Each value is
+        # shaped so the wire value matches both the declared `<Model>Row` type
+        # AND the form input that binds it (see {#row_value_expr}). The index
+        # and the search build theirs with the generated query's `row` class
+        # method, from the same {#row_value_expr} (issue #115).
         def serialized_row(var)
           pairs = [%("id" => #{var}.id)]
           pairs += scaffold_attributes.map { |attr| %("#{attr.column_name}" => #{row_value_expr(var, attr)}) }
@@ -601,6 +604,46 @@ module Ruact
           when :date then "#{base}&.iso8601"
           when :datetime then %(#{base}&.strftime("%Y-%m-%dT%H:%M"))
           else attr.type == "decimal" ? "#{base}&.to_f" : base
+          end
+        end
+
+        # Issue #115 — the type of the record prop of the delete dialog: only
+        # the field its title reads ({#display_attribute}), so a row without
+        # another column still type-checks there.
+        def delete_dialog_record_type
+          attr = scaffold_attributes.find { |a| a.column_name == display_attribute }
+          field = attr ? "#{attr.column_name}: #{attr.ts_type} | null" : "id: number"
+          "{ #{field} }"
+        end
+
+        # Issue #115 — the comment above the query's `row` method: what the row
+        # is for and, once for every column, how its values are converted (see
+        # {#row_value_expr}).
+        def row_comment
+          dates = []
+          dates << %(dates as "YYYY-MM-DD") if scaffold_attributes.any? { |a| a.control == :date }
+          dates << %(times as "YYYY-MM-DDTHH:MM") if scaffold_attributes.any? { |a| a.control == :datetime }
+          sends = []
+          sends << "#{dates.join(' and ')}, as the form's inputs take them" if dates.any?
+          if scaffold_attributes.any? { |a| a.type == "decimal" }
+            sends << "decimals as numbers, where a BigDecimal would arrive as a string"
+          end
+          list = "#{class_name}List"
+          text = "One row of #{list}, for the index view and for each search, so both send " \
+                 "the same fields. A field added here reaches both; #{list} shows it once you " \
+                 "add its column there."
+          text += " It sends #{sends.join('; ')}." if sends.any?
+          word_wrap(text, 76)
+        end
+
+        # Splits +text+ into lines of at most +width+ characters, at spaces.
+        def word_wrap(text, width)
+          text.split.each_with_object([]) do |word, lines|
+            if lines.empty? || "#{lines.last} #{word}".length > width
+              lines << word
+            else
+              lines[-1] = "#{lines.last} #{word}"
+            end
           end
         end
 

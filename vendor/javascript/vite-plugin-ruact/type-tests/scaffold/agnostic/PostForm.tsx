@@ -1,25 +1,18 @@
 "use client";
 
-// Post form — shared by `new` (initial == null) and `edit` (initial
-// == the serialized record). DESIGN-SYSTEM-AGNOSTIC (Story 14.4 / FR103): every
-// field renders a plain, native HTML control mapped to its attribute type
-// (input / textarea / checkbox / select), labelled, with the FR98 server error
-// on a line of its own beneath it — NO shadcn/ui, NO Tailwind, browser-default
-// styling. A field with an error is marked `aria-invalid` and described by its
-// messages (`aria-describedby`); a `references` field also shows what Rails
-// reports on the association (a required `belongs_to` reports on `author`, not
-// `author_id`).
-// Submits through the v2 action accessors: createPost (POST /posts) or
-// updatePost (PATCH /posts/:id). On success the controller drives navigation
-// SERVER-SIDE via `redirect_to` (the `$redirect` the runtime follows) — there is
-// no client URL building here. On a validation failure the SAME response carries
-// the FR98 attribute-keyed `errors` map, surfaced inline per field (the client
-// stays on the form). A request that fails gives the form back with the draft
-// and a message saying whether the record may already be saved. (The richer
-// shadcn controls are the opt-in `--shadcn` path — Story 14.5.)
+// Post form, shared by new (no `initial`) and edit (`initial` is the
+// record). Each field renders the native control of its type (input, textarea,
+// checkbox or select) with its label, and the server's validation messages on
+// lines of their own beneath it: the field is then `aria-invalid` and
+// described by them (`aria-describedby`). A reference field also shows the
+// messages Rails puts on the association (a required `belongs_to` reports on
+// `author`, not `author_id`).
 //
-// Client-side validation is intentionally NOT here — it is server-only with a
-// full round-trip. The controlled `useState` keeps this dependency-free.
+// It saves through createPost or updatePost. On success the controller's
+// `redirect_to` decides where the browser goes; on a validation failure the
+// form stays, with the messages. A request that fails gives the form back with
+// what was typed, and says whether the record may already be saved.
+// Validation runs on the server only.
 import { useState, type FormEvent } from "react";
 import { createPost, updatePost } from "@/.ruact/server-functions";
 
@@ -27,10 +20,10 @@ type PostRow = { id: number; title: string | null; body: string | null; publishe
 
 type SaveFailure = { message: string; mayBeSaved: boolean };
 
-// FR100 — opt-in call-site contract: `initial` is OPTIONAL (`new` omits it,
-// `edit` passes the serialized record); each `references` field adds an
-// optional `<name>Options` prop the new/edit views pass. A typo'd prop name
-// fails at preprocess time instead of silently arriving as `undefined`.
+// The props an ERB view may pass: `initial` (edit passes it, new does not) and
+// the choices of each reference field. ruact checks each <PostForm> tag
+// against them when it compiles the view, so a misspelled prop fails there
+// instead of arriving as `undefined`.
 export const __ruactContract = {
   props: { initial: "optional", authorOptions: "optional" },
 };
@@ -55,26 +48,17 @@ function __saveFailure(error: unknown, editing: boolean): SaveFailure {
 }
 
 export function PostForm({ initial = null, authorOptions = [] }: { initial?: PostRow | null; authorOptions?: { id: number; label: string }[] }) {
-  // String-valued state: native controls bind `string` (numbers + refs arrive on
-  // the row as numbers, so coerce here). The controller re-coerces.
+  // Each field but a boolean one holds a string, the value its input binds:
+  // numbers and references arrive as numbers and become strings here, and
+  // Active Record casts them back on save.
   const [title, setTitle] = useState(String(initial?.title ?? ""));
-  // String-valued state: native controls bind `string` (numbers + refs arrive on
-  // the row as numbers, so coerce here). The controller re-coerces.
   const [body, setBody] = useState(String(initial?.body ?? ""));
   const [published, setPublished] = useState(Boolean(initial?.published ?? false));
-  // String-valued state: native controls bind `string` (numbers + refs arrive on
-  // the row as numbers, so coerce here). The controller re-coerces.
   const [views, setViews] = useState(String(initial?.views ?? ""));
-  // String-valued state: native controls bind `string` (numbers + refs arrive on
-  // the row as numbers, so coerce here). The controller re-coerces.
   const [publishedOn, setPublishedOn] = useState(String(initial?.published_on ?? ""));
-  // String-valued state: native controls bind `string` (numbers + refs arrive on
-  // the row as numbers, so coerce here). The controller re-coerces.
   const [publishedAt, setPublishedAt] = useState(String(initial?.published_at ?? ""));
-  // String-valued state: native controls bind `string` (numbers + refs arrive on
-  // the row as numbers, so coerce here). The controller re-coerces.
   const [authorId, setAuthorId] = useState(String(initial?.author_id ?? ""));
-  // FR98 — keyed { [attr]: string[] }; `{}` means "no errors" (always present).
+  // The server's validation messages by attribute; `{}` when there are none.
   const [errors, setErrors] = useState<Record<string, string[]>>({});
   const [saving, setSaving] = useState(false);
   // A request that failed: what the form says about it (null: none).
@@ -279,11 +263,6 @@ export function PostForm({ initial = null, authorOptions = [] }: { initial?: Pos
 
       <p>
         <label htmlFor="author_id">Author</label>
-        {/* Eager native <select> of controller-provided options (ivar → `authorOptions`
-            prop). For a parent set larger than the generator's REFERENCE_OPTIONS_LIMIT,
-            swap this for a server-search combobox backed by a parent-options read
-            query (opt-in follow-up — that query is out of this scaffold's scope
-            since the parent model isn't scaffolded here). */}
         <select
           id="author_id"
           value={authorId}

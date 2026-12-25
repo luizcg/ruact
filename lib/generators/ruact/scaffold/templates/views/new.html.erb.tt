@@ -1,4 +1,4 @@
-<%%# <%= class_name %> new — the shared form in create mode (no initial data). %>
+<%%# <%= class_name %> new: the shared form, empty. %>
 <% reference_attributes.each do |ref| -%>
 <%% <%= ref.options_ivar %> = @<%= ref.options_ivar %> %>
 <% end -%>

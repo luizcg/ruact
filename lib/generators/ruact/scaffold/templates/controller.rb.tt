@@ -1,59 +1,51 @@
 # frozen_string_literal: true
 
-# <%= controller_class_name %>Controller — a complete CRUD on the v2 route-driven contract.
+# The <%= plural_name %> pages, and the writes the React components call.
 #
-# `include Ruact::Controller` makes this controller's pages ruact pages — the
-# install no longer puts it on ApplicationController (Story 17.0g: island mode
-# is the default; in whole-app mode, `ruact:install --app`, including it again
-# here is a no-op). `include Ruact::Server` then gives it two behaviours:
+# `Ruact::Controller` renders this controller's views through ruact. (An app
+# installed with `ruact:install --app` includes it in ApplicationController
+# already; including it again here does nothing.) The GET actions only set
+# instance variables: the matching .html.erb view renders the components.
 #
-#   - GET actions (index/show/new/edit) need NO explicit `ruact_render` —
-#     Ruact::Controller#default_render activates the RSC pipeline implicitly
-#     whenever a matching .html.erb exists. The actions just set ivars.
+# `Ruact::Server` lets the components call create, update and destroy as
+# create<%= class_name %>, update<%= class_name %> and destroy<%= class_name %> from `@/.ruact/server-functions`.
+# Such a call answers JSON: `redirect_to` becomes `{ "$redirect": path }`,
+# which the client follows, and `ruact_errors` sends the validation messages
+# by attribute. It is included after ApplicationController's
+# `protect_from_forgery`, so the CSRF check runs before these actions.
 #
-#   - NON-GET actions (create/update/destroy) are the v2 SERVER FUNCTIONS:
-#     exposed because the route is non-GET on a Ruact::Server controller. The
-#     route-driven codegen emits their JS accessors (create<%= class_name %> /
-#     update<%= class_name %> / destroy<%= class_name %>). On success they
-#     drive navigation server-side via `redirect_to` (the override emits
-#     `{ "$redirect": "<path>" }`, which the runtime follows); on a validation
-#     failure they surface an always-present, attribute-keyed `errors` map via
-#     `ruact_errors` (FR98). The navigation decision lives HERE, not in React.
-#
-# NOTE: `include Ruact::Server` must come AFTER `protect_from_forgery` (inherited
-# from ApplicationController) so the CSRF check precedes these actions.
+# Records are found by the `:id` in the URL, so a visitor can ask for any id.
+# Once the app has users, find through what the current user may reach, or
+# hand out signed references (see "Signed references" in the scaffold guide).
 class <%= controller_class_name %>Controller < ApplicationController
   include Ruact::Controller
   include Ruact::Server
 
-  # --- GET pages (rendered as RSC) -----------------------------------------
-
   def index
 <% if paginated? -%>
-    # The first page, cut as <%= query_class_name %>#<%= query_search_method %> cuts its pages:
-    # <%= class_name %>List asks that query for the pages after it.
+    # The first page, cut by <%= query_class_name %>.page as each later page is.
     @<%= plural_name %>, @next_cursor = <%= query_class_name %>.page(<%= class_name %>.all)
 <% else -%>
-    # Highest primary key first (`id` in an ordinary app), the order
-    # <%= query_class_name %>#<%= query_search_method %> uses, so a search that keeps the same records
-    # lists them in the same order. A default scope's own order still comes
-    # first, with the primary key breaking its ties. `arel_table` quotes any key
-    # name, which `order(key => :desc)` rejects unless it looks like a column.
+    # Highest primary key first (`id` in an ordinary app), the order the search
+    # uses, so a search that keeps the same records lists them the same way. A
+    # default scope's own order still comes first, with the primary key
+    # breaking its ties. `arel_table` quotes any key name, which
+    # `order(key => :desc)` rejects unless it looks like a column.
     @<%= plural_name %> = <%= class_name %>.order(<%= class_name %>.arel_table[<%= class_name %>.primary_key].desc)
 <% end -%>
   end
 
   def show
     @<%= singular_name %> = <%= class_name %>.find(params[:id])
-    # FR96 opt-in (tamper-proof reference): resolve from a signed, purpose-scoped
-    # token instead of a raw, forgeable :id. Mint the token in create/update below.
-    # @<%= singular_name %> = Ruact.locate_signed(params[:<%= singular_name %>_ref], for: :<%= singular_name %>_ref)
   end
 
   def new
+<% if reference_attributes.any? -%>
+    # The choices of each reference field (edit loads the same): at most <%= reference_options_limit + 1 %>
+    # records, labelled by name, title or to_s. For a larger table, see
+    # "Choosing a reference" in the scaffold guide.
+<% end -%>
 <% reference_attributes.each do |ref| -%>
-    # Story 10.3 (AC6) — parent options for the <%= ref.name %> <Select> (ivar → prop,
-    # capped at <%= reference_options_limit %>+1). Labels: name → title → to_s.
     @<%= ref.options_ivar %> = <%= reference_options_expr(ref) %>
 <% end -%>
   end
@@ -65,18 +57,12 @@ class <%= controller_class_name %>Controller < ApplicationController
 <% end -%>
   end
 
-  # --- Writes (v2 actions → Bucket 2 JSON / $redirect) ---------------------
-
   def create
     <%= singular_name %> = <%= class_name %>.new(<%= singular_name %>_params)
     if <%= singular_name %>.save
-      # FR96 opt-in: hand the client a signed, scoped, expiring handle to the
-      # saved record instead of a raw id (rides the Bucket-2 JSON as a String).
-      # @<%= singular_name %>_ref = Ruact.signed_global_id(<%= singular_name %>, for: :<%= singular_name %>_ref, expires_in: 1.hour)
       redirect_to <%= singular_name %>
     else
-      # FR98 — the always-present, attribute-keyed `errors` map. The form
-      # surfaces it inline (no redirect — the client stays on the form).
+      # The form shows each message under its field and stays open.
       ruact_errors(<%= singular_name %>)
       @ok = false
     end
@@ -85,7 +71,6 @@ class <%= controller_class_name %>Controller < ApplicationController
   def update
     <%= singular_name %> = <%= class_name %>.find(params[:id])
     if <%= singular_name %>.update(<%= singular_name %>_params)
-      # @<%= singular_name %>_ref = Ruact.signed_global_id(<%= singular_name %>, for: :<%= singular_name %>_ref, expires_in: 1.hour)
       redirect_to <%= singular_name %>
     else
       ruact_errors(<%= singular_name %>)
@@ -95,40 +80,23 @@ class <%= controller_class_name %>Controller < ApplicationController
 
   def destroy
     <%= singular_name %> = <%= class_name %>.find(params[:id])
-    # `destroy!` (bang) so a destroy aborted by a callback RAISES
-    # `ActiveRecord::RecordNotDestroyed` instead of silently returning false —
-    # otherwise `@ok = true` below would lie. A `restrict_with_exception`
-    # foreign key raises `ActiveRecord::DeleteRestrictionError` either way. Both
-    # are shaped by the gem's structured-error middleware into the dev/prod
-    # failure response the dialog surfaces inline — do NOT catch them here.
+    # `destroy!` raises when a callback or a restricted association stops the
+    # delete, so the answer never says ok for a record that is still there.
+    # The dialog shows the failure: the exception's message in development, a
+    # generic one in production.
     <%= singular_name %>.destroy!
-    # DataTable in-list default (golden): NO redirect — the List removes the row
-    # in place from this `{ ok: true }` Bucket-2 JSON.
+    # The list removes the row in place on this `{ ok: true }` answer.
     @ok = true
     @id = <%= singular_name %>.id
-    # Delete-from-show alternative — land back on the index instead (the
-    # destroy<%= class_name %> accessor follows the emitted `$redirect` automatically):
+    # To land on the index instead, as a delete from the show page would:
     # redirect_to <%= plural_name %>_url
   end
 
-  # --- FR96 opt-in: a reference addressed ONLY by a signed token -------------
-  # Uncomment this action AND a matching `collection { post :publish }` route to
-  # expose an endpoint that takes NO raw :id — the record is recovered purely
-  # from the tamper-proof, purpose-scoped, expiring token minted in create/update
-  # above. A forged/expired/wrong-purpose token raises
-  # Ruact::InvalidSignedGlobalIDError → a clean structured 400 (no raw-id trust).
-  #
-  # def publish
-  #   <%= singular_name %> = Ruact.locate_signed(params[:<%= singular_name %>_ref], for: :<%= singular_name %>_ref)
-  #   <%= singular_name %>.update(published: true)
-  #   @ok = true
-  #   @id = <%= singular_name %>.id
-  # end
-
   private
 
-  # Strong-params-style reader: each attribute is read explicitly.<% if scaffold_attributes.any?(&:boolean?) %> A boolean
-  # field is coerced to a real boolean (it may arrive as "true"/"on" over the wire).<% end %>
+  # Only these attributes are read from the request, so a client cannot set
+  # any other column.<% if scaffold_attributes.any?(&:boolean?) %> A boolean may arrive as the string "true" or "on":
+  # the cast makes it a real boolean.<% end %>
   def <%= singular_name %>_params
     {
 <% scaffold_attributes.each do |attr| -%>

@@ -1,6 +1,5 @@
-<%%# <%= class_name %> show — a PLAIN Rails view (no React component). It still goes
-    through the RSC pipeline — the HTML becomes host React elements in the Flight
-    tree — so "just Rails" and React components sit in one React application. %>
+<%%# <%= class_name %> show: a plain Rails view, no React component. ruact renders it
+    too, so the page can hold components beside the HTML. %>
 <article style="font-family:system-ui,sans-serif;max-width:640px;margin:2rem auto;padding:0 1rem">
   <p style="margin-bottom:4px"><a href="/<%= plural_name %>">← All <%= plural_name %></a></p>
 

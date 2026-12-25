@@ -1,31 +1,16 @@
 "use client";
 
-// Post delete confirmation — a CONTROLLED, DESIGN-SYSTEM-AGNOSTIC
-// dialog (Story 14.4 / FR103) built on the native HTML <dialog> element — NO
-// shadcn/ui, NO Radix, NO Tailwind. The PARENT owns `open` and provides
-// `onConfirm`; this component owns only its local submit/error state and drives
-// the native modal off the `open` prop (`showModal()`/`close()`). `onConfirm`
-// performs the destroyPost call (DELETE /posts/:id) and reports `{ ok, error? }`:
-//
-//   - on success the parent closes the dialog (in-list removal of the row, or the
-//     server-driven `$redirect` the runtime follows) — no URL is built here;
-//   - on failure the dialog STAYS OPEN and shows the message inline (the gem's
-//     structured-error shape: the exception message in development, the generic
-//     server message in production).
-//
-// There is no Rails `method=delete` fallback — the destroyPost action is the
-// only path. Cancel closes via `onOpenChange(false)`; Escape fires the native
-// `close` event, which we forward to `onOpenChange(false)` to keep the parent
-// state in sync. (The shadcn AlertDialog styling is the opt-in `--shadcn` path —
-// Story 14.5.)
+// Post delete confirmation, on the native <dialog> element (no design
+// system). The list owns `open` and passes `onConfirm`, which calls
+// destroyPost and reports `{ ok, error? }`. On success the list closes the
+// dialog and drops the row; on failure the dialog stays open with the message
+// (the exception's in development, a generic one in production). Cancel closes
+// it without deleting, and so does Escape: the dialog's `close` event tells the
+// list through `onOpenChange(false)`.
 import { useEffect, useRef, useState } from "react";
 
-type PostRow = { id: number; title: string | null; body: string | null; published: boolean | null; views: number | null; published_on: string | null; published_at: string | null; author_id: number | null };
-
-// FR100 — opt-in call-site contract. INERT for this component: it is rendered
-// only from PostList.tsx (JSX), never from an ERB `<Component>` tag,
-// so the 13.5 preprocess validator never runs against it. Retained for uniformity
-// with the List/Form.
+// The props an ERB view would pass. PostList renders this dialog itself, so
+// ruact has no view tag to check against them.
 export const __ruactContract = {
   props: { post: "required" },
 };
@@ -38,7 +23,7 @@ export function PostDeleteDialog({
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  post: PostRow;
+  post: { title: string | null };
   onConfirm: () => Promise<{ ok: boolean; error?: string }>;
 }) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
@@ -54,8 +39,7 @@ export function PostDeleteDialog({
   }, [open]);
 
   async function handleConfirm(event: { preventDefault: () => void }) {
-    // The PARENT closes the dialog (via onOpenChange) only after a successful
-    // delete; a failure leaves it open with the message.
+    // The list closes the dialog after a success; a failure leaves it open.
     event.preventDefault();
     setError(null);
     setSubmitting(true);
