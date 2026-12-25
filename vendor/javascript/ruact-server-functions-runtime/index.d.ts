@@ -89,10 +89,16 @@ export function _makeQuery(descriptor: {
  * failure, while `data` keeps the last successful value. A superseded
  * in-flight response is dropped.
  *
- * Issue #111 — `refetch()` runs the request again with the latest params (a
- * retry after a failure). It is the same function on every render; while it
- * runs `loading` is true, `error` null and `data` the last value. A request
- * for the same params still in flight is joined, not sent twice.
+ * Issue #111 — `loading` and `error` describe the request of the current
+ * reference, params and refetch attempt on every render: from the render
+ * where any of them changes, `loading` is true and `error` null until that
+ * request settles, and `data` keeps the last value. An outcome settled for an
+ * earlier request is never reported.
+ *
+ * `refetch()` runs the request again with the latest params (a retry after a
+ * failure). It is the same function on every render; while it runs `loading`
+ * is true, `error` null and `data` the last value. A request for the same
+ * params still in flight is joined, not sent twice.
  *
  * Story 9.6 — identical concurrent calls (same reference + same params,
  * order-independent) share ONE in-flight request. Dedup is in-flight only:

@@ -2269,6 +2269,15 @@ It takes no arguments and returns nothing: a retry of the current request, not
 a fetch with other params, and not a second way (a promise) to read a result
 the state already carries.
 
+**The current request only.** `loading` and `error` describe the request of
+the current reference, params and refetch attempt on every render. The state
+names the request it settled for; a render whose reference, params or attempt
+moved on reports `loading: true` and `error: null` at once, with `data` kept,
+instead of waiting for the effect to reset them. Before this, the render where
+the params changed still handed out the previous request's `error`, so a List
+could show, for one committed render, an alert naming a term whose request had
+not started.
+
 **Why.** The scaffold's list shows a Retry button after a failed search. Without
 `refetch`, retrying the same term meant changing the reference's identity in
 generated code, which also defeats de-duplication.

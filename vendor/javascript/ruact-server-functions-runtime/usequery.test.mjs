@@ -534,3 +534,99 @@ describe("useQuery refetch (Issue #111)", () => {
     expect(ref).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("useQuery reports only the current request (Issue #111)", () => {
+  // Records what the hook returned on every render, with the params of that
+  // render, so a test can check each render rather than only the last one.
+  function recordRenders(ref, initialParams) {
+    const renders = [];
+    const hook = renderHook(
+      ({ p }) => {
+        const value = useQuery(ref, p);
+        renders.push({ q: p.q, data: value.data, loading: value.loading, error: value.error });
+        return value;
+      },
+      { initialProps: { p: initialParams } },
+    );
+    return { renders, ...hook };
+  }
+
+  it("never returns the previous params' error once the params change", async () => {
+    const err = new TypeError("Failed to fetch");
+    let resolveNext;
+    const ref = vi
+      .fn()
+      .mockRejectedValueOnce(err)
+      .mockImplementationOnce(() => new Promise((resolve) => (resolveNext = resolve)));
+    const { renders, rerender, result } = recordRenders(ref, { q: "" });
+    await waitFor(() => expect(result.current.error).toBe(err));
+
+    rerender({ p: { q: "xyz" } });
+    await waitFor(() => expect(ref).toHaveBeenCalledTimes(2));
+    await act(async () => resolveNext(["match"]));
+
+    const forNewTerm = renders.filter((r) => r.q === "xyz");
+    const beforeAnswer = forNewTerm.filter((r) => r.data === undefined);
+    expect(beforeAnswer.length).toBeGreaterThan(0);
+    for (const r of beforeAnswer) {
+      expect(r).toEqual({ q: "xyz", data: undefined, loading: true, error: null });
+    }
+    expect(forNewTerm.at(-1)).toEqual({ q: "xyz", data: ["match"], loading: false, error: null });
+  });
+
+  it("never returns the failed attempt's error on the render that asks again", async () => {
+    const err = new TypeError("Failed to fetch");
+    const ref = vi.fn().mockRejectedValueOnce(err).mockResolvedValueOnce(["match"]);
+    const { renders, result } = recordRenders(ref, { q: "xyz" });
+    await waitFor(() => expect(result.current.error).toBe(err));
+    const failedAt = renders.length;
+
+    act(() => result.current.refetch());
+    await waitFor(() => expect(result.current.data).toEqual(["match"]));
+
+    const afterRefetch = renders.slice(failedAt);
+    expect(afterRefetch[0]).toEqual({ q: "xyz", data: undefined, loading: true, error: null });
+    for (const r of afterRefetch.slice(0, -1)) expect(r.error).toBe(null);
+  });
+
+  it("keeps the last data, but not the result, while the next params run", async () => {
+    let resolveNext;
+    const ref = vi
+      .fn()
+      .mockResolvedValueOnce(["all"])
+      .mockImplementationOnce(() => new Promise((resolve) => (resolveNext = resolve)));
+    const { renders, rerender, result } = recordRenders(ref, { q: "" });
+    await waitFor(() => expect(result.current.data).toEqual(["all"]));
+
+    rerender({ p: { q: "a" } });
+    await waitFor(() => expect(ref).toHaveBeenCalledTimes(2));
+    for (const r of renders.filter((x) => x.q === "a")) {
+      expect(r).toEqual({ q: "a", data: ["all"], loading: true, error: null });
+    }
+    await act(async () => resolveNext(["for a"]));
+    expect(result.current).toMatchObject({ data: ["for a"], loading: false, error: null });
+  });
+
+  it("does not report an earlier result for params it returns to while their new request runs", async () => {
+    const err = new TypeError("Failed to fetch");
+    const pending = [];
+    const ref = vi
+      .fn()
+      .mockRejectedValueOnce(err)
+      .mockImplementation(() => new Promise((resolve) => pending.push(resolve)));
+    const { renders, rerender, result } = recordRenders(ref, { q: "a" });
+    await waitFor(() => expect(result.current.error).toBe(err));
+
+    rerender({ p: { q: "b" } });
+    await waitFor(() => expect(ref).toHaveBeenCalledTimes(2));
+    const returnedAt = renders.length;
+    rerender({ p: { q: "a" } });
+    await waitFor(() => expect(ref).toHaveBeenCalledTimes(3));
+
+    for (const r of renders.slice(returnedAt)) {
+      expect(r).toEqual({ q: "a", data: undefined, loading: true, error: null });
+    }
+    await act(async () => pending[1](["for a"]));
+    expect(result.current).toMatchObject({ data: ["for a"], loading: false, error: null });
+  });
+});

@@ -345,11 +345,18 @@ function dedupedQuery(reference, params) {
  * issues `GET /q/<jsId>` on mount (and whenever the serialized params change)
  * and returns `{ data, loading, error, refetch }`:
  *
- *   - `loading` is true until the first resolution;
+ *   - `loading` is true while the request of the current reference, params
+ *     and refetch attempt has not settled (on mount, after a params change,
+ *     after `refetch()`), false once it has;
  *   - `data` carries the JSON-decoded response on success (and the last
- *     successful value while a subsequent refetch is in flight);
+ *     successful value while a later request is in flight or after it failed);
  *   - `error` carries the structured `RuactActionError` (or a transport
- *     `Error`) on failure, and is reset to `null` on a successful refetch.
+ *     `Error`) when the current request failed, and is `null` otherwise.
+ *
+ * Issue #111 — `loading` and `error` always describe the current request,
+ * from the very render whose params, reference or attempt changed: an outcome
+ * settled for an earlier one is never reported (`loading: true`,
+ * `error: null`, `data` kept).
  *
  * A superseded in-flight response (params changed, or the component
  * unmounted) is dropped — the hook never sets state for a stale request.
@@ -361,9 +368,9 @@ function dedupedQuery(reference, params) {
  *
  * Issue #111 — `refetch()` runs the request again with the params and
  * reference of the latest render (a retry after a failure, say). It is the
- * same function on every render. It behaves like a params change: `loading`
- * turns true, `error` null, `data` keeps its last value until the response
- * arrives, and the response it replaces is dropped. A request for the same
+ * same function on every render. It behaves like a params change: from the
+ * next render `loading` is true, `error` null, `data` keeps its last value
+ * until the response arrives, and the response it replaces is dropped. A request for the same
  * params still in flight is joined, not sent twice.
  *
  * @param {(params?: Record<string, unknown>) => Promise<unknown>} reference
@@ -371,8 +378,6 @@ function dedupedQuery(reference, params) {
  * @returns {{ data: unknown, loading: boolean, error: unknown, refetch: () => void }}
  */
 export function useQuery(reference, params) {
-  const [state, setState] = useState({ data: undefined, loading: true, error: null });
-
   // Re-run the effect by VALUE, not identity: an inline `{ q: input }` literal
   // is a fresh object every render, which would refetch on every render if used
   // directly as a dependency. The canonical (sorted-key) serialization collapses
@@ -387,15 +392,47 @@ export function useQuery(reference, params) {
   const [attempt, setAttempt] = useState(0);
   const refetch = useCallback(() => setAttempt((n) => n + 1), []);
 
+  // Issue #111 — the state names the request it describes (reference, params
+  // key, attempt) and whether that request settled. A render reports
+  // `loading: false` and the `error` only for a settled state of its OWN
+  // request: a render whose params, reference or attempt moved on reports
+  // `loading: true` and `error: null` at once, before the effect below runs,
+  // so no committed render hands out the previous request's outcome. `data` is
+  // always the last successful value.
+  const [state, setState] = useState(() => ({
+    reference,
+    paramsKey,
+    attempt,
+    settled: false,
+    data: undefined,
+    error: null,
+  }));
+  const isCurrent =
+    state.reference === reference && state.paramsKey === paramsKey && state.attempt === attempt;
+  const settled = isCurrent && state.settled;
+
   useEffect(() => {
     let active = true;
-    setState((prev) => ({ data: prev.data, loading: true, error: null }));
+    const isThisRequest = (prev) =>
+      prev.reference === reference && prev.paramsKey === paramsKey && prev.attempt === attempt;
+    // Name this request in the state, unsettled, so that coming back later to
+    // params settled earlier does not report that earlier outcome while their
+    // new request runs.
+    setState((prev) =>
+      isThisRequest(prev) && !prev.settled
+        ? prev
+        : { reference, paramsKey, attempt, settled: false, data: prev.data, error: null },
+    );
+    // A response settles only the state of this request; one for another
+    // request is dropped even if it lands before this effect's cleanup.
+    const settle = (next) =>
+      setState((prev) => (isThisRequest(prev) ? { ...prev, ...next(prev), settled: true } : prev));
     dedupedQuery(reference, params)
       .then((data) => {
-        if (active) setState({ data, loading: false, error: null });
+        if (active) settle(() => ({ data, error: null }));
       })
       .catch((error) => {
-        if (active) setState((prev) => ({ data: prev.data, loading: false, error }));
+        if (active) settle((prev) => ({ data: prev.data, error }));
       });
     return () => {
       active = false;
@@ -405,7 +442,10 @@ export function useQuery(reference, params) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reference, paramsKey, attempt]);
 
-  return useMemo(() => ({ ...state, refetch }), [state, refetch]);
+  const data = state.data;
+  const loading = !settled;
+  const error = settled ? state.error : null;
+  return useMemo(() => ({ data, loading, error, refetch }), [data, loading, error, refetch]);
 }
 
 // Story 8.2 — picks the argument the wire request should serialize from

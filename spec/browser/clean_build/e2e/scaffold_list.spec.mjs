@@ -3,8 +3,9 @@
 // build and served by the production server: an alert and no rows when the
 // first search fails or one fails after a success, nothing of an earlier
 // search while a retry or the next term is in flight, "No … match" only for a
-// search that succeeded, Retry sending the same term again, and clearing the
-// box returning to the server-rendered rows without the error.
+// search that succeeded, Retry sending the same term again, clearing the box
+// returning to the server-rendered rows without the error, no alert naming a
+// new term before its own search failed, and none of the server's message.
 import { expect, test } from "@playwright/test";
 
 const variants = [
@@ -49,6 +50,14 @@ for (const v of variants) {
       });
       return sent;
     }
+
+    // The blank search's request failing: the one the list sends on mount, or
+    // when the box is cleared.
+    const blankSearchFailed = (page) =>
+      page.waitForEvent("requestfailed", (request) => {
+        const url = new URL(request.url());
+        return isSearch(url) && (url.searchParams.get("q") ?? "") === "";
+      });
 
     async function failSearches(page) {
       await page.route(isSearch, (route) => route.abort("internetdisconnected"));
@@ -171,13 +180,81 @@ for (const v of variants) {
       await searchBox(page).fill("zzz");
       await expectFailed(page, "zzz");
 
-      // Searches still fail: the unfiltered view is the server-rendered rows.
+      // Searches still fail: the unfiltered view is the server-rendered rows,
+      // once the blank search the clearing sends has failed too.
+      const blankFailed = blankSearchFailed(page);
       await searchBox(page).fill("");
+      await blankFailed;
 
       await expect(cell(page, recordTitle)).toBeVisible();
       await expect(alert(page)).toHaveCount(0);
       await expect(retryButton(page)).toHaveCount(0);
       await expect(page.getByText(`No ${v.plural} yet`)).toHaveCount(0);
+    });
+
+    test("after a failed blank search, typing a term while back online never shows an alert", async ({ page }) => {
+      const recordTitle = `Online ${unique()}`;
+      await create(page, recordTitle);
+      await failSearches(page);
+      const blankFailed = blankSearchFailed(page);
+      await page.goto(`/${v.plural}`);
+      await blankFailed;
+      await expect(cell(page, recordTitle)).toBeVisible();
+      await expect(alert(page)).toHaveCount(0);
+
+      // Every role="alert" node added to the page, or whose text or role
+      // changes, from here on: one shown for a single render counts too.
+      await page.evaluate(() => {
+        const seen = [];
+        window.__alertsSeen = seen;
+        const note = (node) => {
+          const element = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+          if (!element) return;
+          const alerts = [element.closest("[role=alert]"), ...element.querySelectorAll("[role=alert]")];
+          for (const a of alerts) if (a) seen.push(a.textContent);
+        };
+        new MutationObserver((records) => {
+          for (const r of records) {
+            if (r.type === "childList") r.addedNodes.forEach(note);
+            else note(r.target);
+          }
+        }).observe(document.body, {
+          subtree: true,
+          childList: true,
+          characterData: true,
+          attributes: true,
+          attributeFilter: ["role"],
+        });
+      });
+
+      await page.unrouteAll();
+      const hold = await holdSearches(page);
+      await searchBox(page).pressSequentially(recordTitle);
+      await expect.poll(() => hold.held.length).toBeGreaterThan(0);
+      await expect(page.getByText("Searching…")).toBeVisible();
+
+      hold.release();
+      await expect(cell(page, recordTitle)).toBeVisible();
+      await expect(page.getByRole("row")).toHaveCount(2);
+      expect(await page.evaluate(() => window.__alertsSeen)).toEqual([]);
+    });
+
+    test("a search answered with a 500 shows the generic alert, never the server's message", async ({ page }) => {
+      const marker = `server-secret-${unique()}`;
+      await openIndex(page);
+      await page.route(isSearch, (route) =>
+        route.fulfill({
+          status: 500,
+          contentType: "application/json",
+          body: JSON.stringify({ error: marker, message: marker }),
+        }),
+      );
+
+      await searchBox(page).fill("xyz");
+
+      await expectFailed(page, "xyz");
+      await expect(page.locator("body")).not.toContainText(marker);
+      expect(await page.content()).not.toContain(marker);
     });
 
     test("a row deleted from the results stays deleted through a failed search and its clearing", async ({ page }) => {
