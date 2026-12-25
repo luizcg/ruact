@@ -22,7 +22,11 @@
 #      (e2e/scaffold_form.spec.mjs); issue #110 — both form variants (Post's
 #      default one, and a `--shadcn` Note on local stand-ins for the shadcn/ui
 #      primitives) through failed, rejected and invalid saves, and a scaffold
-#      of each variant with columns named failure, save_failure and console
+#      of each variant with columns named failure, save_failure and console;
+#      issue #114 — in both variants, each validation message on its own line,
+#      tied to its field in Chromium's accessibility tree, the field marked
+#      invalid until it passes, and a required `belongs_to` left empty (Entry's,
+#      and a `--shadcn` Review's) reported at the association's field
 #   6. the post, read back from the production database
 #   7. issue #108 — the Getting Started Home page (added after the scaffold)
 #      and the controller test Rails generates for it, from a clean checkout
@@ -223,6 +227,15 @@ export function DropdownMenuItem({ asChild, onSelect, children, ...props }) {
   return asChild ? children : <button type="button" onClick={(e) => onSelect?.(e)} {...props}>{children}</button>
 }
 TSX
+# Issue #114 — the trigger stands for the control the form labels and marks
+# invalid; no option is ever picked through it.
+cat >app/javascript/components/ui/select.tsx <<'TSX'
+export function Select({ value, onValueChange, disabled, children }) { return <span>{children}</span> }
+export function SelectTrigger(props) { return <button type="button" {...props} /> }
+export function SelectValue({ placeholder }) { return <span>{placeholder}</span> }
+export function SelectContent() { return null }
+export function SelectItem() { return null }
+TSX
 cat >app/javascript/components/ui/alert-dialog.tsx <<'TSX'
 export function AlertDialog({ open, children }) { return open ? <div role="alertdialog">{children}</div> : null }
 export function AlertDialogContent({ children }) { return <div>{children}</div> }
@@ -236,16 +249,22 @@ TSX
 bin/rails generate ruact:scaffold Note title:string body:text --shadcn >"$WORK/scaffold-note.log"
 grep -q 'from "@/components/ui/button"' app/javascript/components/NoteForm.tsx ||
   { echo "the --shadcn scaffold wrote no shadcn form" >&2; exit 1; }
+# Issue #114 — a required `belongs_to` in the shadcn form (Entry has the
+# default form's).
+bin/rails generate ruact:scaffold Review title:string author:references --shadcn >"$WORK/scaffold-review.log"
+grep -q "belongs_to :author" app/models/review.rb || { echo "Review has no belongs_to :author" >&2; exit 1; }
 # Issue #110 — columns named like the form's own state, in each variant: the
 # production build below must compile both forms.
 bin/rails generate ruact:scaffold Incident failure:string save_failure:string console:string \
   >"$WORK/scaffold-incident.log"
 bin/rails generate ruact:scaffold Outage failure:string save_failure:string console:string --shadcn \
   >"$WORK/scaffold-outage.log"
-# A validation, so the browser check can submit an invalid record (issue #110).
+# Validations, so the browser check can submit an invalid record (issue #110)
+# and correct one field of two (issue #114).
 for model in post note; do
-  ruby -i -pe '$_ += "  validates :title, presence: true\n" if $_.start_with?("class ")' "app/models/$model.rb"
+  ruby -i -pe '$_ += "  validates :title, presence: true\n  validates :body, presence: true\n" if $_.start_with?("class ")' "app/models/$model.rb"
   grep -q "validates :title" "app/models/$model.rb" || { echo "no validation added to $model" >&2; exit 1; }
+  grep -q "validates :body" "app/models/$model.rb" || { echo "no validation added to $model" >&2; exit 1; }
 done
 bin/rails db:migrate >"$WORK/migrate.log"
 
@@ -341,6 +360,8 @@ check_git "the client build"
 
 step "the production database"
 RAILS_ENV=production SECRET_KEY_BASE_DUMMY=1 bin/rails db:prepare >"$WORK/db-prepare.log"
+# An author the default form's select offers (issue #114).
+RAILS_ENV=production SECRET_KEY_BASE_DUMMY=1 bin/rails runner 'Author.create!(name: "Ada")' >"$WORK/author-seed.log"
 
 # Rails' production defaults expect TLS in front of the app; this server is
 # plain HTTP on localhost.

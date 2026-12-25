@@ -8,6 +8,12 @@
 // a 2xx that is not JSON, a request the server rejects, and a validation
 // failure; and a scaffold of each variant whose columns are named like the
 // form's own state (Incident's and Outage's), through a failed save.
+//
+// Issue #114 — a validation message, in both variants: on a line of its own,
+// apart from the label and the control; tied to its field and the field marked
+// invalid, as Chromium's accessibility tree reports them; cleared when the
+// field passes; and, for a required `belongs_to`, shown at the association's
+// field (Entry's default form, Review's `--shadcn` one).
 import { expect, test } from "@playwright/test";
 
 const title = process.env.POST_TITLE ?? "Built from a clean checkout";
@@ -294,6 +300,154 @@ for (const v of [
     await expect(page.getByLabel("Failure", { exact: true })).toHaveValue("disk full");
     await expect(page.getByLabel("Save failure")).toHaveValue("retried twice");
     await expect(page.getByLabel("Console", { exact: true })).toHaveValue("tty0");
+    expect(uncaught, "uncaught errors in the page").toEqual([]);
+  });
+}
+
+// Issue #114 — the node Chromium's accessibility tree holds for the control
+// with this role and name: whether it is invalid, and its description (the
+// text of what it is described by). null while there is not exactly one.
+async function axField(page, role, name) {
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    const { nodes } = await cdp.send("Accessibility.getFullAXTree");
+    const found = nodes.filter((node) => !node.ignored && node.role?.value === role && node.name?.value === name);
+    if (found.length !== 1) return null;
+    const invalid = found[0].properties?.find((property) => property.name === "invalid")?.value.value;
+    return { invalid: invalid ?? "false", description: found[0].description?.value ?? "" };
+  } finally {
+    await cdp.detach();
+  }
+}
+
+const invalid = (description) => ({ invalid: "true", description });
+const valid = { invalid: "false", description: "" };
+
+// The message's text is drawn below both the label and the control, not beside
+// them. Its glyphs are measured, not its element's box: an inline element that
+// starts with a line break begins on the line before its text.
+async function expectOwnLine(page, message, label, control) {
+  const [top, l, c] = await Promise.all([
+    page.getByText(message, { exact: true }).evaluate((element) => {
+      const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+      const range = document.createRange();
+      let top = Infinity;
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        range.selectNodeContents(node);
+        for (const rect of range.getClientRects()) if (rect.width > 0) top = Math.min(top, rect.top);
+      }
+      return top;
+    }),
+    label.boundingBox(),
+    control.boundingBox(),
+  ]);
+  expect(top, `"${message}" below its label`).toBeGreaterThanOrEqual(l.y + l.height);
+  expect(top, `"${message}" below its control`).toBeGreaterThanOrEqual(c.y + c.height);
+}
+
+for (const v of variants) {
+  test.describe(`the ${v.form} form (${v.singular}), issue #114`, () => {
+    const createButton = (page) => page.getByRole("button", { name: `Create ${v.singular}` });
+    const isCreate = (response) =>
+      response.request().method() === "POST" && new URL(response.url()).pathname === `/${v.plural}`;
+
+    async function submit(page) {
+      await Promise.all([page.waitForResponse(isCreate), createButton(page).click()]);
+    }
+
+    async function expectSaved(page, recordTitle, body) {
+      await expect(page).toHaveURL(new RegExp(`/${v.plural}/\\d+$`));
+      await page.goto(`${new URL(page.url()).pathname}/edit`);
+      await expect(page.getByLabel("Title")).toHaveValue(recordTitle);
+      await expect(page.getByLabel("Body")).toHaveValue(body);
+    }
+
+    test("a title Rails rejects is shown apart from its label, tied to the field and marked invalid, and the draft is saved once corrected", async ({ page }) => {
+      const uncaught = [];
+      page.on("pageerror", (error) => uncaught.push(error.message));
+      const body = unique("A body typed before the title");
+      await page.goto(`/${v.plural}/new`);
+      await page.getByLabel("Body").fill(body);
+
+      await submit(page);
+
+      await expect(page.getByText("Title can't be blank", { exact: true })).toBeVisible();
+      // What the issue saw: the label's text and the message run together.
+      expect(await page.locator("form").innerText()).not.toContain("TitleTitle");
+      await expect(page.locator('label[for="title"]')).toHaveText("Title");
+      await expectOwnLine(page, "Title can't be blank", page.locator('label[for="title"]'), page.getByLabel("Title"));
+      await expect.poll(() => axField(page, "textbox", "Title")).toEqual(invalid("Title can't be blank"));
+      await expect.poll(() => axField(page, "textbox", "Body")).toEqual(valid);
+      await expect(page.getByLabel("Body")).toHaveValue(body);
+
+      const recordTitle = unique("Titled at last");
+      await page.getByLabel("Title").fill(recordTitle);
+      await createButton(page).click();
+      await expectSaved(page, recordTitle, body);
+      expect(uncaught, "uncaught errors in the page").toEqual([]);
+    });
+
+    test("correcting one of two rejected fields clears its invalid state and keeps what was typed", async ({ page }) => {
+      await page.goto(`/${v.plural}/new`);
+      await submit(page);
+
+      // Each field is described by its own message only.
+      await expect.poll(() => axField(page, "textbox", "Title")).toEqual(invalid("Title can't be blank"));
+      await expect.poll(() => axField(page, "textbox", "Body")).toEqual(invalid("Body can't be blank"));
+      await expectOwnLine(page, "Body can't be blank", page.locator('label[for="body"]'), page.getByLabel("Body"));
+
+      const recordTitle = unique("Corrected first");
+      await page.getByLabel("Title").fill(recordTitle);
+      await submit(page);
+
+      await expect.poll(() => axField(page, "textbox", "Body")).toEqual(invalid("Body can't be blank"));
+      await expect.poll(() => axField(page, "textbox", "Title")).toEqual(valid);
+      await expect(page.getByText("Title can't be blank", { exact: true })).toHaveCount(0);
+      await expect(page.getByLabel("Title")).toHaveValue(recordTitle);
+
+      const body = "Typed after the title passed.";
+      await page.getByLabel("Body").fill(body);
+      await createButton(page).click();
+      await expectSaved(page, recordTitle, body);
+    });
+  });
+}
+
+// Issue #114 — a required `belongs_to` reports on the association (`author`),
+// not on the column the form sends (`author_id`): the message is shown at the
+// association's field, in the default form (Entry's native <select>) and the
+// `--shadcn` one (Review's <SelectTrigger>, a button on the local stand-in).
+for (const v of [
+  { form: "default", singular: "entry", plural: "entries", text: "Name", role: "combobox" },
+  { form: "shadcn", singular: "review", plural: "reviews", text: "Title", role: "button" },
+]) {
+  test(`the ${v.form} form shows a required belongs_to's message at the association's field, issue #114`, async ({ page }) => {
+    const uncaught = [];
+    page.on("pageerror", (error) => uncaught.push(error.message));
+    const createButton = page.getByRole("button", { name: `Create ${v.singular}` });
+    const isCreate = (response) =>
+      response.request().method() === "POST" && new URL(response.url()).pathname === `/${v.plural}`;
+    await page.goto(`/${v.plural}/new`);
+    await page.getByLabel(v.text, { exact: true }).fill("Left without an author");
+
+    await Promise.all([page.waitForResponse(isCreate), createButton.click()]);
+
+    await expect(page.getByText("Author must exist", { exact: true })).toBeVisible();
+    await expect.poll(() => axField(page, v.role, "Author")).toEqual(invalid("Author must exist"));
+    await expectOwnLine(page, "Author must exist", page.locator('label[for="author_id"]'), page.locator("#author_id"));
+    await expect(page.getByLabel(v.text, { exact: true })).toHaveValue("Left without an author");
+
+    if (v.form === "default") {
+      await expect.poll(() => axField(page, "combobox", "Post")).toEqual(invalid("Post must exist"));
+      // Picking the author clears its field once the server accepts it; the
+      // post, still empty, stays invalid.
+      await page.getByLabel("Author").selectOption({ label: "Ada" });
+      await Promise.all([page.waitForResponse(isCreate), createButton.click()]);
+      await expect.poll(() => axField(page, "combobox", "Post")).toEqual(invalid("Post must exist"));
+      await expect.poll(() => axField(page, "combobox", "Author")).toEqual(valid);
+      await expect(page.getByText("Author must exist", { exact: true })).toHaveCount(0);
+      await expect(page.getByLabel("Name", { exact: true })).toHaveValue("Left without an author");
+    }
     expect(uncaught, "uncaught errors in the page").toEqual([]);
   });
 }

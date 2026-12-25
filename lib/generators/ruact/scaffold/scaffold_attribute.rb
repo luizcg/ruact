@@ -108,6 +108,27 @@ module Ruact
         def js_setter
           "set#{js_var.sub(/\A./, &:upcase)}"
         end
+
+        # The keys of the FR98 errors map this field shows: its column's, and
+        # for a `references` the association's too, since a required
+        # `belongs_to` reports on `author`, not on `author_id`.
+        def error_keys
+          reference? ? [column_name, name] : [column_name]
+        end
+
+        # The id of the element holding this field's messages, which the
+        # control's `aria-describedby` names (`author_id` → `author_id-error`).
+        # A column name has no `-`, so it is never another field's id.
+        def error_id
+          "#{column_name}-error"
+        end
+
+        # The form's expression for this field's messages
+        # (`errorsFor("author_id", "author")`). Only string literals: no
+        # column or association name becomes an identifier here.
+        def errors_expr
+          "errorsFor(#{error_keys.map { |key| %("#{key}") }.join(', ')})"
+        end
       end
     end
   end

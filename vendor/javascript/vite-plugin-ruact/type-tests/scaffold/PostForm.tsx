@@ -3,7 +3,10 @@
 // Post form — shared by `new` (initial == null) and `edit` (initial
 // == the serialized record). Each field renders the shadcn control mapped to its
 // attribute type (Input / Textarea / Switch / Select), labelled, with the FR98
-// server error surfaced inline beneath it. Submits through the v2 action
+// server error beneath it. A field with an error is marked `aria-invalid` and
+// described by its messages (`aria-describedby`); a `references` field also
+// shows what Rails reports on the association (a required `belongs_to` reports
+// on `author`, not `author_id`). Submits through the v2 action
 // accessors: createPost (POST /posts) or updatePost (PATCH /posts/:id). On
 // success the controller drives navigation SERVER-SIDE via `redirect_to`
 // (the `$redirect` the runtime follows) — there is no client URL building here.
@@ -132,7 +135,8 @@ export function PostForm({ initial = null, authorOptions = [] }: { initial?: Pos
     }
   }
 
-  const errorsFor = (attr: string) => errors[attr] ?? [];
+  // The messages for these keys of the errors map, in order.
+  const errorsFor = (...attrs: string[]) => attrs.flatMap((attr) => errors[attr] ?? []);
 
   return (
     <form onSubmit={handleSubmit} className="mx-auto max-w-xl space-y-6 px-4 py-8">
@@ -158,10 +162,16 @@ export function PostForm({ initial = null, authorOptions = [] }: { initial?: Pos
           value={title}
           onChange={(e) => setTitle(e.target.value)}
           disabled={saving}
+          aria-invalid={errorsFor("title").length > 0}
+          aria-describedby={errorsFor("title").length > 0 ? "title-error" : undefined}
         />
-        {errorsFor("title").map((message, i) => (
-          <p key={i} className="text-sm text-destructive">{message}</p>
-        ))}
+        {errorsFor("title").length > 0 && (
+          <div id="title-error" className="space-y-1">
+            {errorsFor("title").map((message, i) => (
+              <p key={i} className="text-sm text-destructive">{message}</p>
+            ))}
+          </div>
+        )}
       </div>
 
       <div className="space-y-2">
@@ -171,10 +181,16 @@ export function PostForm({ initial = null, authorOptions = [] }: { initial?: Pos
           value={body}
           onChange={(e) => setBody(e.target.value)}
           disabled={saving}
+          aria-invalid={errorsFor("body").length > 0}
+          aria-describedby={errorsFor("body").length > 0 ? "body-error" : undefined}
         />
-        {errorsFor("body").map((message, i) => (
-          <p key={i} className="text-sm text-destructive">{message}</p>
-        ))}
+        {errorsFor("body").length > 0 && (
+          <div id="body-error" className="space-y-1">
+            {errorsFor("body").map((message, i) => (
+              <p key={i} className="text-sm text-destructive">{message}</p>
+            ))}
+          </div>
+        )}
       </div>
 
       <div className="space-y-2">
@@ -184,12 +200,18 @@ export function PostForm({ initial = null, authorOptions = [] }: { initial?: Pos
             checked={published}
             onCheckedChange={setPublished}
             disabled={saving}
+            aria-invalid={errorsFor("published").length > 0}
+            aria-describedby={errorsFor("published").length > 0 ? "published-error" : undefined}
           />
           <Label htmlFor="published">Published</Label>
         </div>
-        {errorsFor("published").map((message, i) => (
-          <p key={i} className="text-sm text-destructive">{message}</p>
-        ))}
+        {errorsFor("published").length > 0 && (
+          <div id="published-error" className="space-y-1">
+            {errorsFor("published").map((message, i) => (
+              <p key={i} className="text-sm text-destructive">{message}</p>
+            ))}
+          </div>
+        )}
       </div>
 
       <div className="space-y-2">
@@ -200,10 +222,16 @@ export function PostForm({ initial = null, authorOptions = [] }: { initial?: Pos
           value={views}
           onChange={(e) => setViews(e.target.value)}
           disabled={saving}
+          aria-invalid={errorsFor("views").length > 0}
+          aria-describedby={errorsFor("views").length > 0 ? "views-error" : undefined}
         />
-        {errorsFor("views").map((message, i) => (
-          <p key={i} className="text-sm text-destructive">{message}</p>
-        ))}
+        {errorsFor("views").length > 0 && (
+          <div id="views-error" className="space-y-1">
+            {errorsFor("views").map((message, i) => (
+              <p key={i} className="text-sm text-destructive">{message}</p>
+            ))}
+          </div>
+        )}
       </div>
 
       <div className="space-y-2">
@@ -214,10 +242,16 @@ export function PostForm({ initial = null, authorOptions = [] }: { initial?: Pos
           value={publishedOn}
           onChange={(e) => setPublishedOn(e.target.value)}
           disabled={saving}
+          aria-invalid={errorsFor("published_on").length > 0}
+          aria-describedby={errorsFor("published_on").length > 0 ? "published_on-error" : undefined}
         />
-        {errorsFor("published_on").map((message, i) => (
-          <p key={i} className="text-sm text-destructive">{message}</p>
-        ))}
+        {errorsFor("published_on").length > 0 && (
+          <div id="published_on-error" className="space-y-1">
+            {errorsFor("published_on").map((message, i) => (
+              <p key={i} className="text-sm text-destructive">{message}</p>
+            ))}
+          </div>
+        )}
       </div>
 
       <div className="space-y-2">
@@ -228,10 +262,16 @@ export function PostForm({ initial = null, authorOptions = [] }: { initial?: Pos
           value={publishedAt}
           onChange={(e) => setPublishedAt(e.target.value)}
           disabled={saving}
+          aria-invalid={errorsFor("published_at").length > 0}
+          aria-describedby={errorsFor("published_at").length > 0 ? "published_at-error" : undefined}
         />
-        {errorsFor("published_at").map((message, i) => (
-          <p key={i} className="text-sm text-destructive">{message}</p>
-        ))}
+        {errorsFor("published_at").length > 0 && (
+          <div id="published_at-error" className="space-y-1">
+            {errorsFor("published_at").map((message, i) => (
+              <p key={i} className="text-sm text-destructive">{message}</p>
+            ))}
+          </div>
+        )}
       </div>
 
       <div className="space-y-2">
@@ -246,7 +286,11 @@ export function PostForm({ initial = null, authorOptions = [] }: { initial?: Pos
           onValueChange={setAuthorId}
           disabled={saving}
         >
-          <SelectTrigger id="author_id">
+          <SelectTrigger
+            id="author_id"
+            aria-invalid={errorsFor("author_id", "author").length > 0}
+            aria-describedby={errorsFor("author_id", "author").length > 0 ? "author_id-error" : undefined}
+          >
             <SelectValue placeholder="Select author" />
           </SelectTrigger>
           <SelectContent>
@@ -257,9 +301,13 @@ export function PostForm({ initial = null, authorOptions = [] }: { initial?: Pos
             ))}
           </SelectContent>
         </Select>
-        {errorsFor("author_id").map((message, i) => (
-          <p key={i} className="text-sm text-destructive">{message}</p>
-        ))}
+        {errorsFor("author_id", "author").length > 0 && (
+          <div id="author_id-error" className="space-y-1">
+            {errorsFor("author_id", "author").map((message, i) => (
+              <p key={i} className="text-sm text-destructive">{message}</p>
+            ))}
+          </div>
+        )}
       </div>
 
       {__failure != null && (

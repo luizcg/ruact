@@ -9,7 +9,11 @@
 // == the serialized record). DESIGN-SYSTEM-AGNOSTIC (Story 14.4 / FR103): every
 // field renders a plain, native HTML control mapped to its attribute type
 // (input / textarea / checkbox / select), labelled, with the FR98 server error
-// surfaced inline beneath it — NO shadcn/ui, NO Tailwind, browser-default styling.
+// on a line of its own beneath it — NO shadcn/ui, NO Tailwind, browser-default
+// styling. A field with an error is marked `aria-invalid` and described by its
+// messages (`aria-describedby`); a `references` field also shows what Rails
+// reports on the association (a required `belongs_to` reports on `author`, not
+// `author_id`).
 // Submits through the v2 action accessors: create<%= class_name %> (POST /<%= plural_name %>) or
 // update<%= class_name %> (PATCH /<%= plural_name %>/:id). On success the controller drives navigation
 // SERVER-SIDE via `redirect_to` (the `$redirect` the runtime follows) — there is
@@ -109,7 +113,8 @@ export function <%= class_name %>Form({ <%= form_props_params.join(", ") %> }<% 
     }
   }
 
-  const errorsFor = (attr<% if typescript? %>: string<% end %>) => errors[attr] ?? [];
+  // The messages for these keys of the errors map, in order.
+  const errorsFor = (...attrs<% if typescript? %>: string[]<% end %>) => attrs.flatMap((attr) => errors[attr] ?? []);
 
   return (
     <form onSubmit={handleSubmit}>
@@ -137,6 +142,8 @@ export function <%= class_name %>Form({ <%= form_props_params.join(", ") %> }<% 
           value={<%= attr.js_var %>}
           onChange={(e) => <%= attr.js_setter %>(e.target.value)}
           disabled={saving}
+          aria-invalid={<%= attr.errors_expr %>.length > 0}
+          aria-describedby={<%= attr.errors_expr %>.length > 0 ? "<%= attr.error_id %>" : undefined}
         >
           <option value="">Select <%= attr.name.humanize.downcase %></option>
           {<%= attr.options_prop %>.map((option) => (
@@ -145,9 +152,16 @@ export function <%= class_name %>Form({ <%= form_props_params.join(", ") %> }<% 
             </option>
           ))}
         </select>
-        {errorsFor("<%= attr.column_name %>").map((message, i) => (
-          <span key={i}>{message}</span>
-        ))}
+        {<%= attr.errors_expr %>.length > 0 && (
+          <span id="<%= attr.error_id %>">
+            {<%= attr.errors_expr %>.map((message, i) => (
+              <span key={i}>
+                <br />
+                {message}
+              </span>
+            ))}
+          </span>
+        )}
       </p>
 <% elsif attr.control == :checkbox -%>
 
@@ -159,12 +173,21 @@ export function <%= class_name %>Form({ <%= form_props_params.join(", ") %> }<% 
             checked={<%= attr.js_var %>}
             onChange={(e) => <%= attr.js_setter %>(e.target.checked)}
             disabled={saving}
+            aria-invalid={<%= attr.errors_expr %>.length > 0}
+            aria-describedby={<%= attr.errors_expr %>.length > 0 ? "<%= attr.error_id %>" : undefined}
           />
           {" "}<%= attr.column_name.humanize %>
         </label>
-        {errorsFor("<%= attr.column_name %>").map((message, i) => (
-          <span key={i}>{message}</span>
-        ))}
+        {<%= attr.errors_expr %>.length > 0 && (
+          <span id="<%= attr.error_id %>">
+            {<%= attr.errors_expr %>.map((message, i) => (
+              <span key={i}>
+                <br />
+                {message}
+              </span>
+            ))}
+          </span>
+        )}
       </p>
 <% elsif attr.control == :textarea -%>
 
@@ -175,10 +198,19 @@ export function <%= class_name %>Form({ <%= form_props_params.join(", ") %> }<% 
           value={<%= attr.js_var %>}
           onChange={(e) => <%= attr.js_setter %>(e.target.value)}
           disabled={saving}
+          aria-invalid={<%= attr.errors_expr %>.length > 0}
+          aria-describedby={<%= attr.errors_expr %>.length > 0 ? "<%= attr.error_id %>" : undefined}
         />
-        {errorsFor("<%= attr.column_name %>").map((message, i) => (
-          <span key={i}>{message}</span>
-        ))}
+        {<%= attr.errors_expr %>.length > 0 && (
+          <span id="<%= attr.error_id %>">
+            {<%= attr.errors_expr %>.map((message, i) => (
+              <span key={i}>
+                <br />
+                {message}
+              </span>
+            ))}
+          </span>
+        )}
       </p>
 <% else -%>
 
@@ -190,10 +222,19 @@ export function <%= class_name %>Form({ <%= form_props_params.join(", ") %> }<% 
           value={<%= attr.js_var %>}
           onChange={(e) => <%= attr.js_setter %>(e.target.value)}
           disabled={saving}
+          aria-invalid={<%= attr.errors_expr %>.length > 0}
+          aria-describedby={<%= attr.errors_expr %>.length > 0 ? "<%= attr.error_id %>" : undefined}
         />
-        {errorsFor("<%= attr.column_name %>").map((message, i) => (
-          <span key={i}>{message}</span>
-        ))}
+        {<%= attr.errors_expr %>.length > 0 && (
+          <span id="<%= attr.error_id %>">
+            {<%= attr.errors_expr %>.map((message, i) => (
+              <span key={i}>
+                <br />
+                {message}
+              </span>
+            ))}
+          </span>
+        )}
       </p>
 <% end -%>
 <% end -%>
