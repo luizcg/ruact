@@ -97,10 +97,15 @@ module Ruact
 
       # Issue #117 — whether the Minitest controller test existed before this
       # run, read before any task writes: by the time {#create_controller_test}
-      # runs, `resource` has written its own empty test at that path.
+      # runs, `resource` has written its own empty test at that path. Issue
+      # #110 — the same for the controller and the RSpec request spec, which
+      # `--skip` keeps when they were there before.
       def initialize(*)
         super
-        @controller_test_preexisted = Pathname(destination_root).join(controller_test_path).exist?
+        root = Pathname(destination_root)
+        @controller_test_preexisted = root.join(controller_test_path).exist?
+        @controller_preexisted = root.join(controller_path).exist?
+        @smoke_spec_preexisted = root.join(smoke_spec_path).exist?
       end
 
       # Supported attribute types → their TS wire type (FR99 wire-union grain:
@@ -182,10 +187,10 @@ module Ruact
       # overwrites the empty 7-action controller `resource` emits (no Thor
       # "conflict?" prompt, no leftover bare controller). The overlay is the
       # real controller; resource's controller-test stub is harmless and stands
-      # as the Rails-parity controller test.
+      # as the Rails-parity controller test. Issue #110 — under `--skip`, a
+      # controller that was there before the run is kept.
       def create_controller
-        template "controller.rb.tt", File.join("app/controllers", "#{plural_file_name}_controller.rb"),
-                 force: true
+        template "controller.rb.tt", controller_path, force: overwrite?(@controller_preexisted)
       end
 
       # AC5 — idempotent on re-run: Rails owns the insertion, but its `route`
@@ -268,12 +273,12 @@ module Ruact
       #      (the delegated Rails Minitest model/controller tests stand alone).
       #   2. RSpec-path collision — with `rspec-rails`, `resource` emits a request
       #      spec at this SAME path; `force: true` makes ruact's v2 spec win, so
-      #      there is exactly one request spec and it is ruact's.
+      #      there is exactly one request spec and it is ruact's. Issue #110 —
+      #      under `--skip`, a spec that was there before the run is kept.
       def create_smoke_spec
         return unless rspec_smoke_spec?
 
-        template "request_spec.rb.tt", File.join("spec/requests", "#{plural_file_name}_spec.rb"),
-                 force: true
+        template "request_spec.rb.tt", smoke_spec_path, force: overwrite?(@smoke_spec_preexisted)
       end
 
       # Issue #117 — the Minitest counterpart of {#create_smoke_spec}: under a
@@ -352,6 +357,25 @@ module Ruact
         def minitest_controller_test?
           # `to_s`: `config.generators.test_framework false` stores `false`.
           %w[test_unit minitest].include?(host_test_framework.to_s)
+        end
+
+        # Issue #110 — whether ruact's controller or request spec replaces the
+        # file at its path without asking: always, unless the file was there
+        # before this run and `--skip` asks to keep existing files. (A file
+        # `resource` wrote in this run is its stub, and is replaced.)
+        def overwrite?(preexisted)
+          !(preexisted && options[:skip])
+        end
+
+        # `app/controllers/posts_controller.rb`.
+        def controller_path
+          File.join("app/controllers", "#{plural_file_name}_controller.rb")
+        end
+
+        # `spec/requests/posts_spec.rb` — the path `resource`'s own RSpec
+        # request spec takes.
+        def smoke_spec_path
+          File.join("spec/requests", "#{plural_file_name}_spec.rb")
         end
 
         # `test/controllers/posts_controller_test.rb` — the path `resource`'s

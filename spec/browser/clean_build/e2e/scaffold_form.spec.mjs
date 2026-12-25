@@ -5,7 +5,9 @@
 // Issue #110 — a save that fails gives the form back: both form variants (the
 // default one, Post's, and the `--shadcn` one, Note's) through a create and an
 // update that get no response, a response lost after the server saved, a 503,
-// a request the server rejects, and a validation failure.
+// a 2xx that is not JSON, a request the server rejects, and a validation
+// failure; and a scaffold of each variant whose columns are named like the
+// form's own state (Incident's and Outage's), through a failed save.
 import { expect, test } from "@playwright/test";
 
 const title = process.env.POST_TITLE ?? "Built from a clean checkout";
@@ -112,7 +114,10 @@ for (const v of variants) {
 
       const alert = page.getByRole("alert");
       await expect(alert).toContainText(`the ${v.singular} may already be saved`);
-      await expect(alert.getByRole("link", { name: `list of ${v.plural}` })).toHaveAttribute("href", `/${v.plural}`);
+      const link = alert.getByRole("link", { name: `list of ${v.plural}` });
+      await expect(link).toHaveAttribute("href", `/${v.plural}`);
+      await expect(link).toHaveAttribute("target", "_blank");
+      await expect(alert).toContainText("opens in a new tab");
       await expect(createButton(page)).toHaveText(`Create ${v.singular}`);
       await expectDraft(page, recordTitle, body, createButton(page));
       // The raw error is for the developer: in the console, not on the page.
@@ -147,9 +152,18 @@ for (const v of variants) {
       await expectDraft(page, recordTitle, body, createButton(page));
       await page.waitForTimeout(1000);
       expect(writes, "creates sent by the page").toHaveLength(1);
-      // The link the message gives shows the record the server saved.
-      await page.getByRole("link", { name: `list of ${v.plural}` }).click();
-      await expect(page.getByRole("cell", { name: recordTitle, exact: true })).toHaveCount(1);
+      // The link the message gives opens the index in a new tab, which shows
+      // the record the server saved; the form keeps the draft meanwhile.
+      const [index] = await Promise.all([
+        page.context().waitForEvent("page"),
+        page.getByRole("link", { name: `list of ${v.plural}` }).click(),
+      ]);
+      await expect(index).toHaveURL(new RegExp(`/${v.plural}$`));
+      await expect(index.getByRole("cell", { name: recordTitle, exact: true })).toHaveCount(1);
+      await index.close();
+      await expect(page).toHaveURL(new RegExp(`/${v.plural}/new$`));
+      await expect(page.getByRole("alert")).toContainText(`the ${v.singular} may already be saved`);
+      await expectDraft(page, recordTitle, body, createButton(page));
       expect(errors.uncaught, "uncaught errors in the page").toEqual([]);
     });
 
@@ -166,6 +180,25 @@ for (const v of variants) {
       await expect(alert).toContainText("503");
       await expect(alert).toContainText(`the ${v.singular} may already be saved`);
       await expectDraft(page, recordTitle, "The server is busy.", createButton(page));
+    });
+
+    test("a create answered 200 with a page that is not JSON (a proxy's) says it may be saved", async ({ page }) => {
+      const errors = trackErrors(page);
+      const recordTitle = unique("Captive portal");
+      const body = "A proxy answers in the server's place.";
+      await fillNew(page, recordTitle, body);
+      await failWrites(page, "POST", isCollection, (route) =>
+        route.fulfill({ status: 200, contentType: "text/html", body: "<html><body>Sign in to the Wi-Fi</body></html>" }),
+      );
+
+      await createButton(page).click();
+
+      const alert = page.getByRole("alert");
+      await expect(alert).toContainText("The server did not confirm the save");
+      await expect(alert).toContainText(`the ${v.singular} may already be saved`);
+      await expect(alert).not.toContainText("Sign in to the Wi-Fi");
+      await expectDraft(page, recordTitle, body, createButton(page));
+      expect(errors.uncaught, "uncaught errors in the page").toEqual([]);
     });
 
     test("a create the server rejects (an invalid CSRF token) says it was rejected, with the status", async ({ page }) => {
@@ -197,6 +230,8 @@ for (const v of variants) {
       await updateButton(page).click();
 
       await expect(page.getByRole("alert")).toContainText("your changes may already be saved");
+      // A resent update does not duplicate a record: no list to check.
+      await expect(page.getByRole("alert").getByRole("link")).toHaveCount(0);
       await expect(updateButton(page)).toHaveText(`Update ${v.singular}`);
       await expectDraft(page, edited, "Saved before the edit.", updateButton(page));
       await page.waitForTimeout(1000);
@@ -230,5 +265,35 @@ for (const v of variants) {
       await expect(page).toHaveURL(new RegExp(`/${v.plural}/\\d+$`));
       await expectListedOnce(page, recordTitle);
     });
+  });
+}
+
+// Issue #110 — a column becomes a state variable of the same camelCase name
+// (`save_failure` → `saveFailure`). Incident (default form) and Outage
+// (`--shadcn`) have columns named `failure`, `save_failure` and `console`: the
+// production build compiled their forms, and a failed save is reported.
+for (const v of [
+  { form: "default", singular: "incident", plural: "incidents" },
+  { form: "shadcn", singular: "outage", plural: "outages" },
+]) {
+  test(`the ${v.form} form with columns named failure, save_failure and console reports a failed save`, async ({ page }) => {
+    const uncaught = [];
+    page.on("pageerror", (error) => uncaught.push(error.message));
+    await page.goto(`/${v.plural}/new`);
+    await page.getByLabel("Failure", { exact: true }).fill("disk full");
+    await page.getByLabel("Save failure").fill("retried twice");
+    await page.getByLabel("Console", { exact: true }).fill("tty0");
+    await page.route(`**/${v.plural}`, (route) =>
+      route.request().method() === "POST" ? route.abort("internetdisconnected") : route.fallback(),
+    );
+
+    await page.getByRole("button", { name: `Create ${v.singular}` }).click();
+
+    await expect(page.getByRole("alert")).toContainText(`the ${v.singular} may already be saved`);
+    await expect(page.getByRole("button", { name: `Create ${v.singular}` })).toBeEnabled();
+    await expect(page.getByLabel("Failure", { exact: true })).toHaveValue("disk full");
+    await expect(page.getByLabel("Save failure")).toHaveValue("retried twice");
+    await expect(page.getByLabel("Console", { exact: true })).toHaveValue("tty0");
+    expect(uncaught, "uncaught errors in the page").toEqual([]);
   });
 }

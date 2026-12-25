@@ -21,7 +21,8 @@
 #      SECRET_KEY_BASE_DUMMY, and the scaffold's form submitted in Chromium
 #      (e2e/scaffold_form.spec.mjs); issue #110 — both form variants (Post's
 #      default one, and a `--shadcn` Note on local stand-ins for the shadcn/ui
-#      primitives) through failed, rejected and invalid saves
+#      primitives) through failed, rejected and invalid saves, and a scaffold
+#      of each variant with columns named failure, save_failure and console
 #   6. the post, read back from the production database
 #   7. issue #108 — the Getting Started Home page (added after the scaffold)
 #      and the controller test Rails generates for it, from a clean checkout
@@ -235,6 +236,12 @@ TSX
 bin/rails generate ruact:scaffold Note title:string body:text --shadcn >"$WORK/scaffold-note.log"
 grep -q 'from "@/components/ui/button"' app/javascript/components/NoteForm.tsx ||
   { echo "the --shadcn scaffold wrote no shadcn form" >&2; exit 1; }
+# Issue #110 — columns named like the form's own state, in each variant: the
+# production build below must compile both forms.
+bin/rails generate ruact:scaffold Incident failure:string save_failure:string console:string \
+  >"$WORK/scaffold-incident.log"
+bin/rails generate ruact:scaffold Outage failure:string save_failure:string console:string --shadcn \
+  >"$WORK/scaffold-outage.log"
 # A validation, so the browser check can submit an invalid record (issue #110).
 for model in post note; do
   ruby -i -pe '$_ += "  validates :title, presence: true\n" if $_.start_with?("class ")' "app/models/$model.rb"

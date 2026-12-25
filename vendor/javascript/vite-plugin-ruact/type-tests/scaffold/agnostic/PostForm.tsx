@@ -35,8 +35,9 @@ export const __ruactContract = {
 // answered with an error, without one when no response came back or a
 // successful one could not be read. Without a status, or with a 408 or a 5xx,
 // the server may have saved the record before the failure; any other status
-// means it refused the request.
-function saveFailure(error: unknown, editing: boolean): SaveFailure {
+// means it refused the request. (The form's own names start with `__`: a
+// column's state variable never does.)
+function __saveFailure(error: unknown, editing: boolean): SaveFailure {
   const status =
     error != null && typeof error === "object" && typeof (error as { status?: unknown }).status === "number"
       ? (error as { status: number }).status
@@ -73,13 +74,13 @@ export function PostForm({ initial = null, authorOptions = [] }: { initial?: Pos
   const [errors, setErrors] = useState<Record<string, string[]>>({});
   const [saving, setSaving] = useState(false);
   // A request that failed: what the form says about it (null: none).
-  const [failure, setFailure] = useState<SaveFailure | null>(null);
+  const [__failure, __setFailure] = useState<SaveFailure | null>(null);
 
   async function handleSubmit(event: FormEvent) {
     event.preventDefault();
     setSaving(true);
     setErrors({});
-    setFailure(null);
+    __setFailure(null);
 
     const payload = {
       title: title,
@@ -98,13 +99,18 @@ export function PostForm({ initial = null, authorOptions = [] }: { initial?: Pos
     try {
       const result = (initial != null
         ? await updatePost({ id: initial.id, ...payload })
-        : await createPost(payload)) as { errors?: Record<string, string[]> } | null;
+        : await createPost(payload)) as { errors?: Record<string, string[]> } | string | null;
+      // A 2xx whose body is not JSON (a page from a proxy or a captive
+      // portal) resolves as its text: the server did not confirm the save.
+      if (typeof result === "string") {
+        throw new Error("The save answered with a body that is not JSON");
+      }
       if (result && result.errors) {
         setErrors(result.errors);
       }
     } catch (error) {
-      console.error(error);
-      setFailure(saveFailure(error, initial != null));
+      globalThis.console.error(error);
+      __setFailure(__saveFailure(error, initial != null));
     } finally {
       setSaving(false);
     }
@@ -234,12 +240,12 @@ export function PostForm({ initial = null, authorOptions = [] }: { initial?: Pos
         ))}
       </p>
 
-      {failure != null && (
+      {__failure != null && (
         <p role="alert">
-          {failure.message}
-          {failure.mayBeSaved && initial == null && (
+          {__failure.message}
+          {__failure.mayBeSaved && initial == null && (
             <span>
-              {" "}Check the <a href="/posts">list of posts</a> before you submit again, or it may be saved twice.
+              {" "}Check the <a href="/posts" target="_blank" rel="noopener">list of posts</a> (it opens in a new tab) before you submit again, or it may be saved twice.
             </span>
           )}
         </p>
