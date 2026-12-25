@@ -106,8 +106,10 @@ export function _makeQuery(descriptor: {
  * outcome, and a response still in flight is dropped; resuming to the same
  * params while that request is still in flight joins it. A reference after
  * `null` requests as usual (`loading` true from that render) and never reports an
- * outcome settled before the pause. `refetch()` while paused does nothing; one
- * that a transition applies only after a resume sends a request then.
+ * outcome settled before the pause. A pause inside a hidden `<Activity>` keeps
+ * the data and the outcome until it is shown still paused. `refetch()` while
+ * paused does nothing; one that a transition applies only after a resume sends
+ * a request then.
  * Write `useQuery(term ? searchUsers : null, { term })` to ask only when there
  * is something to ask.
  *

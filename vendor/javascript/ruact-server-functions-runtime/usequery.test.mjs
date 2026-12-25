@@ -8,7 +8,7 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { act, render, renderHook, waitFor } from "@testing-library/react";
-import { Activity, Suspense, createElement as h, startTransition, use, useLayoutEffect, useState } from "react";
+import { Suspense, createElement as h, use, useLayoutEffect, useState } from "react";
 
 import { useQuery, _makeQuery, RuactActionError, __internals } from "./index.js";
 
@@ -974,38 +974,34 @@ describe("useQuery with a null reference is paused (Issue #112)", () => {
     expect(calls).toHaveLength(2);
   });
 
-  it.each([
-    ["data", (call) => call.resolve(["for a"]), { data: ["for a"], loading: false, error: null }],
-    ["error", (call) => call.reject(new TypeError("Failed to fetch")), { loading: false, error: expect.any(TypeError) }],
-  ])("drops the %s when it pauses inside a hidden Activity, so revealing it with the same query does not report it", async (_name, settle, settledShape) => {
+  it("answers once a render that paused it is discarded, as when a component picks its own selection during render", async () => {
     const { ref, calls } = deferredReference();
-    const renders = [];
-    function Probe({ r, p }) {
-      const value = useQuery(r, p);
-      renders.push({ paused: r === null, q: p.q, data: value.data, loading: value.loading, error: value.error });
+    const controls = {};
+    function Picker({ ids }) {
+      const [id, setId] = useState(null);
+      if (id === null && ids.length) setId(ids[0]);
+      const query = useQuery(id === null ? null : ref, { id });
+      controls.setId = setId;
+      controls.query = query;
       return null;
     }
-    const view = render(h(Activity, { mode: "visible" }, h(Probe, { r: ref, p: { q: "a" } })));
+    render(h(Picker, { ids: ["a"] }));
     await waitFor(() => expect(calls).toHaveLength(1));
-    await act(async () => settle(calls[0]));
-    expect(renders.at(-1)).toMatchObject(settledShape);
+    expect(calls[0].params).toEqual({ id: "a" });
+    await act(async () => calls[0].resolve(["for a"]));
+    expect(controls.query).toMatchObject({ data: ["for a"], loading: false, error: null });
 
-    // Hidden, the effects are disconnected: the pause happens in a render alone.
-    const hiddenAt = renders.length;
-    view.rerender(h(Activity, { mode: "hidden" }, h(Probe, { r: null, p: { q: "" } })));
+    // The render with null picks "a" again before it commits: the hook never
+    // paused, so it keeps the answer it had and asks nothing.
+    await act(async () => controls.setId(null));
     await act(async () => {});
-    expect(renders.slice(hiddenAt).some((r) => r.paused)).toBe(true);
-    for (const r of renders.slice(hiddenAt)) expect(r).toEqual({ paused: true, q: "", ...PAUSED });
+    expect(controls.query).toMatchObject({ data: ["for a"], loading: false, error: null });
+    expect(calls).toHaveLength(1);
 
-    const revealedAt = renders.length;
-    view.rerender(h(Activity, { mode: "visible" }, h(Probe, { r: ref, p: { q: "a" } })));
+    await act(async () => controls.query.refetch());
     await waitFor(() => expect(calls).toHaveLength(2));
-    expect(renders.length).toBeGreaterThan(revealedAt);
-    for (const r of renders.slice(revealedAt)) {
-      expect(r).toEqual({ paused: false, q: "a", data: undefined, loading: true, error: null });
-    }
     await act(async () => calls[1].resolve(["for a, again"]));
-    expect(renders.at(-1)).toMatchObject({ data: ["for a, again"], loading: false, error: null });
+    expect(controls.query).toMatchObject({ data: ["for a, again"], loading: false, error: null });
   });
 
   it("does not read the params, so params the wire cannot encode do not throw", async () => {

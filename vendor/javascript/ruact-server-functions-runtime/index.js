@@ -339,8 +339,7 @@ function dedupedQuery(reference, params) {
   return promise;
 }
 
-// Issue #112 — the state of a paused `useQuery` (a `null` reference): one
-// frozen object, so a paused render can set it during render and converge.
+// Issue #112 — the state of a paused `useQuery` (a `null` reference).
 const PAUSED_QUERY_STATE = Object.freeze({
   reference: null,
   paramsKey: "",
@@ -392,10 +391,12 @@ const PAUSED_QUERY_STATE = Object.freeze({
  * flight: it joins it then, as on any mount. A reference after `null`
  * requests as usual, from that render on as a params change does
  * (`loading: true`, `error: null`, `data` undefined), and never reports an
- * outcome settled before the pause. `refetch()` while paused sends nothing
- * and changes nothing; one that a transition applies only after a resume
- * sends a request then, as any refetch does. Pass
- * `cond ? query : null` to ask only when there is something to ask.
+ * outcome settled before the pause. A pause inside a hidden `<Activity>`
+ * keeps the data and the outcome until it is shown still paused (its effects
+ * do not run while hidden). `refetch()` while paused sends nothing and
+ * changes nothing; one that a transition applies only after a resume sends a
+ * request then, as any refetch does. Pass `cond ? query : null` to ask only
+ * when there is something to ask.
  *
  * @param {((params?: Record<string, unknown>) => Promise<unknown>) | null} reference
  * @param {Record<string, unknown>} [params]
@@ -428,23 +429,28 @@ export function useQuery(reference, params) {
   // `loading: true` and `error: null` at once, before the effect below runs,
   // so no committed render hands out the previous request's outcome. `data` is
   // the last successful value, until a pause (Issue #112) drops it.
-  const [state, setState] = useState(() =>
-    paused
-      ? PAUSED_QUERY_STATE
-      : { reference, paramsKey, attempt, settled: false, data: undefined, error: null },
-  );
-  // Issue #112 — a paused render drops the data and the outcome itself, not an
-  // effect: effects are disconnected inside a hidden <Activity>, and a reveal
-  // with a query must not find the outcome settled before the pause. The
-  // constant is stable, so this re-render happens once per pause.
-  if (paused && state !== PAUSED_QUERY_STATE) setState(PAUSED_QUERY_STATE);
+  const [state, setState] = useState(() => ({
+    reference,
+    paramsKey,
+    attempt,
+    settled: false,
+    data: undefined,
+    error: null,
+  }));
   const isCurrent =
     !paused && state.reference === reference && state.paramsKey === paramsKey && state.attempt === attempt;
   const settled = isCurrent && state.settled;
 
   useEffect(() => {
-    // Paused: nothing to ask; the render already dropped the state.
-    if (reference === null) return undefined;
+    if (reference === null) {
+      // Paused: forget the data and the outcome once the paused render is
+      // committed, so a reference after the pause starts from nothing. A state
+      // that names `null` never holds either (no response settles it), so this
+      // is set once per pause, and a params change or a `refetch()` while
+      // paused leaves it as it is.
+      setState((prev) => (prev.reference === null ? prev : PAUSED_QUERY_STATE));
+      return undefined;
+    }
     let active = true;
     const isThisRequest = (prev) =>
       prev.reference === reference && prev.paramsKey === paramsKey && prev.attempt === attempt;
