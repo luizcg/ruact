@@ -13,7 +13,9 @@ require "yaml"
 #
 #   - the versions after "tested on" are exactly the matrix's, for each row;
 #   - the Ruby row's "installs on >= X" is the gemspec's `required_ruby_version`;
-#   - the Rails row says the gemspec sets no Rails bound while it sets none.
+#   - the Rails row says the gemspec sets no Rails bound while it sets none;
+#   - the matrix has no key but `ruby` and `rails`: an `include` or `exclude`
+#     changes the pairs CI tests, which this spec does not read.
 #
 # A version added to, removed from or changed in the matrix, a row that
 # disappears, or a "tested on" that goes missing all fail. The examples under
@@ -27,7 +29,6 @@ RSpec.describe "README.md Compatibility table", :story_23_118 do
 
   # The CI matrix, as `{ "ruby" => [...], "rails" => [...] }`.
   let(:matrix) do
-    cells = workflow.dig("jobs", "rspec", "strategy", "matrix") || {}
     { "ruby" => Array(cells["ruby"]).map(&:to_s), "rails" => Array(cells["rails"]).map(&:to_s) }
   end
 
@@ -35,12 +36,15 @@ RSpec.describe "README.md Compatibility table", :story_23_118 do
     {
       matrix: matrix,
       ruby_requirement: gemspec.required_ruby_version,
-      rails_bound: gemspec.dependencies.any? { |dependency| rails_gems.include?(dependency.name) }
+      rails_bound: gemspec.runtime_dependencies.any? { |dependency| rails_gems.include?(dependency.name) }
     }
   end
 
   # The gems whose dependency would put a bound on the Rails an app can use.
   let(:rails_gems) { %w[rails railties actionpack actionview activesupport activerecord] }
+
+  # The CI matrix as written.
+  def cells = workflow.dig("jobs", "rspec", "strategy", "matrix") || {}
 
   # The cells of the table row named `label` in the Compatibility section, or
   # nil when the section or the row is not there.
@@ -80,8 +84,10 @@ RSpec.describe "README.md Compatibility table", :story_23_118 do
     return ["the #{label} row does not say which versions are \"tested on\""] unless listed
 
     # Any other version in the cell is a claim the matrix does not back. The
-    # Ruby row's install floor is not a tested version, so it is left out.
-    named = row[1].sub(/installs on >=\s*[\d.]+/, "").scan(/\d+\.\d+/).uniq.sort
+    # Ruby row's install floor is not a tested version, so it is left out; the
+    # gemspec sets no Rails floor, so one on the Rails row is such a claim.
+    cell = label == "Ruby" ? row[1].sub(/installs on >=\s*[\d.]+/, "") : row[1]
+    named = cell.scan(/\d+\.\d+/).uniq.sort
     return [] if listed == tested && named == tested.sort
 
     ["the #{label} row lists #{row[1].inspect}, but the CI matrix tests #{tested.join(', ')}"]
@@ -115,6 +121,13 @@ RSpec.describe "README.md Compatibility table", :story_23_118 do
   it "reads a matrix with both Ruby and Rails versions in it" do
     expect(matrix["ruby"]).not_to be_empty, "no Ruby list in jobs.rspec.strategy.matrix of ci.yml"
     expect(matrix["rails"]).not_to be_empty, "no Rails list in jobs.rspec.strategy.matrix of ci.yml"
+  end
+
+  it "reads a matrix with no key but ruby and rails" do
+    expect(cells.keys - %w[ruby rails]).to be_empty, lambda {
+      "jobs.rspec.strategy.matrix of ci.yml has #{(cells.keys - %w[ruby rails]).join(', ')} beside ruby and " \
+        "rails, so CI may not test every Ruby x Rails pair the table states; this spec reads only those two lists"
+    }
   end
 
   it "lists exactly the Ruby and Rails versions the CI matrix tests, and what installs" do
@@ -158,7 +171,8 @@ RSpec.describe "README.md Compatibility table", :story_23_118 do
     end
 
     it "fails when the gemspec's Ruby floor moves" do
-      expect(drift(readme, facts.merge(ruby_requirement: Gem::Requirement.new(">= 3.3")))).not_to be_empty
+      moved = Gem::Requirement.new(">= #{gemspec.required_ruby_version.requirements.first.last.bump}")
+      expect(drift(readme, facts.merge(ruby_requirement: moved))).not_to be_empty
     end
 
     it "fails when the gemspec gains a Rails bound" do

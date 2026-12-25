@@ -124,7 +124,7 @@ For agents driving the app rather than writing one component: `rails generate ru
 
 | | Version | Where that comes from |
 |---|---|---|
-| Ruby | installs on >= 3.2; tested on 3.2 and 3.3 | what installs is the gemspec's `required_ruby_version`; what is tested is the Ruby list of the `rspec` job in `.github/workflows/ci.yml`, which runs on every push to `main` and every pull request |
+| Ruby | installs on >= 3.2; tested on 3.2 and 3.3 | what installs is the gemspec's `required_ruby_version`; what is tested is the Ruby list of the `rspec` job in `.github/workflows/ci.yml`, which runs on every push to `main` and every pull request to `main` |
 | Rails | tested on 7.2, 8.0 and 8.1 | the same `rspec` job runs each of these on each tested Ruby, and each run checks it loaded the Rails it names. The gemspec sets no Rails bound, so ruact also installs next to an older or a newer Rails, which CI does not test |
 | React | 19.x | the `package.json` the install generator writes |
 | Node.js | >= 20 | the build only — ruact runs no Node process in production |

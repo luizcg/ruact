@@ -29,7 +29,7 @@ submodules.
 | Bundler | any recent | `gem install bundler` |
 
 You do not need a Rails **app** to work on this gem, and you do not install Rails by hand: the `Gemfile`
-pins it to `RAILS_VERSION`, defaulting to 8.0, so `bundle install` brings it. What keeps the suite fast is
+pins it to `RAILS_VERSION`, defaulting to 8.1, so `bundle install` brings it. What keeps the suite fast is
 that `spec/support/rails_stub.rb` loads only Rails' core and adds test-only writers on top — the request
 cycle (`action_controller`, `action_view`) is loaded by the handful of specs that actually need it, and by
 nothing else.
