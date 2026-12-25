@@ -7,7 +7,7 @@
 // `renderHook` can drive the hook through React's effect lifecycle.
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { renderHook, waitFor } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 
 import { useQuery, _makeQuery, RuactActionError, __internals } from "./index.js";
 
@@ -376,5 +376,257 @@ describe("Story 9.6 — canonicalParamsKey (dedup key derivation)", () => {
     expect(canonicalParamsKey([1, 2])).toBe(null);
     expect(canonicalParamsKey({ q: [1, 2] })).toBe(null);
     expect(canonicalParamsKey({ q: { deep: 1 } })).toBe(null);
+  });
+});
+
+// Issue #111 — `refetch` asks again with the hook's current params: a retry of
+// the same request after a failure, without a change of params or reference.
+describe("useQuery refetch (Issue #111)", () => {
+  // A reference whose every call returns a promise the test settles by hand.
+  function deferredReference() {
+    const calls = [];
+    const ref = vi.fn(
+      (params) =>
+        new Promise((resolve, reject) => {
+          calls.push({ params, resolve, reject });
+        }),
+    );
+    return { ref, calls };
+  }
+
+  it("sends the request again with the current params and shows the new outcome", async () => {
+    const err = new TypeError("Failed to fetch");
+    const ref = vi.fn().mockRejectedValueOnce(err).mockResolvedValueOnce(["match"]);
+    const { result } = renderHook(() => useQuery(ref, { q: "livro" }));
+    await waitFor(() => expect(result.current.error).toBe(err));
+    expect(ref).toHaveBeenCalledTimes(1);
+
+    act(() => result.current.refetch());
+
+    await waitFor(() => expect(result.current.data).toEqual(["match"]));
+    expect(ref).toHaveBeenCalledTimes(2);
+    expect(ref).toHaveBeenLastCalledWith({ q: "livro" });
+    expect(result.current.error).toBe(null);
+    expect(result.current.loading).toBe(false);
+  });
+
+  it("uses the params of the latest render, not those of the render that returned it", async () => {
+    const ref = vi.fn().mockResolvedValue("ok");
+    const { result, rerender } = renderHook(({ p }) => useQuery(ref, p), {
+      initialProps: { p: { q: "a" } },
+    });
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    const first = result.current.refetch;
+    rerender({ p: { q: "b" } });
+    await waitFor(() => expect(ref).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    act(() => first());
+
+    await waitFor(() => expect(ref).toHaveBeenCalledTimes(3));
+    expect(ref).toHaveBeenLastCalledWith({ q: "b" });
+  });
+
+  it("is the same function on every render", async () => {
+    const ref = vi.fn().mockResolvedValue("ok");
+    const { result, rerender } = renderHook(({ p }) => useQuery(ref, p), {
+      initialProps: { p: { q: "a" } },
+    });
+    const initial = result.current.refetch;
+    expect(typeof initial).toBe("function");
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.refetch).toBe(initial);
+
+    rerender({ p: { q: "b" } });
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    act(() => result.current.refetch());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.refetch).toBe(initial);
+  });
+
+  it("keeps the last data while the request runs, with loading true and error null", async () => {
+    const { ref, calls } = deferredReference();
+    const { result } = renderHook(() => useQuery(ref, { q: "a" }));
+    await waitFor(() => expect(calls).toHaveLength(1));
+    await act(async () => calls[0].resolve(["first"]));
+    expect(result.current.data).toEqual(["first"]);
+
+    act(() => result.current.refetch());
+
+    await waitFor(() => expect(calls).toHaveLength(2));
+    expect(result.current.loading).toBe(true);
+    expect(result.current.error).toBe(null);
+    expect(result.current.data).toEqual(["first"]);
+    await act(async () => calls[1].resolve(["second"]));
+    expect(result.current.data).toEqual(["second"]);
+    expect(result.current.loading).toBe(false);
+  });
+
+  it("keeps the last data after a failed refetch, as after any failure", async () => {
+    const err = new TypeError("Failed to fetch");
+    const ref = vi.fn().mockResolvedValueOnce(["first"]).mockRejectedValueOnce(err);
+    const { result } = renderHook(() => useQuery(ref, { q: "a" }));
+    await waitFor(() => expect(result.current.data).toEqual(["first"]));
+
+    act(() => result.current.refetch());
+
+    await waitFor(() => expect(result.current.error).toBe(err));
+    expect(result.current.data).toEqual(["first"]);
+    expect(result.current.loading).toBe(false);
+  });
+
+  it("joins a request for the same params already in flight instead of sending another", async () => {
+    const pending = deferredFetch();
+    const searchUsers = _makeQuery({ path: "/q/searchUsers", kind: "query" });
+    const { result } = renderHook(() => useQuery(searchUsers, { term: "ada" }));
+    await waitFor(() => expect(pending.fetchMock).toHaveBeenCalledTimes(1));
+
+    act(() => result.current.refetch());
+    await Promise.resolve();
+    expect(pending.fetchMock).toHaveBeenCalledTimes(1);
+
+    await act(async () => pending.resolveOk([{ id: 1 }]));
+    await waitFor(() => expect(result.current.data).toEqual([{ id: 1 }]));
+    expect(result.current.loading).toBe(false);
+  });
+
+  it("drops the refetched response once the params moved on", async () => {
+    const { ref, calls } = deferredReference();
+    const { result, rerender } = renderHook(({ p }) => useQuery(ref, p), {
+      initialProps: { p: { q: "a" } },
+    });
+    await waitFor(() => expect(calls).toHaveLength(1));
+    await act(async () => calls[0].reject(new TypeError("Failed to fetch")));
+
+    act(() => result.current.refetch());
+    await waitFor(() => expect(calls).toHaveLength(2));
+    rerender({ p: { q: "b" } });
+    await waitFor(() => expect(calls).toHaveLength(3));
+
+    await act(async () => calls[2].resolve(["for b"]));
+    await act(async () => calls[1].resolve(["for a"]));
+    expect(result.current.data).toEqual(["for b"]);
+    expect(result.current.error).toBe(null);
+  });
+
+  it("drops the earlier response when refetch supersedes it", async () => {
+    const { ref, calls } = deferredReference();
+    const { result } = renderHook(() => useQuery(ref, [1]));
+    // An invalid shape is never shared, so each run invokes the reference.
+    await waitFor(() => expect(calls).toHaveLength(1));
+    act(() => result.current.refetch());
+    await waitFor(() => expect(calls).toHaveLength(2));
+
+    await act(async () => calls[1].resolve("second"));
+    await act(async () => calls[0].resolve("first"));
+    expect(result.current.data).toBe("second");
+  });
+
+  it("does nothing once the component unmounted", async () => {
+    const ref = vi.fn().mockResolvedValue("ok");
+    const { result, unmount } = renderHook(() => useQuery(ref));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    const { refetch } = result.current;
+    unmount();
+
+    expect(() => act(() => refetch())).not.toThrow();
+    await Promise.resolve();
+    expect(ref).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("useQuery reports only the current request (Issue #111)", () => {
+  // Records what the hook returned on every render, with the params of that
+  // render, so a test can check each render rather than only the last one.
+  function recordRenders(ref, initialParams) {
+    const renders = [];
+    const hook = renderHook(
+      ({ p }) => {
+        const value = useQuery(ref, p);
+        renders.push({ q: p.q, data: value.data, loading: value.loading, error: value.error });
+        return value;
+      },
+      { initialProps: { p: initialParams } },
+    );
+    return { renders, ...hook };
+  }
+
+  it("never returns the previous params' error once the params change", async () => {
+    const err = new TypeError("Failed to fetch");
+    let resolveNext;
+    const ref = vi
+      .fn()
+      .mockRejectedValueOnce(err)
+      .mockImplementationOnce(() => new Promise((resolve) => (resolveNext = resolve)));
+    const { renders, rerender, result } = recordRenders(ref, { q: "" });
+    await waitFor(() => expect(result.current.error).toBe(err));
+
+    rerender({ p: { q: "xyz" } });
+    await waitFor(() => expect(ref).toHaveBeenCalledTimes(2));
+    await act(async () => resolveNext(["match"]));
+
+    const forNewTerm = renders.filter((r) => r.q === "xyz");
+    const beforeAnswer = forNewTerm.filter((r) => r.data === undefined);
+    expect(beforeAnswer.length).toBeGreaterThan(0);
+    for (const r of beforeAnswer) {
+      expect(r).toEqual({ q: "xyz", data: undefined, loading: true, error: null });
+    }
+    expect(forNewTerm.at(-1)).toEqual({ q: "xyz", data: ["match"], loading: false, error: null });
+  });
+
+  it("never returns the failed attempt's error on the render that asks again", async () => {
+    const err = new TypeError("Failed to fetch");
+    const ref = vi.fn().mockRejectedValueOnce(err).mockResolvedValueOnce(["match"]);
+    const { renders, result } = recordRenders(ref, { q: "xyz" });
+    await waitFor(() => expect(result.current.error).toBe(err));
+    const failedAt = renders.length;
+
+    act(() => result.current.refetch());
+    await waitFor(() => expect(result.current.data).toEqual(["match"]));
+
+    const afterRefetch = renders.slice(failedAt);
+    expect(afterRefetch[0]).toEqual({ q: "xyz", data: undefined, loading: true, error: null });
+    for (const r of afterRefetch.slice(0, -1)) expect(r.error).toBe(null);
+  });
+
+  it("keeps the last data, but not the result, while the next params run", async () => {
+    let resolveNext;
+    const ref = vi
+      .fn()
+      .mockResolvedValueOnce(["all"])
+      .mockImplementationOnce(() => new Promise((resolve) => (resolveNext = resolve)));
+    const { renders, rerender, result } = recordRenders(ref, { q: "" });
+    await waitFor(() => expect(result.current.data).toEqual(["all"]));
+
+    rerender({ p: { q: "a" } });
+    await waitFor(() => expect(ref).toHaveBeenCalledTimes(2));
+    for (const r of renders.filter((x) => x.q === "a")) {
+      expect(r).toEqual({ q: "a", data: ["all"], loading: true, error: null });
+    }
+    await act(async () => resolveNext(["for a"]));
+    expect(result.current).toMatchObject({ data: ["for a"], loading: false, error: null });
+  });
+
+  it("does not report an earlier result for params it returns to while their new request runs", async () => {
+    const err = new TypeError("Failed to fetch");
+    const pending = [];
+    const ref = vi
+      .fn()
+      .mockRejectedValueOnce(err)
+      .mockImplementation(() => new Promise((resolve) => pending.push(resolve)));
+    const { renders, rerender, result } = recordRenders(ref, { q: "a" });
+    await waitFor(() => expect(result.current.error).toBe(err));
+
+    rerender({ p: { q: "b" } });
+    await waitFor(() => expect(ref).toHaveBeenCalledTimes(2));
+    const returnedAt = renders.length;
+    rerender({ p: { q: "a" } });
+    await waitFor(() => expect(ref).toHaveBeenCalledTimes(3));
+
+    for (const r of renders.slice(returnedAt)) {
+      expect(r).toEqual({ q: "a", data: undefined, loading: true, error: null });
+    }
+    await act(async () => pending[1](["for a"]));
+    expect(result.current).toMatchObject({ data: ["for a"], loading: false, error: null });
   });
 });

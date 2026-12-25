@@ -60,7 +60,7 @@ declare module "@/.ruact/server-functions" {
   export function useQuery<T = unknown>(
     reference: (...args: never[]) => Promise<unknown>,
     params?: Record<string, unknown>,
-  ): { data: T | undefined; loading: boolean; error: unknown };
+  ): { data: T | undefined; loading: boolean; error: unknown; refetch: () => void };
 }
 
 // Story 10.2b — the shadcn `table` primitive (a styled HTML table; no engine).

@@ -24,3 +24,10 @@ void useQuery<{ id: number }[]>(categories);
 // Return-type generic still flows.
 const r = useQuery<{ id: number }[]>(searchUsers, { term: "ada" });
 void r.data;
+
+// Issue #111 — `refetch` is part of the returned shape: a no-argument function,
+// usable directly as an event handler.
+const retry: () => void = r.refetch;
+void retry;
+// @ts-expect-error — refetch takes no params; it reuses the latest ones.
+r.refetch({ term: "grace" });

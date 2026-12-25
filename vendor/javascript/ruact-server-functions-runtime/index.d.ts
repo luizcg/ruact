@@ -84,9 +84,21 @@ export function _makeQuery(descriptor: {
  * Story 9.5 — React hook for reading a server query. Pass a query reference
  * (the codegen-emitted `_makeQuery` accessor) and optional params; issues
  * `GET /q/<jsId>` on mount (and whenever the serialized params change) and
- * returns `{ data, loading, error }`. `loading` is true until the first
- * resolution; `error` carries the structured {@link RuactActionError} on
- * failure. A superseded in-flight response is dropped.
+ * returns `{ data, loading, error, refetch }`. `loading` is true while a
+ * request runs; `error` carries the structured {@link RuactActionError} on
+ * failure, while `data` keeps the last successful value. A superseded
+ * in-flight response is dropped.
+ *
+ * Issue #111 — `loading` and `error` describe the request of the current
+ * reference, params and refetch attempt on every render: from the render
+ * where any of them changes, `loading` is true and `error` null until that
+ * request settles, and `data` keeps the last value. An outcome settled for an
+ * earlier request is never reported.
+ *
+ * `refetch()` runs the request again with the latest params (a retry after a
+ * failure). It is the same function on every render; while it runs `loading`
+ * is true, `error` null and `data` the last value. A request for the same
+ * params still in flight is joined, not sent twice.
  *
  * Story 9.6 — identical concurrent calls (same reference + same params,
  * order-independent) share ONE in-flight request. Dedup is in-flight only:
@@ -116,7 +128,7 @@ export function _makeQuery(descriptor: {
 export function useQuery<T = unknown>(
   reference: (...args: never[]) => Promise<unknown>,
   params?: Record<string, unknown>,
-): { data: T | undefined; loading: boolean; error: unknown };
+): { data: T | undefined; loading: boolean; error: unknown; refetch: () => void };
 
 /**
  * Story 8.2 — issues a Flight refetch of the supplied path (or the
