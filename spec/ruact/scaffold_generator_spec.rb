@@ -1067,7 +1067,8 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
     # The overlay TEMPLATE files that are not force-pinned (views/components/the
     # query) still honor Thor's --skip/--force on re-run. (The controller and the
     # RSpec smoke spec force-overwrite by design — Story 14.3 D2/D4 — covered in
-    # the :story_14_3 block below.) Exercised here on the index view.
+    # the :story_14_3 block below, except that --skip keeps ones that were there
+    # before the run — Issue #110.) Exercised here on the index view.
     it "does NOT silently overwrite an existing overlay-template file when skipped" do
       run_scaffold
       sentinel = "<%# HAND EDITED — do not clobber %>\n"
@@ -2110,6 +2111,165 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
         rspec = produced_files(:rspec)
         expect(produced_files(:test_unit)).to eq((rspec - ["spec/requests/posts_spec.rb"] + [test_path]).sort)
       end
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Issue #110 — a request that fails gives the form back. The call rejects (no
+  # response, a non-2xx, an unreadable 2xx); the form re-enables, keeps the
+  # draft, logs the raw error and says whether the record may already be saved.
+  # The browser check (spec/browser/clean_build) drives both variants.
+  # ---------------------------------------------------------------------------
+  describe "a failed save gives the form back (Issue #110)", :story_22_110 do
+    def form_for(args, options)
+      run_scaffold(args, options)
+      read("app/javascript/components/#{args.first}Form.#{options[:javascript] ? 'jsx' : 'tsx'}")
+    end
+
+    def handler(form)
+      form[/async function handleSubmit.*?\n  }\n/m]
+    end
+
+    [{}, { shadcn: true }].product([{}, { javascript: true }]).each do |design, language|
+      flags = (design.keys + language.keys).join(" and ")
+      context "with #{flags.empty? ? 'the defaults' : flags}" do
+        let(:form) { form_for(%w[Post title:string body:text], design.merge(language)) }
+
+        it "re-enables the form whatever the call does, and clears the last message first", :aggregate_failures do
+          body = handler(form)
+          expect(body).to match(/__setFailure\(null\);.*try \{.*await createPost.*\} catch \(error\) \{/m)
+          expect(body).to match(/\} finally \{\n\s*setSaving\(false\);\n\s*\}/)
+          expect(body.scan("setSaving(false)").size).to eq(1)
+        end
+
+        it "keeps the draft and does not send the request again on its own", :aggregate_failures do
+          failed = handler(form)[/catch \(error\) \{.*?\}/m]
+          expect(failed).to include("globalThis.console.error(error);")
+          expect(failed).to include("__setFailure(__saveFailure(error, initial != null));")
+          expect(failed).not_to match(/set(Title|Body)\(/)
+          expect(form).not_to include("setTimeout")
+          expect(form.scan("await createPost(").size).to eq(1)
+        end
+
+        it "tells an unknown outcome (no status, 408, 5xx) from a rejected request", :aggregate_failures do
+          expect(form).to include("if (status !== null && status !== 408 && status < 500) {")
+          expect(form).to include("The server rejected the request (status ${status}).")
+          expect(form).to include('"The server did not confirm the save"')
+          expect(form).to include('const what = editing ? "your changes" : "the post";')
+        end
+
+        it "shows the message as an alert, linking a create to the index", :aggregate_failures do
+          expect(form).to include('<p role="alert"')
+          expect(form).to include("{__failure.mayBeSaved && initial == null && (")
+          # In a new tab: the router leaves a `target="_blank"` link alone, so
+          # following it does not unmount the form and its draft.
+          expect(form).to match(%r{<a href="/posts" target="_blank" rel="noopener"[^>]*>list of posts</a>})
+          expect(form).to include("(it opens in a new tab) before you submit again")
+        end
+
+        it "reports a 2xx that is not JSON (a proxy's page) as an unconfirmed save", :aggregate_failures do
+          body = handler(form)
+          expect(body).to match(/if \(typeof result === "string"\) \{\n\s*throw new Error\(/)
+          expect(body.index('typeof result === "string"')).to be < body.index("result.errors")
+        end
+
+        it "types the failure only in TypeScript" do
+          if language[:javascript]
+            expect(form).not_to match(/SaveFailure|: unknown|as \{ status/)
+          else
+            expect(form).to include("type SaveFailure = { message: string; mayBeSaved: boolean };")
+          end
+        end
+      end
+    end
+
+    it "names a multi-word resource and its index in the message", :aggregate_failures do
+      form = form_for(%w[BlogPost title:string], {})
+      expect(form).to include('"the blog post"')
+      expect(form).to include('<a href="/blog_posts" target="_blank" rel="noopener">list of blog posts</a>')
+    end
+
+    # A column becomes a camelCase state variable (`save_failure` → `saveFailure`),
+    # so the form's own names carry an underscore no column can produce, and the
+    # console is read from `globalThis`.
+    it "keeps its own names clear of every column's state variable", :aggregate_failures do
+      form = form_for(%w[Post failure:string save_failure:string console:string], {})
+      expect(form).to include("const [failure, setFailure] = useState(")
+      expect(form).to include("const [saveFailure, setSaveFailure] = useState(")
+      expect(form).to include("const [console, setConsole] = useState(")
+      expect(form).to include("const [__failure, __setFailure] = useState")
+      expect(form).to include("function __saveFailure(")
+      expect(form).to include("globalThis.console.error(error);")
+      expect(form).not_to match(/(?<![.\w])console\.error/)
+      expect(form).to include("__setFailure(__saveFailure(error, initial != null));")
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Issue #110 — the CHANGELOG's upgrade path re-runs the scaffold with
+  # `--skip --skip-collision-check` after deleting the form. `--skip` keeps a
+  # controller and a request spec that were there before the run; a first run
+  # still writes ruact's over the stubs `resource` writes in that run, and a
+  # run without `--skip` replaces them as before.
+  # ---------------------------------------------------------------------------
+  describe "--skip keeps a controller and request spec that were there before (Issue #110)", :story_22_110 do
+    let(:controller_path) { "app/controllers/posts_controller.rb" }
+    let(:spec_path) { "spec/requests/posts_spec.rb" }
+
+    def write_file(path, content)
+      FileUtils.mkdir_p(File.dirname(File.join(app_root, path)))
+      File.write(File.join(app_root, path), content)
+    end
+
+    def rspec_gen(options = {})
+      gen = build(%w[Post title:string body:text], options)
+      allow(gen).to receive(:host_test_framework).and_return(:rspec)
+      gen
+    end
+
+    it "keeps an edited controller and request spec under --skip, without asking", :aggregate_failures do
+      write_file(controller_path, "# edited controller\n")
+      write_file(spec_path, "# edited spec\n")
+      gen = rspec_gen(skip: true)
+      allow(gen.shell).to receive(:file_collision)
+
+      silently do
+        gen.create_controller
+        gen.create_smoke_spec
+      end
+
+      expect(gen.shell).not_to have_received(:file_collision)
+      expect(read(controller_path)).to eq("# edited controller\n")
+      expect(read(spec_path)).to eq("# edited spec\n")
+    end
+
+    it "writes ruact's controller and spec over the stubs `resource` writes in a first run with --skip",
+       :aggregate_failures do
+      gen = rspec_gen(skip: true) # built before the run: neither file exists yet
+      write_file(controller_path, "class PostsController < ApplicationController\nend\n")
+      write_file(spec_path, "RSpec.describe \"Posts\", type: :request do\nend\n")
+
+      silently do
+        gen.create_controller
+        gen.create_smoke_spec
+      end
+
+      expect(read(controller_path)).to include("include Ruact::Server")
+      expect(read(spec_path)).to include(%("Accept" => "application/json"))
+    end
+
+    it "replaces an edited controller and request spec without --skip, as before", :aggregate_failures do
+      write_file(controller_path, "# edited controller\n")
+      write_file(spec_path, "# edited spec\n")
+      gen = rspec_gen
+
+      silently do
+        gen.create_controller
+        gen.create_smoke_spec
+      end
+
+      expect(read(controller_path)).to include("include Ruact::Server")
+      expect(read(spec_path)).to include(%("Accept" => "application/json"))
     end
   end
 end
