@@ -105,7 +105,7 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
     end
 
     it "sets ivars on GET actions with no explicit ruact_render call", :aggregate_failures do
-      expect(controller).to include("@posts = Post.order(Post.primary_key => :desc)")
+      expect(controller).to include("@posts = Post.order(Post.arel_table[Post.primary_key].desc)")
       # No real `ruact_render` CALL (the doc comment mentions it inside backticks).
       expect(controller).not_to match(/^\s*ruact_render\b/)
     end
@@ -390,7 +390,7 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
     end
 
     it "orders by the primary key (no timestamps assumption)" do
-      expect(query).to include("scope.order(Post.primary_key => :desc)")
+      expect(query).to include("scope.order(Post.arel_table[Post.primary_key].desc)")
       expect(query).not_to include("created_at")
     end
 
@@ -2491,9 +2491,9 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
         controller = read("app/controllers/posts_controller.rb")
         query = read("app/queries/posts_query.rb")
 
-        expect(controller).to include("@posts = Post.order(Post.primary_key => :desc)")
+        expect(controller).to include("@posts = Post.order(Post.arel_table[Post.primary_key].desc)")
         expect(controller).not_to include("Post.all")
-        expect(query).to include("scope.order(Post.primary_key => :desc)")
+        expect(query).to include("scope.order(Post.arel_table[Post.primary_key].desc)")
       end
     end
 
@@ -2503,8 +2503,10 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
     # in strict mode, so a column the table lacks raises as on PostgreSQL or
     # MySQL instead of being read as a string literal. With +prefixed_key+ the
     # app sets `primary_key_prefix_type = :table_name_with_underscore`, so the
-    # table's key, created as Rails' migration creates it, is `post_id`.
-    def ids_in_order(default_scope: false, prefixed_key: false)
+    # table's key, created as Rails' migration creates it, is `post_id`. With
+    # +key+ the table's primary key column has that name and the model sets
+    # `self.primary_key` to it.
+    def ids_in_order(default_scope: false, prefixed_key: false, key: nil)
       run_scaffold(%w[Post title:string body:text])
       index_expr = read("app/controllers/posts_controller.rb")[/^\s*@posts = (.+)$/, 1]
       script = <<~RUBY
@@ -2512,11 +2514,13 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
         require "json"
         ActiveRecord::Base.establish_connection(adapter: "sqlite3", database: ":memory:", strict: true)
         #{'ActiveRecord::Base.primary_key_prefix_type = :table_name_with_underscore' if prefixed_key}
-        ActiveRecord::Base.connection.create_table(:posts) do |t|
+        ActiveRecord::Base.connection.create_table(:posts#{', id: false' if key}) do |t|
+          #{"t.primary_key #{key.inspect}" if key}
           t.string :title
           t.text :body
         end
         class Post < ActiveRecord::Base
+          #{"self.primary_key = #{key.inspect}" if key}
           #{'default_scope { order(title: :asc) }' if default_scope}
         end
         class ApplicationQuery; end
@@ -2551,6 +2555,11 @@ RSpec.describe Ruact::Generators::ScaffoldGenerator, :story_10_1 do # rubocop:di
     it "orders by the model's primary key when it is not named id (primary_key_prefix_type)" do
       expect(ids_in_order(prefixed_key: true))
         .to eq("key" => "post_id", "index" => [3, 2, 1], "blank" => [3, 2, 1], "term" => [3, 2, 1])
+    end
+
+    it "orders by a primary key whose name is not a plain column name (self.primary_key = \"código\")" do
+      expect(ids_in_order(key: "código"))
+        .to eq("key" => "código", "index" => [3, 2, 1], "blank" => [3, 2, 1], "term" => [3, 2, 1])
     end
   end
 
