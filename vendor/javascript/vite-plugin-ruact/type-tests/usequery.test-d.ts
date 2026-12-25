@@ -31,3 +31,16 @@ const retry: () => void = r.refetch;
 void retry;
 // @ts-expect-error — refetch takes no params; it reuses the latest ones.
 r.refetch({ term: "grace" });
+
+// Issue #112 — a `null` reference pauses the hook: accepted directly and as
+// one branch of a conditional, with the same result shape.
+declare const term: string;
+void useQuery(null);
+void useQuery<{ id: number }[]>(null, { term });
+const paused = useQuery<{ id: number }[]>(term.trim() ? searchUsers : null, { term });
+const pausedData: { id: number }[] | undefined = paused.data;
+const pausedRetry: () => void = paused.refetch;
+void pausedData;
+void pausedRetry;
+// @ts-expect-error — `undefined` is not a pause; only `null` is.
+void useQuery(undefined);

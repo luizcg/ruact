@@ -56,9 +56,10 @@ declare module "@/.ruact/server-functions" {
   export const destroyPost: (payload: Record<string, unknown>) => Promise<unknown>;
 
   // Mirrors the runtime declaration (`ruact-server-functions-runtime/index.d.ts`)
-  // — `reference` is the widened accessor shape (Story 13.4), `T` the return type.
+  // — `reference` is the widened accessor shape (Story 13.4) or `null`, which
+  // pauses the hook (Issue #112); `T` the return type.
   export function useQuery<T = unknown>(
-    reference: (...args: never[]) => Promise<unknown>,
+    reference: ((...args: never[]) => Promise<unknown>) | null,
     params?: Record<string, unknown>,
   ): { data: T | undefined; loading: boolean; error: unknown; refetch: () => void };
 }

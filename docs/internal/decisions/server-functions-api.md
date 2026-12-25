@@ -2283,3 +2283,54 @@ not started.
 generated code, which also defeats de-duplication.
 
 ADR addendum (2026-12-24).
+
+### 2026-12-25 — Issue #112 — a `null` reference pauses `useQuery`
+
+**The shape.** `useQuery(reference | null, params?) → { data, loading, error, refetch }`.
+With a query reference the hook behaves as the #111 entry above says. With
+`null` it is paused: it sends no request and, from the first render with
+`null`, returns `data: undefined`, `loading: false`, `error: null`, whatever
+the params, which it does not read. No new argument and no option: the
+condition goes where the reference does,
+`useQuery(term ? searchUsers : null, { term })`.
+
+**What a pause drops.** Pausing forgets the data and the outcome the hook had,
+and a response still in flight when it pauses is dropped, unless the hook
+resumes to the same params while that request is still in flight (it joins
+it, below). A reference after `null` requests as usual, from that render on
+like a params change (`loading: true`, `error: null`), but with `data`
+undefined rather than kept: it never reports a value or an error settled
+before the pause. A request for the same params still in flight is joined, as
+on any mount.
+
+**Where the pause drops them.** The effect of the paused render does, once
+that render is committed. A paused render React discards before committing it
+(a component that picks its own selection during render, then resets it)
+drops nothing, and the hook goes on with the state it had. A pause inside a
+hidden `<Activity>` keeps the data and the outcome until it is shown still
+paused, since effects do not run while hidden: revealed with a query, it
+reports them as it would have without the pause. Dropping them in the paused
+render instead covered that case, but a discarded paused render left that
+reset queued with nothing to run the effect again, so the hook stayed loading
+for good; the effect is the one place that only acts on a committed pause.
+
+**`refetch()` while paused** sends nothing and changes nothing: there is no
+request to run again. It stays the same function, and the first request after
+the pause is sent once. It is the plain attempt bump of the #111 entry, with
+no check of whether the hook is paused when it is called: a query hidden by
+`<Suspense>` is still active, and a `refetch()` it gets then
+(after a mutation, or from a child's layout effect during the reveal) must
+send its request. A call made while paused but applied by a transition that
+commits after a resume therefore counts then, and sends one more request;
+that is accepted.
+
+**Only `null`.** `undefined` is not a pause, so a missing import is not taken
+for one: it fails as before.
+
+**Why.** The scaffold's list renders the index's rows from props and searched
+on every render, so it sent `GET /q/search<Plural>?q=` on mount and whenever
+the box went back to blank, and ignored the answer. Dropping the data on a
+pause makes the next search start from those rows instead of an earlier
+term's results.
+
+ADR addendum (2026-12-25).

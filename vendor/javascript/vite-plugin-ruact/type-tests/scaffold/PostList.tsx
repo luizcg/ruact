@@ -6,7 +6,8 @@
 // Form and the native date inputs. The collection arrives as a SERVER-RENDERED
 // prop (`posts`); there is no client query for the initial render. A query only
 // enters when the *client* drives the read: the search box calls
-// useQuery(searchPosts, { q }) and swaps in filtered rows as you type.
+// useQuery(searchPosts, { q }) and swaps in filtered rows as you type. A blank box
+// sends no request.
 // Per-row delete drives a controlled PostDeleteDialog (DELETE
 // /posts/:id via the destroyPost action); on `{ ok: true }` the row is
 // removed from the displayed rows IN PLACE (no reload, no URL built). Column
@@ -211,27 +212,32 @@ export function PostList({
   // again flips asc↔desc.
   const [sort, setSort] = useState<{ key: string; dir: "asc" | "desc" } | null>(null);
 
-  // Client-driven read (AC5) — only meaningful while searching. When q is blank
-  // the box is idle and we fall back to the server-rendered rows.
+  // Client-driven read (AC5) — only while searching. A blank box (or one of
+  // spaces) passes `null`, which pauses useQuery: no request, no data, and the
+  // server-rendered rows are shown.
   const {
     data: searchData,
     loading: searchLoading,
     error: searchError,
     refetch: retrySearch,
-  } = useQuery<PostRow[]>(searchPosts, { q: q.trim() });
+  } = useQuery<PostRow[]>(searching ? searchPosts : null, { q: q.trim() });
 
   // A failed search keeps the last rows that arrived, and those belong to an
-  // earlier term (or to the whole list). Remember them when the failure lands
-  // and show none of them: not beside the error, and not while a retry or the
-  // next term is in flight. Only a response replaces them.
+  // earlier term. Remember them when the failure lands and show none of them:
+  // not beside the error, and not while a retry or the next term is in flight.
+  // Only a response replaces them. Clearing the box forgets the failure.
   const [failedRows, setFailedRows] = useState<{ rows: PostRow[] | undefined } | null>(null);
-  if (searchError != null && (failedRows === null || failedRows.rows !== searchData)) {
+  if (searching && searchError != null && (failedRows === null || failedRows.rows !== searchData)) {
     setFailedRows({ rows: searchData });
+  } else if (!searching && failedRows !== null) {
+    setFailedRows(null);
   }
   const searchFailed = searching && searchError != null;
   const staleRows = failedRows !== null && failedRows.rows === searchData;
 
-  const source = searching ? (staleRows ? [] : searchData ?? []) : initialRows;
+  // Until a search's first response arrives there are no results yet: the
+  // server-rendered rows stay, with "Searching…".
+  const source = searching ? (staleRows ? [] : searchData ?? initialRows) : initialRows;
   const rows = removedIds.length === 0 ? source : source.filter((row) => !removedIds.includes(row.id));
   // Always sort a COPY — never mutate the prop/source array.
   const sortedRows = sort ? [...rows].sort((a, b) => compareRows(a, b, sort)) : rows;

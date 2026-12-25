@@ -7,7 +7,8 @@
 // `renderHook` can drive the hook through React's effect lifecycle.
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { act, renderHook, waitFor } from "@testing-library/react";
+import { act, render, renderHook, waitFor } from "@testing-library/react";
+import { Suspense, createElement as h, use, useLayoutEffect, useState } from "react";
 
 import { useQuery, _makeQuery, RuactActionError, __internals } from "./index.js";
 
@@ -628,5 +629,410 @@ describe("useQuery reports only the current request (Issue #111)", () => {
     }
     await act(async () => pending[1](["for a"]));
     expect(result.current).toMatchObject({ data: ["for a"], loading: false, error: null });
+  });
+});
+
+describe("useQuery with a null reference is paused (Issue #112)", () => {
+  // Records what the hook returned on every render, with the reference and
+  // params of that render.
+  function recordRenders(initial) {
+    const renders = [];
+    const hook = renderHook(
+      ({ r, p }) => {
+        const value = useQuery(r, p);
+        renders.push({ paused: r === null, q: p?.q, data: value.data, loading: value.loading, error: value.error });
+        return value;
+      },
+      { initialProps: initial },
+    );
+    return { renders, ...hook };
+  }
+
+  // A reference whose every call returns a promise the test settles by hand.
+  function deferredReference() {
+    const calls = [];
+    const ref = vi.fn(
+      (params) =>
+        new Promise((resolve, reject) => {
+          calls.push({ params, resolve, reject });
+        }),
+    );
+    return { ref, calls };
+  }
+
+  const PAUSED = { data: undefined, loading: false, error: null };
+
+  it("sends no request and reports no data, no error and not loading, from the first render", async () => {
+    globalThis.fetch = vi.fn();
+    const { renders, result } = recordRenders({ r: null, p: { q: "" } });
+    await act(async () => {});
+
+    expect(renders.length).toBeGreaterThan(0);
+    for (const r of renders) expect(r).toEqual({ paused: true, q: "", ...PAUSED });
+    expect(result.current).toMatchObject(PAUSED);
+    expect(typeof result.current.refetch).toBe("function");
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+  });
+
+  it("stays silent while the params change", async () => {
+    globalThis.fetch = vi.fn();
+    const { renders, rerender } = recordRenders({ r: null, p: { q: "" } });
+    rerender({ r: null, p: { q: "   " } });
+    rerender({ r: null, p: { q: "x" } });
+    await act(async () => {});
+
+    for (const r of renders) expect(r).toMatchObject(PAUSED);
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+  });
+
+  it("requests as usual once a reference replaces null, loading from that render", async () => {
+    const { ref, calls } = deferredReference();
+    const { renders, rerender, result } = recordRenders({ r: null, p: { q: "" } });
+    const pausedRenders = renders.length;
+
+    rerender({ r: ref, p: { q: "a" } });
+    await waitFor(() => expect(calls).toHaveLength(1));
+    expect(calls[0].params).toEqual({ q: "a" });
+    for (const r of renders.slice(pausedRenders)) {
+      expect(r).toEqual({ paused: false, q: "a", data: undefined, loading: true, error: null });
+    }
+
+    await act(async () => calls[0].resolve(["for a"]));
+    expect(result.current).toMatchObject({ data: ["for a"], loading: false, error: null });
+    expect(ref).toHaveBeenCalledTimes(1);
+  });
+
+  it("drops the data on the render that pauses, and does not report it for the same params once resumed", async () => {
+    const { ref, calls } = deferredReference();
+    const { renders, rerender, result } = recordRenders({ r: ref, p: { q: "a" } });
+    await waitFor(() => expect(calls).toHaveLength(1));
+    await act(async () => calls[0].resolve(["for a"]));
+    expect(result.current.data).toEqual(["for a"]);
+
+    const pausedAt = renders.length;
+    rerender({ r: null, p: { q: "a" } });
+    await act(async () => {});
+    for (const r of renders.slice(pausedAt)) expect(r).toEqual({ paused: true, q: "a", ...PAUSED });
+
+    const resumedAt = renders.length;
+    rerender({ r: ref, p: { q: "a" } });
+    await waitFor(() => expect(calls).toHaveLength(2));
+    for (const r of renders.slice(resumedAt)) {
+      expect(r).toEqual({ paused: false, q: "a", data: undefined, loading: true, error: null });
+    }
+    await act(async () => calls[1].resolve(["for a, again"]));
+    expect(result.current).toMatchObject({ data: ["for a, again"], loading: false, error: null });
+  });
+
+  it("drops the error on the render that pauses, and does not report it once resumed", async () => {
+    const err = new TypeError("Failed to fetch");
+    const { ref, calls } = deferredReference();
+    const { renders, rerender, result } = recordRenders({ r: ref, p: { q: "a" } });
+    await waitFor(() => expect(calls).toHaveLength(1));
+    await act(async () => calls[0].reject(err));
+    expect(result.current.error).toBe(err);
+
+    const pausedAt = renders.length;
+    rerender({ r: null, p: { q: "" } });
+    await act(async () => {});
+    for (const r of renders.slice(pausedAt)) expect(r).toEqual({ paused: true, q: "", ...PAUSED });
+
+    const resumedAt = renders.length;
+    rerender({ r: ref, p: { q: "a" } });
+    await waitFor(() => expect(calls).toHaveLength(2));
+    for (const r of renders.slice(resumedAt)) {
+      expect(r).toEqual({ paused: false, q: "a", data: undefined, loading: true, error: null });
+    }
+    await act(async () => calls[1].resolve(["for a"]));
+    expect(result.current).toMatchObject({ data: ["for a"], loading: false, error: null });
+  });
+
+  it("drops the response of a request in flight when it pauses", async () => {
+    const { ref, calls } = deferredReference();
+    const { renders, rerender, result } = recordRenders({ r: ref, p: { q: "a" } });
+    await waitFor(() => expect(calls).toHaveLength(1));
+
+    const pausedAt = renders.length;
+    rerender({ r: null, p: { q: "" } });
+    await act(async () => calls[0].resolve(["for a"]));
+    await act(async () => {});
+
+    for (const r of renders.slice(pausedAt)) expect(r).toEqual({ paused: true, q: "", ...PAUSED });
+    expect(result.current).toMatchObject(PAUSED);
+  });
+
+  it("drops the failure of a request in flight when it pauses", async () => {
+    const { ref, calls } = deferredReference();
+    const { rerender, result } = recordRenders({ r: ref, p: { q: "a" } });
+    await waitFor(() => expect(calls).toHaveLength(1));
+
+    rerender({ r: null, p: { q: "" } });
+    await act(async () => calls[0].reject(new TypeError("Failed to fetch")));
+    await act(async () => {});
+
+    expect(result.current).toMatchObject(PAUSED);
+  });
+
+  it("joins the request still in flight for the same params when it resumes, as any mount does", async () => {
+    const pending = deferredFetch();
+    const searchUsers = _makeQuery({ path: "/q/searchUsers", kind: "query" });
+    const { rerender, result } = recordRenders({ r: searchUsers, p: { q: "a" } });
+    await waitFor(() => expect(pending.fetchMock).toHaveBeenCalledTimes(1));
+
+    rerender({ r: null, p: { q: "" } });
+    rerender({ r: searchUsers, p: { q: "a" } });
+    await act(async () => {});
+    expect(pending.fetchMock).toHaveBeenCalledTimes(1);
+    expect(result.current).toMatchObject({ data: undefined, loading: true, error: null });
+
+    await act(async () => pending.resolveOk([{ id: 1 }]));
+    await waitFor(() => expect(result.current.data).toEqual([{ id: 1 }]));
+    expect(result.current.loading).toBe(false);
+  });
+
+  it("does nothing on refetch while paused, and resuming sends one request", async () => {
+    const { ref, calls } = deferredReference();
+    const { renders, rerender, result } = recordRenders({ r: ref, p: { q: "a" } });
+    await waitFor(() => expect(calls).toHaveLength(1));
+    await act(async () => calls[0].resolve(["for a"]));
+    const { refetch } = result.current;
+
+    rerender({ r: null, p: { q: "" } });
+    await act(async () => {});
+    const paused = result.current;
+    const pausedAt = renders.length;
+
+    act(() => refetch());
+    act(() => result.current.refetch());
+    await act(async () => {});
+
+    expect(calls).toHaveLength(1);
+    for (const r of renders.slice(pausedAt)) expect(r).toEqual({ paused: true, q: "", ...PAUSED });
+    expect(result.current).toBe(paused);
+    expect(result.current.refetch).toBe(refetch);
+
+    rerender({ r: ref, p: { q: "b" } });
+    await waitFor(() => expect(calls).toHaveLength(2));
+    await act(async () => {});
+    expect(calls).toHaveLength(2);
+    expect(calls[1].params).toEqual({ q: "b" });
+    await act(async () => calls[1].resolve(["for b"]));
+    expect(result.current).toMatchObject({ data: ["for b"], loading: false, error: null });
+  });
+
+  it("sends the request of a query without params on resume, and again after another pause", async () => {
+    const { ref, calls } = deferredReference();
+    const { rerender, result } = renderHook(({ r }) => useQuery(r), { initialProps: { r: ref } });
+    await waitFor(() => expect(calls).toHaveLength(1));
+    await act(async () => calls[0].resolve(["first"]));
+    expect(result.current).toMatchObject({ data: ["first"], loading: false, error: null });
+
+    for (const [index, answer] of [[1, "second"], [2, "third"]]) {
+      rerender({ r: null });
+      await act(async () => {});
+      expect(result.current).toMatchObject(PAUSED);
+      expect(calls).toHaveLength(index);
+
+      rerender({ r: ref });
+      await waitFor(() => expect(calls).toHaveLength(index + 1));
+      expect(result.current).toMatchObject({ data: undefined, loading: true, error: null });
+      await act(async () => calls[index].resolve([answer]));
+      expect(result.current).toMatchObject({ data: [answer], loading: false, error: null });
+    }
+    expect(calls).toHaveLength(3);
+  });
+
+  it("refetches as usual once a reference replaced null", async () => {
+    const { ref, calls } = deferredReference();
+    const { rerender, result } = recordRenders({ r: null, p: { q: "" } });
+    rerender({ r: ref, p: { q: "a" } });
+    await waitFor(() => expect(calls).toHaveLength(1));
+    await act(async () => calls[0].resolve(["for a"]));
+
+    act(() => result.current.refetch());
+    await waitFor(() => expect(calls).toHaveLength(2));
+    expect(calls[1].params).toEqual({ q: "a" });
+    expect(result.current).toMatchObject({ data: ["for a"], loading: true, error: null });
+    await act(async () => calls[1].resolve(["for a, again"]));
+    expect(result.current).toMatchObject({ data: ["for a, again"], loading: false, error: null });
+  });
+
+  it("reports no data and loading on the renders that resume to another term, until it answers", async () => {
+    const { ref, calls } = deferredReference();
+    const { renders, rerender, result } = recordRenders({ r: ref, p: { q: "a" } });
+    await waitFor(() => expect(calls).toHaveLength(1));
+    await act(async () => calls[0].resolve(["for a"]));
+
+    rerender({ r: null, p: { q: "" } });
+    await act(async () => {});
+
+    const resumedAt = renders.length;
+    rerender({ r: ref, p: { q: "b" } });
+    await waitFor(() => expect(calls).toHaveLength(2));
+    expect(calls[1].params).toEqual({ q: "b" });
+    expect(renders.length).toBeGreaterThan(resumedAt);
+    for (const r of renders.slice(resumedAt)) {
+      expect(r).toEqual({ paused: false, q: "b", data: undefined, loading: true, error: null });
+    }
+    await act(async () => calls[1].resolve(["for b"]));
+    expect(result.current).toMatchObject({ data: ["for b"], loading: false, error: null });
+  });
+
+  // A query that Suspense hides behind its fallback is still active: its
+  // passive effects stay connected, only its layout effects and refs are
+  // detached until the reveal. A refetch() it gets then is not a pause.
+  function suspendableList(Inner) {
+    const { ref, calls } = deferredReference();
+    let release;
+    const held = new Promise((resolve) => {
+      release = resolve;
+    });
+    const controls = {};
+    function Probe() {
+      const query = useQuery(ref, { q: "a" });
+      controls.query = query;
+      return Inner ? h(Inner, { refetch: query.refetch }) : null;
+    }
+    function Gate({ waiting }) {
+      if (waiting) use(held);
+      return null;
+    }
+    function App() {
+      const [waiting, setWaiting] = useState(false);
+      controls.setWaiting = setWaiting;
+      return h(Suspense, { fallback: h("p", null, "fallback") }, h(Probe), h(Gate, { waiting }));
+    }
+    const view = render(h(App));
+    return { ref, calls, controls, view, release: () => release() };
+  }
+
+  it("sends the request of a refetch on an active query while Suspense shows the fallback, and reveals its data", async () => {
+    const { calls, controls, view, release } = suspendableList();
+    await waitFor(() => expect(calls).toHaveLength(1));
+    await act(async () => calls[0].resolve(["before the save"]));
+    expect(controls.query).toMatchObject({ data: ["before the save"], loading: false, error: null });
+
+    // An urgent update suspends the boundary that already showed the list.
+    await act(async () => controls.setWaiting(true));
+    expect(view.queryByText("fallback")).not.toBeNull();
+
+    // A save answered meanwhile asks for the list again.
+    await act(async () => controls.query.refetch());
+    await act(async () => release());
+    await waitFor(() => expect(view.queryByText("fallback")).toBeNull());
+    await waitFor(() => expect(calls).toHaveLength(2));
+    expect(calls[1].params).toEqual({ q: "a" });
+    await act(async () => calls[1].resolve(["after the save"]));
+    expect(controls.query).toMatchObject({ data: ["after the save"], loading: false, error: null });
+    expect(calls).toHaveLength(2);
+  });
+
+  it.each([
+    [
+      "layout effect",
+      (armed) =>
+        function Child({ refetch }) {
+          useLayoutEffect(() => {
+            if (armed.current) {
+              armed.current = false;
+              refetch();
+            }
+          });
+          return null;
+        },
+    ],
+    [
+      "callback ref",
+      (armed) =>
+        function Child({ refetch }) {
+          return h("span", {
+            ref: (node) => {
+              if (node && armed.current) {
+                armed.current = false;
+                refetch();
+              }
+            },
+          });
+        },
+    ],
+  ])("sends the request of a refetch from a child's %s while Suspense reveals the query", async (_name, makeChild) => {
+    const armed = { current: false };
+    const { calls, controls, view, release } = suspendableList(makeChild(armed));
+    await waitFor(() => expect(calls).toHaveLength(1));
+    await act(async () => calls[0].resolve(["before"]));
+
+    await act(async () => controls.setWaiting(true));
+    expect(view.queryByText("fallback")).not.toBeNull();
+    armed.current = true;
+
+    await act(async () => release());
+    await waitFor(() => expect(view.queryByText("fallback")).toBeNull());
+    expect(armed.current).toBe(false);
+    await waitFor(() => expect(calls).toHaveLength(2));
+    await act(async () => calls[1].resolve(["after"]));
+    expect(controls.query).toMatchObject({ data: ["after"], loading: false, error: null });
+    expect(calls).toHaveLength(2);
+  });
+
+  it("answers once a render that paused it is discarded, as when a component picks its own selection during render", async () => {
+    const { ref, calls } = deferredReference();
+    const controls = {};
+    function Picker({ ids }) {
+      const [id, setId] = useState(null);
+      if (id === null && ids.length) setId(ids[0]);
+      const query = useQuery(id === null ? null : ref, { id });
+      controls.setId = setId;
+      controls.query = query;
+      return null;
+    }
+    render(h(Picker, { ids: ["a"] }));
+    await waitFor(() => expect(calls).toHaveLength(1));
+    expect(calls[0].params).toEqual({ id: "a" });
+    await act(async () => calls[0].resolve(["for a"]));
+    expect(controls.query).toMatchObject({ data: ["for a"], loading: false, error: null });
+
+    // The render with null picks "a" again before it commits: the hook never
+    // paused, so it keeps the answer it had and asks nothing.
+    await act(async () => controls.setId(null));
+    await act(async () => {});
+    expect(controls.query).toMatchObject({ data: ["for a"], loading: false, error: null });
+    expect(calls).toHaveLength(1);
+
+    await act(async () => controls.query.refetch());
+    await waitFor(() => expect(calls).toHaveLength(2));
+    await act(async () => calls[1].resolve(["for a, again"]));
+    expect(controls.query).toMatchObject({ data: ["for a, again"], loading: false, error: null });
+  });
+
+  it("does not read the params, so params the wire cannot encode do not throw", async () => {
+    globalThis.fetch = vi.fn();
+    // A lone surrogate makes encodeURIComponent throw.
+    const { result, rerender } = renderHook(({ p }) => useQuery(null, p), { initialProps: { p: { q: "\uD800" } } });
+    const untouchable = {
+      get q() {
+        throw new Error("read the params");
+      },
+    };
+    rerender({ p: untouchable });
+    await act(async () => {});
+    expect(result.current).toMatchObject(PAUSED);
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+  });
+
+  it("neither throws nor fetches for params that cannot be shared (an array, an object value)", async () => {
+    globalThis.fetch = vi.fn();
+    const { result, rerender } = renderHook(({ p }) => useQuery(null, p), { initialProps: { p: [1, 2] } });
+    rerender({ p: { q: ["a"] } });
+    rerender({ p: { q: { nested: true } } });
+    await act(async () => {});
+    expect(result.current).toMatchObject(PAUSED);
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+  });
+
+  it("still fails for an undefined reference instead of pausing", () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    globalThis.fetch = vi.fn();
+    expect(() => renderHook(() => useQuery(undefined, { q: "" }))).toThrow(TypeError);
+    expect(globalThis.fetch).not.toHaveBeenCalled();
   });
 });

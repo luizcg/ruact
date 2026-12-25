@@ -100,6 +100,19 @@ export function _makeQuery(descriptor: {
  * is true, `error` null and `data` the last value. A request for the same
  * params still in flight is joined, not sent twice.
  *
+ * Issue #112 — a `null` reference pauses the hook: no request, the params
+ * not read, and from the first render with `null` `data` is `undefined`,
+ * `loading` `false` and `error` `null`. Pausing drops the data and the
+ * outcome, and a response still in flight is dropped; resuming to the same
+ * params while that request is still in flight joins it. A reference after
+ * `null` requests as usual (`loading` true from that render) and never reports an
+ * outcome settled before the pause. A pause inside a hidden `<Activity>` keeps
+ * the data and the outcome until it is shown still paused. `refetch()` while
+ * paused does nothing; one that a transition applies only after a resume sends
+ * a request then.
+ * Write `useQuery(term ? searchUsers : null, { term })` to ask only when there
+ * is something to ask.
+ *
  * Story 9.6 — identical concurrent calls (same reference + same params,
  * order-independent) share ONE in-flight request. Dedup is in-flight only:
  * once a request settles the shared entry is dropped, so a fresh mount
@@ -126,7 +139,7 @@ export function _makeQuery(descriptor: {
  * for a non-defaulted one). This matches the pre-13.4 `params` contract exactly.
  */
 export function useQuery<T = unknown>(
-  reference: (...args: never[]) => Promise<unknown>,
+  reference: ((...args: never[]) => Promise<unknown>) | null,
   params?: Record<string, unknown>,
 ): { data: T | undefined; loading: boolean; error: unknown; refetch: () => void };
 
