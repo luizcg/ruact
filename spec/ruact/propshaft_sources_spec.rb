@@ -39,6 +39,17 @@ RSpec.describe Ruact::PropshaftSources do
     expect(published("app/javascript")).to be_empty
   end
 
+  it "does the same when the app added the load path relative" do
+    write("app/javascript/components/LikeButton.jsx")
+    write("app/javascript/application.js")
+
+    Dir.chdir(root) do
+      load_path = Propshaft::LoadPath.new(["app/javascript"], compilers: nil)
+
+      expect(load_path.assets.map { |asset| asset.logical_path.to_s }).to eq(["application.js"])
+    end
+  end
+
   it "keeps the JavaScript an importmap serves" do
     %w[application.js controllers/hello_controller.js components/plain.js].each do |file|
       write("app/javascript/#{file}")

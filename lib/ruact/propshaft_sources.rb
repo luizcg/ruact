@@ -28,7 +28,8 @@ module Ruact
       javascript = "#{Rails.root.join('app/javascript')}/"
 
       super.reject do |file|
-        path = file.to_s
+        # An app may add the load path relative (`assets.paths << "app/javascript"`).
+        path = File.expand_path(file.to_s)
         path.start_with?(javascript) &&
           (path.start_with?("#{javascript}.ruact/") || EXTENSIONS.include?(File.extname(path).downcase))
       end
