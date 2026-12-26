@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.23] - 2026-12-26
+
 ### Added
 
 - **`rails generate ruact:scaffold` writes a Minitest controller test.** In a Minitest app (`test_unit`, Rails' default, or `minitest` as the configured test framework), `test/controllers/<plural>_controller_test.rb` was the empty class Rails' `resource` generator writes, so `bin/rails test` ran nothing of the resource. The scaffold now writes, in its place, an integration test in the shape of Rails' own scaffold test, on the fixtures `resource` writes in the same run (`posts(:one)`, a `references` id included): the index page answers 200 and renders `PostList`, with the fixture's first `string` (or else `text`) value in it, a `string` named `type` excepted (Rails writes it blank); a create with the fixture's values adds a record and answers `{ "$redirect": "/posts/<id>" }` for that record, found by the ids that were there before, so UUID keys work too; a destroy removes a saved copy of the fixture record, so it passes once another scaffold's fixtures reference this one. Every attribute type the scaffold supports, and a `references` to a model Rails generated with its fixtures or to another ruact scaffold, pass unedited under `bin/rails test` after `bin/rails db:migrate`. With `pluralize_table_names = false` the test uses the singular fixture accessor Rails generates. The test loads no RSpec code and adds no dependency. It replaces the empty test `resource` wrote in the same run without asking; a test that was at that path before the run is never replaced silently: Thor asks, or follows `--force` or `--skip`. An app with RSpec, with no test framework (`test_framework false`), or whose test framework cannot be read, gets the same files as before. An app that replaced fixtures (factory_bot, say) has to supply the record, as with `rails generate scaffold`. ([#117](https://github.com/luizcg/ruact/issues/117))
@@ -593,7 +595,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **E2E test app** — `e2e/` Rails app (no DB, in-memory Post model) with full CRUD system tests validating the complete request cycle.
 
-[Unreleased]: https://github.com/luizcg/ruact/compare/v0.0.22...HEAD
+[Unreleased]: https://github.com/luizcg/ruact/compare/v0.0.23...HEAD
+[0.0.23]: https://github.com/luizcg/ruact/releases/tag/v0.0.23
 [0.0.22]: https://github.com/luizcg/ruact/releases/tag/v0.0.22
 [0.0.21]: https://github.com/luizcg/ruact/releases/tag/v0.0.21
 [0.0.20]: https://github.com/luizcg/ruact/releases/tag/v0.0.20
