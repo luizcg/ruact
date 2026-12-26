@@ -58,7 +58,7 @@ RSpec.describe "README.md", :story_5_14 do
   let(:expected_quick_start) do
     <<~BASH
       # 1. A throwaway app to try it in
-      rails new myapp --skip-javascript && cd myapp
+      rails new myapp && cd myapp
 
       # 2. Add the gem
       bundle add ruact
