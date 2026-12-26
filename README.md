@@ -29,7 +29,7 @@ rails generate ruact:install
 bin/dev
 ```
 
-That is the whole install. The [Getting Started guide](https://ruact.dev/docs/getting-started) picks it up from here — first component, first scaffold, `ruact:doctor`. Already have an app? Start at step 2, then read [Progressive migration](https://ruact.dev/docs/guides/progressive-migration) — ruact renders only the controllers you include it in and leaves the rest of your views alone.
+That is the whole install, and nothing renders through ruact yet: no controller has opted in and no component exists, so `bin/dev` serves your app as Rails always did. Stop it with `Ctrl-C` and continue at [step 4 of Getting Started](https://ruact.dev/docs/getting-started#4-add-a-page), which adds a page and a component and tells you the URL to open; step 6 starts `bin/dev` again. Its [scaffold section](https://ruact.dev/docs/getting-started#next-a-real-resource) then takes the same app to a saved record that is still there after a reload. Already have an app? Start at step 2, then read [Progressive migration](https://ruact.dev/docs/guides/progressive-migration) — ruact renders only the controllers you include it in and leaves the rest of your views alone.
 
 ## How it works
 
