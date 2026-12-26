@@ -17,7 +17,7 @@
 
 ```bash
 # 1. A throwaway app to try it in
-rails new myapp --skip-javascript && cd myapp
+rails new myapp && cd myapp
 
 # 2. Add the gem
 bundle add ruact
@@ -88,7 +88,7 @@ The verb decides — there is no per-action DSL and no second endpoint. The expo
 
 ## What you get
 
-Every item below is shipped in this gem at v0.0.11:
+Every item below is shipped in this gem:
 
 - **ERB as server components** — `include Ruact::Controller`, then use your components by name in the views you already have: capitalized is React, lowercase stays HTML. [Docs](https://ruact.dev/docs/concepts/erb-as-server-components)
 - **`"use client"`** — the one directive that marks a file as client-side. The bundled Vite plugin scans for it and writes the manifest. [Docs](https://ruact.dev/docs/concepts/use-client)

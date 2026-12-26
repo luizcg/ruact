@@ -7,6 +7,8 @@ gemspec
 
 gem "irb"
 gem "rake", "~> 13.0"
+# The asset pipeline ruact filters the client's sources out of (issue #143).
+gem "propshaft", require: false
 
 # Pin Rails version for CI matrix testing (RAILS_VERSION env var sets the version).
 # `~> X.Y.0`, not `~> X.Y`: the latter admits every later X.* minor, and the
