@@ -93,14 +93,14 @@ READ IT instead of simulating the name generation. Regenerate after routes/queri
    generated-accessor call sends (`<form action={createPost}>` too). Any other
    request renders normally (Flight for client-side navigation, HTML otherwise).
    The caller picks the shape, not the controller body.
-4. **`ruact_errors` requires fall-through.** On a function call's failed-save branch,
-   call `ruact_errors(@post)` and let the action END: the implicit render injects
-   `errors: { attribute: [messages] }` into the JSON (an explicit `render` opts out).
+4. **`ruact_errors` requires fall-through.** On a function call's failed save, call
+   `ruact_errors(post)` on a LOCAL `post` and let the action END: the implicit render injects
+   `errors: { attribute: [messages] }` into the JSON (an explicit `render` opts out). An `@post`
+   is returned too, and without `ruact_props` it raises under `strict_serialization` (a 500).
    On a page form, `ruact_errors(@post)` then `render :new, status: :unprocessable_entity`
-   re-renders the page through ruact (view: `errors={ruact_errors}`); `redirect_to`
-   carries them via flash instead. A bare `<form action={fn}>` drops the result and
-   resets the fields even on a failed save: use `useActionState` with each field's
-   `defaultValue` from the submitted `FormData`, or `onSubmit` + `preventDefault()`.
+   (view: `errors={ruact_errors}`); `redirect_to` carries them via flash instead. A resolved
+   `<form action={fn}>` call (`useActionState` too) drops its result and resets the fields:
+   submit in `onSubmit` + `preventDefault()`, and catch a rejected call (403, 413, no answer).
 5. **Accessor names are derived, not declared.** `posts#create` → `createPost`,
    `posts#publish_all` → `publishAllPosts`; query methods camelCase the same
    way (`search_users` → `searchUsers`). Collisions fail loudly at boot;
