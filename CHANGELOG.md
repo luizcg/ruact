@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Forms on ruact pages ask their `data-turbo-confirm` and are sent once.** A ruact page does not load Turbo, and the client router read none of its form attributes: a `button_to "Delete", post, method: :delete, form: { data: { turbo_confirm: "Sure?" } }` deleted the record without asking, and a double click on a `form_with` submit sent two requests and created two records. The router now reads Turbo's attribute names, so existing views need no edit. `data-turbo-confirm` on the form or on the button that submits it (the button's first) asks with the browser's own dialog before anything is sent; cancelled, nothing is sent. The question is also asked for a form the router leaves to the browser (`data-ruact="false"`, another origin, another target), unless a layout of the app's own loads Turbo and Turbo submits that form, which then asks itself; a form the server hands back to a native submit is asked once. While a form's request runs, a second click or Enter sends nothing, the button that submitted it is disabled (its `name`/`value` is still sent) and shows its `data-turbo-submits-with` text, and the form has `aria-busy="true"`; after a save that redirects, until the page it redirects to is on screen. When the request settles, a `422` and a network failure included, the button and the form are as they were. A form handed to a native submit stays busy while the browser loads the answer, and gets its button back when the page returns from the back-forward cache. A form whose own `onSubmit` prevents the default is left to its code, as before. `link_to` with `data-turbo-method` is not covered. ([#146](https://github.com/luizcg/ruact/issues/146))
+
 ## [0.0.23] - 2026-12-26
 
 ### Added

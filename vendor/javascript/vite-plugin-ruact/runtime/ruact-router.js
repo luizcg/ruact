@@ -27,6 +27,10 @@ let _currentAbort   = null;
 let _pageStopped    = false;
 let _renderedPath   = null;
 
+// Issue #146 — the forms with a submission in flight, each with what puts its
+// submitter and its `aria-busy` back as they were.
+const _submissions  = new Map();
+
 /**
  * @param {object}   opts
  * @param {function} opts.onNavigate     - called with the new React element tree
@@ -55,6 +59,7 @@ export function setupRouter({ onNavigate, onError = null, onBoundaryError = null
   document.addEventListener("click",  handleClick);
   document.addEventListener("submit", handleSubmit);
   window.addEventListener("popstate", handlePopstate);
+  window.addEventListener("pageshow", handlePageshow);
 
   // Story 8.2 — publish the revalidate handle the runtime helper reads.
   // `push: false` so a revalidate does NOT add a history entry —
@@ -82,6 +87,8 @@ export function teardownRouter() {
   document.removeEventListener("click",  handleClick);
   document.removeEventListener("submit", handleSubmit);
   window.removeEventListener("popstate", handlePopstate);
+  window.removeEventListener("pageshow", handlePageshow);
+  for (const release of Array.from(_submissions.values())) release();
   _onNavigate     = null;
   _onError        = null;
   _currentAbort   = null;
@@ -238,19 +245,35 @@ function _effectiveSubmission(form, submitter) {
   };
 }
 
+// A submit the app's own handler prevented (a React form that handles its own
+// submit, a function `action`) never reaches past the first line: that code owns
+// the submit, and any question to ask before it.
 function handleSubmit(event) {
   if (event.defaultPrevented) return;
 
   const form = event.target;
+  const submitter = event.submitter ?? null;
   // R5: pass `event.submitter` so the guard inspects the button's
   // `formAction` override when one was clicked. React 19 sets
   // `event.submitter.formAction` to its `javascript:throw` placeholder
   // for function-action buttons; the URL-origin check in
   // `shouldInterceptForm` rejects it cleanly, preventing a double-fire
   // when the form's own `action` is still a parseable same-origin URL.
-  if (!shouldInterceptForm(form, event.submitter)) return;
+  if (!shouldInterceptForm(form, submitter)) {
+    // Issue #146 — the browser submits this one (`data-ruact="false"`, another
+    // origin, another target). Nothing else on a ruact page asks its
+    // `data-turbo-confirm`, unless a layout of the app's own loads Turbo and
+    // Turbo takes the form: Turbo then asks, and asking here too would ask twice.
+    if (!_asksBeforeTheBrowser(form, submitter)) return;
+    if (!_confirmed(form, submitter)) event.preventDefault();
+    return;
+  }
 
   event.preventDefault();
+  // Issue #146 — a second click, or Enter, while this form's request is in
+  // flight: nothing is sent, and nothing is asked again.
+  if (_submissions.has(form)) return;
+  if (!_confirmed(form, submitter)) return;
   // R11: forward the submitter to `_submitForm` so the actual fetch
   // honors the submitter's `formaction` / `formmethod` overrides AND
   // includes the submitter's name/value in the FormData payload — the
@@ -259,7 +282,97 @@ function handleSubmit(event) {
   // the router would still fetch the form's own `action`, and a
   // `<button name="op" value="delete">` clicked submitter would be
   // dropped from the body.
-  _submitForm(form, event.submitter);
+  _submitForm(form, submitter);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #146 — Turbo's form attributes, on a page that does not load Turbo
+// ---------------------------------------------------------------------------
+
+// `data-turbo-confirm`, the submitter's ahead of the form's, as Turbo reads it.
+// An empty value still asks, as in Turbo.
+function _confirmation(form, submitter) {
+  for (const element of [submitter, form]) {
+    if (element?.hasAttribute?.("data-turbo-confirm")) return element.getAttribute("data-turbo-confirm");
+  }
+  return null;
+}
+
+// The browser's own dialog, as Turbo's default is. It is modal: no other submit
+// is handled while it is open.
+function _confirmed(form, submitter) {
+  const message = _confirmation(form, submitter);
+  return message === null || window.confirm(message);
+}
+
+function _asksBeforeTheBrowser(form, submitter) {
+  if (!form || form.tagName !== "FORM") return false;
+  // A <dialog> form sends nothing: it closes the dialog. Turbo does not ask either.
+  if (_effectiveSubmission(form, submitter).method === "dialog") return false;
+  return !_turboTakes(form, submitter);
+}
+
+// Whether Turbo, started on this page, will submit the form itself. The router
+// decides first (Turbo adds its bubbling listener again on every capture, so it
+// runs after this one), so Turbo only ever sees the forms the router leaves.
+function _turboTakes(form, submitter) {
+  const session = globalThis.Turbo?.session;
+  if (!session?.started || typeof session.willSubmitForm !== "function") return false;
+  try {
+    return Boolean(session.willSubmitForm(form, submitter ?? undefined));
+  } catch {
+    return false;
+  }
+}
+
+// While the request runs: the submitter disabled, and relabelled with its
+// `data-turbo-submits-with`; the form `aria-busy`. Returns what puts both back,
+// once. The button's label is put back as the very nodes React rendered, so the
+// component keeps updating it.
+function _markBusy(form, submitter) {
+  const hadBusy = form.hasAttribute("aria-busy");
+  const busyBefore = form.getAttribute("aria-busy");
+  form.setAttribute("aria-busy", "true");
+
+  let wasDisabled = false;
+  let restoreLabel = null;
+  if (submitter) {
+    wasDisabled = submitter.disabled;
+    submitter.disabled = true;
+    const text = submitter.getAttribute?.("data-turbo-submits-with");
+    if (text != null && submitter.tagName === "BUTTON") {
+      const label = Array.from(submitter.childNodes);
+      submitter.innerHTML = text;
+      restoreLabel = () => submitter.replaceChildren(...label);
+    } else if (text != null && submitter.tagName === "INPUT") {
+      const value = submitter.value;
+      submitter.value = text;
+      restoreLabel = () => { submitter.value = value; };
+    }
+  }
+
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    if (_submissions.get(form) === release) _submissions.delete(form);
+    if (hadBusy) form.setAttribute("aria-busy", busyBefore);
+    else form.removeAttribute("aria-busy");
+    if (submitter) {
+      submitter.disabled = wasDisabled;
+      restoreLabel?.();
+    }
+  };
+  _submissions.set(form, release);
+  return release;
+}
+
+// The page left for a native submit (or a full load) kept its forms busy, so a
+// second click did not post again while the browser loaded the answer. Brought
+// back from the back-forward cache, the page gets them back.
+function handlePageshow(event) {
+  if (!event?.persisted) return;
+  for (const release of Array.from(_submissions.values())) release();
 }
 
 // R11 + R15: resolves the EFFECTIVE submission action/method for the
@@ -355,7 +468,9 @@ const _SUBMITTER_OVERRIDES = [
   ["formaction", "action"], ["formmethod", "method"], ["formtarget", "target"], ["formenctype", "enctype"],
 ];
 
-function _nativeSubmit(form, submitter) {
+// `value` is the submitter's own: an `<input>` shows its `data-turbo-submits-with`
+// text by now (Issue #146).
+function _nativeSubmit(form, submitter, value = submitter?.value) {
   _pageStopped = false;
   const restore = [];
   const added = [];
@@ -366,7 +481,7 @@ function _nativeSubmit(form, submitter) {
       restore.push([attribute, form.hasAttribute(attribute) ? form.getAttribute(attribute) : null]);
       form.setAttribute(attribute, submitter.getAttribute(override));
     }
-    if (submitter.name) added.push(_hiddenField(submitter.name, submitter.value));
+    if (submitter.name) added.push(_hiddenField(submitter.name, value));
   }
 
   const csrfParam = document.querySelector('meta[name="csrf-param"]')?.content;
@@ -404,6 +519,12 @@ async function _submitForm(form, submitter = null) {
   // previous implementation always read `form.action` and the form's
   // `method`, ignoring `<button formaction>` / `<button formmethod>`.
   const { action, method: htmlMethod } = _resolveSubmission(form, submitter);
+  // Issue #146 — the body is read before the submitter is disabled and
+  // relabelled: a disabled button's name/value is left out of a form's entries,
+  // and an `<input>`'s relabelled value would be sent in place of its own.
+  const body = _buildFormData(form, submitter);
+  const submitterValue = submitter?.value;
+  const release = _markBusy(form, submitter);
 
   if (htmlMethod === "GET") {
     // Serialize form fields to query string and navigate as GET.
@@ -411,10 +532,14 @@ async function _submitForm(form, submitter = null) {
     // via `new FormData(form, submitter)` so the navigated URL
     // matches what a native browser submit would produce.
     const url = new URL(action, location.href);
-    _buildFormData(form, submitter).forEach((v, k) =>
+    body.forEach((v, k) =>
       url.searchParams.append(k, String(v)),
     );
-    navigate(url.pathname + url.search + url.hash);
+    try {
+      await navigate(url.pathname + url.search + url.hash, { shown: release });
+    } finally {
+      release();
+    }
     return;
   }
 
@@ -429,13 +554,17 @@ async function _submitForm(form, submitter = null) {
   const csrfToken = document.querySelector('meta[name="csrf-token"]')?.content;
   if (csrfToken) headers["X-CSRF-Token"] = csrfToken;
 
+  // Issue #146 — set when the page leaves for the answer (a native submit, a
+  // full load): the form stays busy until the page is gone, or comes back from
+  // the back-forward cache (handlePageshow).
+  let leaving = false;
   try {
     const response = await fetch(action, {
       method:  "POST",
       // R11: include the submitter's name/value in the payload (browser
       // default for native submits). Single-arg fallback if the
       // environment doesn't accept the submitter parameter.
-      body:    _buildFormData(form, submitter),
+      body,
       headers,
       signal:  controller.signal,
     });
@@ -447,17 +576,19 @@ async function _submitForm(form, submitter = null) {
       // the form's action already ran (a real 3xx, e.g. to another scheme), and
       // resubmitting would run it twice. Load where it redirected to instead.
       if (response.redirected) _fullLoad(response, action);
-      else _nativeSubmit(form, submitter);
+      else _nativeSubmit(form, submitter, submitterValue);
+      leaving = true;
       return;
     }
     await _processFlightResponse(response, {
-      push: true, targetUrl: action, method: htmlMethod, signal: controller.signal,
+      push: true, targetUrl: action, method: htmlMethod, signal: controller.signal, shown: release,
     });
   } catch (err) {
     if (err.name === "AbortError") return;
     console.error("[ruact-router] Form submission error:", err);
     _onError?.(err);
   } finally {
+    if (!leaving) release();
     _recoverStoppedPage(controller);
   }
 }
@@ -520,7 +651,9 @@ function _recoverStoppedPage(controller) {
  * REJECTS on a failed Flight fetch — without this, callers cannot
  * branch on success vs. failure of a programmatic refetch.
  */
-async function navigate(url, { push = true, scroll = true, throwOnError = false, replace = false, leave = true } = {}) {
+async function navigate(url, {
+  push = true, scroll = true, throwOnError = false, replace = false, leave = true, shown = null,
+} = {}) {
   // Abort any in-flight fetch so we don't apply a stale response
   _currentAbort?.abort();
   if (leave) _leaveOpenDocument();
@@ -547,6 +680,7 @@ async function navigate(url, { push = true, scroll = true, throwOnError = false,
       throwOnError,
       replace,
       signal: controller.signal,
+      shown,
     });
   } catch (err) {
     if (err.name === "AbortError") {
@@ -569,8 +703,11 @@ async function navigate(url, { push = true, scroll = true, throwOnError = false,
 // Shared Flight response processor (used by navigate + _submitForm)
 // ---------------------------------------------------------------------------
 
+// `shown` (Issue #146) is called once the page is on screen: a form's busy
+// state ends there, not when the page's last streamed row is in.
 async function _processFlightResponse(response, {
   push, targetUrl, scroll = true, throwOnError = false, replace = false, method = "GET", signal = null,
+  shown = null,
 }) {
   // Story 17.0f — a response that is not Flight escaped the server's boundary
   // classifier. Feeding it to the line parser was the old dead click: every HTML
@@ -647,7 +784,10 @@ async function _processFlightResponse(response, {
       const rurl = new URL(root.redirectUrl, location.href);
       if (rurl.origin !== location.origin) return;
     } catch { return; }
-    navigate(root.redirectUrl, { push: root.redirectType !== "replace" });
+    const redirected = navigate(root.redirectUrl, { push: root.redirectType !== "replace", shown });
+    // Issue #146 — a form stays busy until the page it was redirected to is on
+    // screen: a click in between would run its action a second time.
+    if (method !== "GET") await redirected;
     return;
   }
 
@@ -655,6 +795,7 @@ async function _processFlightResponse(response, {
   _pageStopped = false;
   _renderedPath = location.pathname + location.search;
   _onNavigate(root);
+  shown?.();
   if (scroll) window.scrollTo(0, 0);
 
   try {

@@ -672,9 +672,10 @@ describe("leaving a document that is still loading", () => {
       }))
       .mockResolvedValueOnce(html500)
       .mockResolvedValue(respond({ body: '0:"again"\n' }));
-    const form = new dom.FakeForm({ action: "/people", method: "post" });
-    submit(dom.listeners, form);
-    submit(dom.listeners, form);
+    // Two forms: a second submit of the SAME form while it is in flight sends
+    // nothing (Issue #146).
+    submit(dom.listeners, new dom.FakeForm({ action: "/people", method: "post" }));
+    submit(dom.listeners, new dom.FakeForm({ action: "/people", method: "post" }));
     await settle();
     await settle();
     expect(window.stop).toHaveBeenCalledTimes(1);
@@ -751,5 +752,461 @@ describe("leaving a document that is still loading", () => {
     await settle();
     expect(told).toEqual([[LEAVE_EVENT, 0]]);
     expect(window.stop).toHaveBeenCalledTimes(1);
+  });
+});
+
+// Issue #146 — a ruact page does not load Turbo, so the router reads Turbo's own
+// form attributes: `data-turbo-confirm` asks before anything is sent, and a form
+// is sent once at a time, its submitter disabled (and relabelled with
+// `data-turbo-submits-with`) and the form `aria-busy` while the request runs.
+describe("ruact-router — confirmation and one submission at a time (Issue #146)", () => {
+  let dom;
+  let onNavigate;
+  let onError;
+  let built;
+
+  // A submit button the way the router sees one: attributes, a label made of
+  // child nodes (a React-rendered button's text nodes), `disabled`.
+  class FakeButton {
+    constructor(attrs = {}, { tag = "BUTTON", label = "Create", name = "", value = "" } = {}) {
+      this.tagName = tag;
+      this.attrs = { ...attrs };
+      this.name = name;
+      this.value = tag === "INPUT" ? label : value;
+      this.disabled = false;
+      this.childNodes = tag === "BUTTON" ? [{ nodeValue: label }] : [];
+    }
+    getAttribute(n) { return n in this.attrs ? this.attrs[n] : null; }
+    hasAttribute(n) { return n in this.attrs; }
+    set innerHTML(html) { this.childNodes = [{ nodeValue: html }]; }
+    replaceChildren(...nodes) { this.childNodes = nodes; }
+    get label() { return this.tagName === "INPUT" ? this.value : this.childNodes.map((n) => n.nodeValue).join(""); }
+  }
+
+  function deferred() {
+    let resolve;
+    let reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+  }
+
+  const page = '0:["$","p",null,{"children":"ok"}]\n';
+
+  beforeEach(() => {
+    dom = installDom("/posts/new");
+    onNavigate = vi.fn();
+    onError = vi.fn();
+    globalThis.fetch = vi.fn();
+    globalThis.window.confirm = vi.fn(() => true);
+    // What the request body saw: built before the submitter is disabled or
+    // relabelled, or the browser would leave its name/value out.
+    built = [];
+    globalThis.FormData = class {
+      constructor(_form, submitter) {
+        built.push(submitter ? { disabled: submitter.disabled, value: submitter.value } : null);
+      }
+      forEach() {}
+    };
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    setupRouter({ onNavigate, moduleRegistry: {}, onError });
+  });
+
+  afterEach(() => {
+    teardownRouter();
+    delete globalThis.Turbo;
+    vi.restoreAllMocks();
+  });
+
+  describe("data-turbo-confirm", () => {
+    it("asks the form's confirmation before the request, and sends it once accepted", async () => {
+      const form = new dom.FakeForm({ action: "/posts/1", method: "post", "data-turbo-confirm": "Sure?" });
+      let askedBeforeFetch = null;
+      fetch.mockImplementation(async () => {
+        askedBeforeFetch = window.confirm.mock.calls.length === 1;
+        return respond({ body: page });
+      });
+
+      submit(dom.listeners, form);
+      await settle();
+
+      expect(window.confirm).toHaveBeenCalledTimes(1);
+      expect(window.confirm).toHaveBeenCalledWith("Sure?");
+      expect(askedBeforeFetch).toBe(true);
+      expect(fetch).toHaveBeenCalledTimes(1);
+    });
+
+    // Turbo's order: the submitter's attribute first, then the form's.
+    it("asks the submitter's confirmation, ahead of the form's", async () => {
+      const form = new dom.FakeForm({ action: "/posts/1", method: "post", "data-turbo-confirm": "Form?" });
+      const button = new FakeButton({ "data-turbo-confirm": "Button?" });
+      fetch.mockResolvedValue(respond({ body: page }));
+
+      submit(dom.listeners, form, button);
+      await settle();
+
+      expect(window.confirm).toHaveBeenCalledTimes(1);
+      expect(window.confirm).toHaveBeenCalledWith("Button?");
+    });
+
+    it("sends nothing when the confirmation is cancelled, and leaves the form usable", async () => {
+      const form = new dom.FakeForm({ action: "/posts/1", method: "post", "data-turbo-confirm": "Sure?" });
+      const button = new FakeButton();
+      const nativeSubmit = vi.spyOn(HTMLFormElement.prototype, "submit");
+      window.confirm.mockReturnValue(false);
+
+      const event = submit(dom.listeners, form, button);
+      await settle();
+
+      expect(event.defaultPrevented).toBe(true);
+      expect(fetch).not.toHaveBeenCalled();
+      expect(nativeSubmit).not.toHaveBeenCalled();
+      expect(button.disabled).toBe(false);
+      expect(form.hasAttribute("aria-busy")).toBe(false);
+
+      window.confirm.mockReturnValue(true);
+      fetch.mockResolvedValue(respond({ body: page }));
+      submit(dom.listeners, form, button);
+      await settle();
+      expect(fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it("asks nothing of a form without the attribute", async () => {
+      fetch.mockResolvedValue(respond({ body: page }));
+      submit(dom.listeners, new dom.FakeForm({ action: "/posts", method: "post" }), new FakeButton());
+      await settle();
+      expect(window.confirm).not.toHaveBeenCalled();
+      expect(fetch).toHaveBeenCalledTimes(1);
+    });
+
+    // The forms the router leaves to the browser: nothing else on a ruact page
+    // would ask.
+    it.each([
+      ["data-ruact=\"false\"", { action: "/posts/1", method: "post", "data-ruact": "false" }],
+      ["another origin", { action: "https://elsewhere.example/posts/1", method: "post" }],
+      ["target=\"_blank\"", { action: "/posts/1", method: "post", target: "_blank" }],
+    ])("asks before the browser submits a form with %s, and stops it when cancelled", async (_label, attrs) => {
+      const form = new dom.FakeForm({ ...attrs, "data-turbo-confirm": "Sure?" });
+
+      const accepted = submit(dom.listeners, form);
+      expect(window.confirm).toHaveBeenCalledWith("Sure?");
+      expect(accepted.defaultPrevented).toBe(false);
+
+      window.confirm.mockReturnValue(false);
+      const cancelled = submit(dom.listeners, form);
+      expect(cancelled.defaultPrevented).toBe(true);
+      expect(fetch).not.toHaveBeenCalled();
+    });
+
+    // A <dialog> form sends nothing: it closes the dialog. Turbo does not ask either.
+    it("does not ask on a method=\"dialog\" form", () => {
+      const form = new dom.FakeForm({ method: "dialog", "data-turbo-confirm": "Sure?" });
+      const event = submit(dom.listeners, form);
+      expect(window.confirm).not.toHaveBeenCalled();
+      expect(event.defaultPrevented).toBe(false);
+    });
+
+    // The server's navigation boundary: the router asked, then the browser
+    // submits through form.submit(), which fires no submit event — no second dialog.
+    it("asks once when the server hands the form back to a native submit", async () => {
+      const form = new dom.FakeForm({ action: "/posts/1", method: "post", "data-turbo-confirm": "Sure?" });
+      const nativeSubmit = vi.spyOn(HTMLFormElement.prototype, "submit");
+      fetch.mockResolvedValue(respond({ contentType: "text/plain", boundary: "native" }));
+
+      submit(dom.listeners, form);
+      await settle();
+
+      expect(nativeSubmit).toHaveBeenCalledTimes(1);
+      expect(window.confirm).toHaveBeenCalledTimes(1);
+    });
+
+    // A React form handling its own submit called preventDefault() before the
+    // router saw the event: the form's own code owns the submit and any question.
+    it("leaves a submit the app prevented alone", () => {
+      const form = new dom.FakeForm({ action: "/posts", method: "post", "data-turbo-confirm": "Sure?" });
+      const event = { defaultPrevented: true, target: form, submitter: null, preventDefault() {} };
+      dom.listeners.document.submit.forEach((fn) => fn(event));
+      expect(window.confirm).not.toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
+    });
+
+    // A layout of the app's own may load Turbo on a ruact page. A form the
+    // router leaves to the browser and Turbo takes is Turbo's to confirm.
+    it("leaves the question to Turbo when Turbo is on the page and takes the form", () => {
+      globalThis.Turbo = { session: { started: true, willSubmitForm: vi.fn(() => true) } };
+      const form = new dom.FakeForm({ action: "/posts/1", method: "post", "data-ruact": "false", "data-turbo-confirm": "Sure?" });
+
+      const event = submit(dom.listeners, form);
+
+      expect(globalThis.Turbo.session.willSubmitForm).toHaveBeenCalledWith(form, undefined);
+      expect(window.confirm).not.toHaveBeenCalled();
+      expect(event.defaultPrevented).toBe(false);
+    });
+
+    it("still asks when Turbo is on the page but does not take the form", () => {
+      globalThis.Turbo = { session: { started: true, willSubmitForm: () => false } };
+      const form = new dom.FakeForm({ action: "/posts/1", method: "post", "data-ruact": "false", "data-turbo-confirm": "Sure?" });
+      submit(dom.listeners, form);
+      expect(window.confirm).toHaveBeenCalledTimes(1);
+    });
+
+    // The router decides before Turbo's listener (Turbo re-adds it at every
+    // capture): a form the router sends is never Turbo's, so Turbo is not asked.
+    it("asks itself for a form it sends, even with Turbo on the page", async () => {
+      globalThis.Turbo = { session: { started: true, willSubmitForm: vi.fn(() => true) } };
+      fetch.mockResolvedValue(respond({ body: page }));
+      submit(dom.listeners, new dom.FakeForm({ action: "/posts/1", method: "post", "data-turbo-confirm": "Sure?" }));
+      await settle();
+      expect(window.confirm).toHaveBeenCalledTimes(1);
+      expect(globalThis.Turbo.session.willSubmitForm).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("one submission at a time", () => {
+    it("sends a form once while its request is in flight, and does not ask again", async () => {
+      const form = new dom.FakeForm({ action: "/posts", method: "post", "data-turbo-confirm": "Sure?" });
+      const button = new FakeButton();
+      const answer = deferred();
+      fetch.mockReturnValue(answer.promise);
+
+      submit(dom.listeners, form, button);
+      const second = submit(dom.listeners, form, button);
+      // Enter in a field: no submitter.
+      const third = submit(dom.listeners, form, null);
+      await settle();
+
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(window.confirm).toHaveBeenCalledTimes(1);
+      // Prevented, or the browser would submit it natively instead.
+      expect(second.defaultPrevented).toBe(true);
+      expect(third.defaultPrevented).toBe(true);
+
+      answer.resolve(respond({ body: page }));
+      await settle();
+      submit(dom.listeners, form, button);
+      await settle();
+      expect(fetch).toHaveBeenCalledTimes(2);
+    });
+
+    it("guards a form submitted with Enter and no submit button", async () => {
+      const form = new dom.FakeForm({ action: "/posts", method: "post" });
+      const answer = deferred();
+      fetch.mockReturnValue(answer.promise);
+
+      submit(dom.listeners, form, null);
+      expect(form.getAttribute("aria-busy")).toBe("true");
+      submit(dom.listeners, form, null);
+      await settle();
+      expect(fetch).toHaveBeenCalledTimes(1);
+
+      answer.resolve(respond({ body: page }));
+      await settle();
+      expect(form.hasAttribute("aria-busy")).toBe(false);
+    });
+
+    it("keeps another form free to submit", async () => {
+      fetch.mockReturnValue(new Promise(() => {}));
+      submit(dom.listeners, new dom.FakeForm({ action: "/posts", method: "post" }));
+      submit(dom.listeners, new dom.FakeForm({ action: "/comments", method: "post" }));
+      await settle();
+      expect(fetch).toHaveBeenCalledTimes(2);
+    });
+
+    it("disables the submitter and marks the form aria-busy while the request runs", async () => {
+      const form = new dom.FakeForm({ action: "/posts", method: "post" });
+      const button = new FakeButton({}, { name: "commit", value: "Create" });
+      const answer = deferred();
+      fetch.mockReturnValue(answer.promise);
+
+      submit(dom.listeners, form, button);
+      await flush();
+
+      expect(button.disabled).toBe(true);
+      expect(form.getAttribute("aria-busy")).toBe("true");
+      // The body was built while the button was still enabled: the browser drops
+      // a disabled submitter's name/value from the entry list.
+      expect(built).toEqual([{ disabled: false, value: "Create" }]);
+
+      answer.resolve(respond({ body: page }));
+      await settle();
+      expect(button.disabled).toBe(false);
+      expect(form.hasAttribute("aria-busy")).toBe(false);
+    });
+
+    it("guards a GET form too", async () => {
+      const form = new dom.FakeForm({ action: "/posts", method: "get" });
+      const button = new FakeButton();
+      const answer = deferred();
+      fetch.mockReturnValue(answer.promise);
+
+      submit(dom.listeners, form, button);
+      submit(dom.listeners, form, button);
+      await settle();
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(button.disabled).toBe(true);
+
+      answer.resolve(respond({ body: page }));
+      await settle();
+      expect(button.disabled).toBe(false);
+    });
+
+    // `redirect_to` after a save: the form stays busy until the page it
+    // redirects to is on screen, or a click in between would create a second record.
+    it("stays busy through the redirect the action answered with", async () => {
+      const form = new dom.FakeForm({ action: "/posts", method: "post" });
+      const button = new FakeButton();
+      const destination = deferred();
+      fetch
+        .mockResolvedValueOnce(respond({ body: '0:{"redirectUrl":"/posts/9","redirectType":"push"}\n' }))
+        .mockReturnValueOnce(destination.promise);
+
+      submit(dom.listeners, form, button);
+      await settle();
+      expect(fetch.mock.calls.map((c) => c[0])).toEqual(["/posts", "/posts/9"]);
+      submit(dom.listeners, form, button);
+      await settle();
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(button.disabled).toBe(true);
+
+      destination.resolve(respond({ body: page, url: `${ORIGIN}/posts/9` }));
+      await settle();
+      expect(onNavigate).toHaveBeenCalledTimes(1);
+      expect(button.disabled).toBe(false);
+    });
+  });
+
+  describe("data-turbo-submits-with", () => {
+    it("shows the button's text while the request runs and puts its own label back", async () => {
+      const form = new dom.FakeForm({ action: "/posts", method: "post" });
+      const button = new FakeButton({ "data-turbo-submits-with": "Saving..." }, { label: "Create" });
+      const original = button.childNodes[0];
+      const answer = deferred();
+      fetch.mockReturnValue(answer.promise);
+
+      submit(dom.listeners, form, button);
+      await flush();
+      expect(button.label).toBe("Saving...");
+
+      answer.resolve(respond({ body: page }));
+      await settle();
+      expect(button.label).toBe("Create");
+      // The very nodes React rendered, not a copy of their text.
+      expect(button.childNodes[0]).toBe(original);
+    });
+
+    it("relabels an <input type=submit> through its value, after the body took the real one", async () => {
+      const form = new dom.FakeForm({ action: "/posts", method: "post" });
+      const input = new FakeButton({ "data-turbo-submits-with": "Saving..." }, { tag: "INPUT", label: "Create", name: "commit" });
+      const answer = deferred();
+      fetch.mockReturnValue(answer.promise);
+
+      submit(dom.listeners, form, input);
+      await flush();
+      expect(input.value).toBe("Saving...");
+      expect(built).toEqual([{ disabled: false, value: "Create" }]);
+
+      answer.resolve(respond({ body: page }));
+      await settle();
+      expect(input.value).toBe("Create");
+    });
+  });
+
+  describe("the form is usable again once the request settles", () => {
+    const tree422 = '0:["$","p",null,{"children":"Title can\'t be blank"}]\n';
+    it.each([
+      ["a page", () => respond({ body: page })],
+      ["a Flight 422", () => respond({ status: 422, body: tree422 })],
+      ["a 500", () => respond({ status: 500, body: page })],
+      ["an HTML answer to the form", () => respond({ status: 422, contentType: "text/html", body: "<p>x</p>" })],
+      ["a network failure", () => Promise.reject(new TypeError("Failed to fetch"))],
+    ])("after %s", async (_label, answer) => {
+      const form = new dom.FakeForm({ action: "/posts", method: "post" });
+      const button = new FakeButton({ "data-turbo-submits-with": "Saving..." });
+      fetch.mockImplementationOnce(answer);
+
+      submit(dom.listeners, form, button);
+      await settle();
+
+      expect(button.disabled).toBe(false);
+      expect(button.label).toBe("Create");
+      expect(form.hasAttribute("aria-busy")).toBe(false);
+
+      fetch.mockResolvedValue(respond({ body: page }));
+      submit(dom.listeners, form, button);
+      await settle();
+      expect(fetch).toHaveBeenCalledTimes(2);
+    });
+
+    it("after a newer navigation took over", async () => {
+      const form = new dom.FakeForm({ action: "/posts", method: "post" });
+      const button = new FakeButton();
+      fetch
+        .mockImplementationOnce((_url, { signal }) => new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+        }))
+        .mockResolvedValue(respond({ body: page }));
+
+      submit(dom.listeners, form, button);
+      click(dom.listeners, "/posts");
+      await settle();
+      expect(button.disabled).toBe(false);
+    });
+
+    // The page leaves for a native submit: the button stays disabled, so a
+    // second click does not post again while the browser loads the answer. A
+    // page brought back from the back-forward cache gets the button back.
+    it("keeps a native hand-off busy until the page comes back from the back-forward cache", async () => {
+      const form = new dom.FakeForm({ action: "/posts", method: "post" });
+      const button = new FakeButton({ "data-turbo-submits-with": "Saving..." });
+      vi.spyOn(HTMLFormElement.prototype, "submit").mockImplementation(() => {});
+      fetch.mockResolvedValue(respond({ contentType: "text/plain", boundary: "native" }));
+
+      submit(dom.listeners, form, button);
+      await settle();
+      expect(button.disabled).toBe(true);
+      submit(dom.listeners, form, button);
+      await settle();
+      expect(fetch).toHaveBeenCalledTimes(1);
+
+      dom.listeners.window.pageshow.forEach((fn) => fn({ persisted: false }));
+      expect(button.disabled).toBe(true);
+      dom.listeners.window.pageshow.forEach((fn) => fn({ persisted: true }));
+      expect(button.disabled).toBe(false);
+      expect(button.label).toBe("Create");
+      expect(form.hasAttribute("aria-busy")).toBe(false);
+    });
+
+    // The submitter's name/value still reaches the native submit, although the
+    // button is disabled by then.
+    it("still sends the disabled submitter's name/value on a native hand-off", async () => {
+      const form = new dom.FakeForm({ action: "/posts", method: "post" });
+      const button = new FakeButton({}, { name: "op", value: "archive" });
+      let fields;
+      vi.spyOn(HTMLFormElement.prototype, "submit").mockImplementation(function () {
+        fields = this.children.map((c) => [c.name, c.value]);
+      });
+      fetch.mockResolvedValue(respond({ contentType: "text/plain", boundary: "native" }));
+
+      submit(dom.listeners, form, button);
+      await settle();
+      expect(button.disabled).toBe(true);
+      expect(fields).toEqual([["op", "archive"]]);
+    });
+
+    // An <input type=submit> relabelled with data-turbo-submits-with: its own
+    // value is sent, not the "Saving..." it shows.
+    it("sends a relabelled input's own value on a native hand-off", async () => {
+      const form = new dom.FakeForm({ action: "/posts", method: "post" });
+      const input = new FakeButton({ "data-turbo-submits-with": "Saving..." }, { tag: "INPUT", label: "Create", name: "commit" });
+      let fields;
+      vi.spyOn(HTMLFormElement.prototype, "submit").mockImplementation(function () {
+        fields = this.children.map((c) => [c.name, c.value]);
+      });
+      fetch.mockResolvedValue(respond({ contentType: "text/plain", boundary: "native" }));
+
+      submit(dom.listeners, form, input);
+      await settle();
+      expect(input.value).toBe("Saving...");
+      expect(fields).toEqual([["commit", "Create"]]);
+    });
   });
 });
