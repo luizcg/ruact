@@ -1320,3 +1320,111 @@ describe("Issue #148 — the clicked button goes with the fields", () => {
     }
   });
 });
+
+describe("Issue #148 — answers that are not the value the action resolves", () => {
+  beforeEach(() => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+
+  const makeCreatePost = () => _makeServerFunction({ method: "POST", path: "/posts", segments: [] });
+
+  it("takes a 204 whose refresh then fails as a success", async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue(emptyResponse());
+    globalThis.__ruact_revalidate = vi.fn().mockRejectedValue(new Error("refresh failed"));
+    const onSuccess = vi.fn();
+    const { form, get, queryByRole } = renderForm({
+      action: withRefresh(makeCreatePost()),
+      onSuccess,
+      resetOnSuccess: true,
+    });
+    fill(get);
+
+    await submit(form, get("save"));
+    await settle();
+    await settle();
+
+    expect(onSuccess).toHaveBeenCalledWith(null);
+    expect(queryByRole("alert")).toBeNull();
+    expect(get("title").value).toBe("");
+  });
+
+  // A wrapper with a block body and no `return` resolves undefined: what the
+  // save answered is read from its own call.
+  it("shows the messages of a save whose wrapper returns nothing", async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue(jsonResponse({ errors: { title: ["Title is too short"] } }));
+    const createPost = makeCreatePost();
+    const onSuccess = vi.fn();
+    const { form, get } = renderForm({
+      action: async (data) => {
+        await createPost(data);
+      },
+      onSuccess,
+      resetOnSuccess: true,
+    });
+    fill(get);
+
+    await submit(form, get("save"));
+    await settle();
+
+    expect(get("title-errors").textContent).toBe("Title is too short");
+    expect(onSuccess).not.toHaveBeenCalled();
+    expectFilled(get);
+  });
+
+  it("is unconfirmed when the wrapper returns nothing and the answer was not JSON", async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue(textResponse("<html>captive portal</html>"));
+    const createPost = makeCreatePost();
+    const onSuccess = vi.fn();
+    const { form, get, getByRole } = renderForm({
+      action: async (data) => {
+        await createPost(data);
+      },
+      onSuccess,
+    });
+
+    await submit(form, get("save"));
+    await settle();
+
+    expect(onSuccess).not.toHaveBeenCalled();
+    expect(get("failure").textContent).toBe("null|true");
+    expect(getByRole("alert").textContent).toMatch(/did not confirm the save/);
+  });
+
+  it("drops the earlier messages when a later save succeeds and only its refresh fails", async () => {
+    globalThis.fetch = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({ errors: { title: ["Title is too short"] } }))
+      .mockResolvedValueOnce(jsonResponse({ id: 1 }));
+    globalThis.__ruact_revalidate = vi
+      .fn()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("refresh failed"));
+    const onSuccess = vi.fn();
+    const { form, get } = renderForm({ action: withRefresh(makeCreatePost()), onSuccess });
+
+    await submit(form, get("save"));
+    await settle();
+    await settle();
+    expect(get("title-errors").textContent).toBe("Title is too short");
+
+    await submit(form, get("save"));
+    await settle();
+    await settle();
+
+    expect(onSuccess).toHaveBeenCalledWith({ id: 1 });
+    expect(get("title-errors").textContent).toBe("");
+  });
+
+  it("sends the fields of a submit that has no submitter", async () => {
+    const action = vi.fn().mockResolvedValue({});
+    const { form, get } = renderForm({ action });
+    fill(get);
+
+    await submit(form);
+    await settle();
+
+    expect(action).toHaveBeenCalledTimes(1);
+    expect(action.mock.calls[0][0].get("post[title]")).toBe("Hi");
+    expect(action.mock.calls[0][0].has("commit")).toBe(false);
+  });
+});
