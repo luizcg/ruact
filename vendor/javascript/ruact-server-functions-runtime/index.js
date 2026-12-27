@@ -14,7 +14,8 @@
 // enforces). Reads are CSRF-free (GET semantics).
 //
 // The export surface (`_makeServerFunction`, `_makeQuery`, `useQuery`,
-// `revalidate`, `withRefresh`, `configureRuactRuntime`, `RuactActionError`) and
+// `revalidate`, `withRefresh`, `configureRuactRuntime`, `RuactActionError`,
+// `Form`) and
 // the `"ruact/server-functions-runtime"` import path are part of the locked API —
 // do NOT change without coordinated codegen + Vite-plugin updates. (Story 15.6
 // added `withRefresh` — a runtime-only wrapper; it is NOT re-exported through the
@@ -24,7 +25,9 @@
 // React is declared as a `peerDependency` (every host already has it; the
 // runtime never bundles its own copy). The mutation path
 // (`_makeServerFunction`) stays React-free.
-import { useCallback, useEffect, useMemo, useState } from "react";
+// Issue #148 — so does the `<Form>` component (built with `createElement`: this
+// file is plain JavaScript, served as is).
+import { createElement, Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 const RUNTIME_VERSION = 1;
 
@@ -149,10 +152,20 @@ export function _makeServerFunction(descriptor) {
       );
     }
     const args = pickWirePayload(callArgs);
+    // Issue #148 — the call that sends a <Form>'s own FormData is its save:
+    // it writes there what only it knows (see `formSaves`).
+    const formSave = typeof FormData !== "undefined" && args instanceof FormData ? formSaves.get(args) : undefined;
+    if (formSave) formSave.calls += 1;
     const url = interpolatePath(path, segments, args);
     // AC4 — a failed mutation throws HERE, before any refresh is sequenced.
-    const parsed = await ruactInvoke({ method, url, args, label: path });
-    const { value, redirected } = followRedirect(parsed);
+    const { value: parsed, json } = await ruactInvoke({ method, url, args, label: path });
+    const { value, redirected, fullLoad } = followRedirect(parsed);
+    if (formSave) {
+      formSave.answered = true;
+      formSave.value = value;
+      formSave.json = json;
+      formSave.fullLoad = fullLoad;
+    }
     // AC2 — redirect wins: the destination already re-renders; skip the refresh.
     if (redirected) return value;
     const refresh =
@@ -162,7 +175,12 @@ export function _makeServerFunction(descriptor) {
       // router is installed, `revalidate()`'s descriptive error surfaces here
       // (D3: a mutation that succeeded but whose refresh rejects rejects the
       // promise — consistent with `revalidate()`'s loud-by-default stance).
-      await revalidate();
+      try {
+        await revalidate();
+      } catch (error) {
+        if (formSave) formSave.refreshError = error;
+        throw error;
+      }
     }
     return value;
   };
@@ -545,6 +563,368 @@ export async function revalidate(path) {
   return handle(target);
 }
 
+// ---------------------------------------------------------------------------
+// Issue #148 — <Form>: a form that saves through a server function
+// ---------------------------------------------------------------------------
+
+// How long a form whose save redirected stays busy when the page is still
+// there: the browser normally replaces the page well before. Same delay as the
+// router's for a form it hands to the browser.
+const FORM_LEFT_MS = 10_000;
+
+// Issue #148 — the record of a <Form>'s save, keyed by the FormData the form
+// built for that submit. The server function that is given that FormData
+// (`_makeServerFunction`'s invoker), however the action reaches it (an async
+// wrapper, other server functions called first), is the save: it writes there
+// what only it knows: whether the answer was JSON, whether it redirected with
+// a full load, the answer itself before any refresh, and the refresh's error.
+// So the form reads its own call, never another one in flight, and what the
+// function resolves for any caller does not change. An action that converts
+// the FormData into something else leaves the record unseen, and one that
+// sends it twice leaves it ambiguous: the form then judges by the value, as
+// it can (`ownSave`).
+const formSaves = new WeakMap();
+
+// The record of the save, when exactly one call sent the form's data and its
+// answer came back; null otherwise.
+function ownSave(record) {
+  return record.calls === 1 && record.answered ? record : null;
+}
+
+// A 2xx whose body is not JSON (a proxy's page, a captive portal) resolves as
+// its text: the server did not confirm the save.
+function unconfirmed(save) {
+  return !save.json && typeof save.value === "string";
+}
+
+// No messages. A map without a prototype, so `errors.constructor` reads
+// nothing, as any attribute without messages does.
+const NO_ERRORS = Object.freeze(Object.create(null));
+
+/**
+ * Issue #148 — a form that saves through a server function.
+ *
+ *   <Form action={createPost}>
+ *     {({ errors, processing }) => (
+ *       <>
+ *         <input name="post[title]" />
+ *         {errors.title}
+ *         <button disabled={processing}>Save</button>
+ *       </>
+ *     )}
+ *   </Form>
+ *
+ * On submit it calls `action` with the form's `FormData` (the clicked button's
+ * name and value included; an unchecked checkbox sends nothing) inside
+ * `onSubmit`, with the browser's submit prevented: no form action runs, so
+ * React resets no field, and the ruact router leaves the form alone. The
+ * answer:
+ *
+ *   - `{ errors: { title: [...] } }` (a fall-through after `ruact_errors`), or
+ *     a 422 whose JSON carries an `errors` map: the messages, by attribute, go
+ *     to the children as `errors`; the fields keep what was typed.
+ *   - Any other answer is a success: `onSuccess(result)` runs (awaited when it
+ *     returns a promise), then, with `resetOnSuccess`, the fields are rendered
+ *     anew from their initial values. A `$redirect` is followed by the runtime;
+ *     when it loads another page, the form stays busy until the page is gone.
+ *   - A rejected call (an error status, no answer) or a 2xx answer that is not
+ *     JSON is a failure: the input stays, `failure` says whether the record may
+ *     already be saved (no status, a 408 or a 5xx) or the request was refused,
+ *     and the form shows that message itself unless `showFailure={false}`.
+ *   - When only the refresh after the answer (`withRefresh`, `autoRevalidate`)
+ *     fails, the answer stands: its messages show, or the save succeeded and
+ *     the success path runs; the refresh error is logged.
+ *
+ * The save is the call that sends this submit's FormData, even inside an
+ * async wrapper or after other server functions: what it answered is read
+ * from that call. An action that converts the FormData, or sends it twice, is
+ * judged by what it resolves (a string is unconfirmed; any full-load redirect
+ * during the save keeps the form busy).
+ *
+ * While a request is in flight `processing` is true, the form is `aria-busy`,
+ * and another submit sends nothing. `data-turbo-confirm` on the form or on the
+ * clicked button (the button's first) is asked before anything is sent.
+ *
+ * Only this form's own submit is handled: a form rendered in a portal from the
+ * children (whose submit React bubbles up here) and a dialog submit
+ * (`method="dialog"`, `formmethod="dialog"`) are left to themselves and to the
+ * browser.
+ *
+ * @param {object} props
+ * @returns {import("react").ReactElement}
+ */
+export function Form({ action, children, onSuccess, resetOnSuccess = false, showFailure = true, ...formProps }) {
+  if (typeof action !== "function") {
+    throw new TypeError(
+      "ruact <Form> needs an action: a server function imported from @/.ruact/server-functions",
+    );
+  }
+
+  const [errors, setErrors] = useState(NO_ERRORS);
+  const [processing, setProcessing] = useState(false);
+  const [failure, setFailure] = useState(null);
+  // Bumped to render the fields anew (resetOnSuccess): their initial values
+  // come back, a <select>'s and a checkbox's included.
+  const [generation, setGeneration] = useState(0);
+
+  // Set in the submit handler itself, before any render: a second submit in
+  // the same tick (a double click) sees it.
+  const inFlight = useRef(false);
+  // Undoes a busy state kept while the page leaves (a timer, a listener).
+  const leaving = useRef(null);
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      leaving.current?.();
+    };
+  }, []);
+
+  const finish = () => {
+    inFlight.current = false;
+    setProcessing(false);
+  };
+
+  // The page is leaving for the redirect's target. A second click before it
+  // is gone would send the form again, so the form stays busy, and is given
+  // back if the page comes back from the back-forward cache or is still there
+  // after FORM_LEFT_MS.
+  const stayBusyWhileLeaving = () => {
+    const release = () => {
+      clearTimeout(timer);
+      window.removeEventListener("pageshow", onPageshow);
+      if (leaving.current === release) leaving.current = null;
+      finish();
+    };
+    const onPageshow = (event) => {
+      if (event.persisted) release();
+    };
+    const timer = setTimeout(release, FORM_LEFT_MS);
+    window.addEventListener("pageshow", onPageshow);
+    leaving.current = release;
+  };
+
+  // A request that failed: the input stays and the failure is said.
+  const fail = (error) => {
+    globalThis.console?.error?.(error);
+    setErrors(NO_ERRORS);
+    setFailure(describeFailure(error));
+    finish();
+  };
+
+  async function send(formData) {
+    const loadsBefore = fullLoadRedirects;
+    const record = { calls: 0, answered: false, value: undefined, json: false, fullLoad: false, refreshError: undefined };
+    formSaves.set(formData, record);
+    let result;
+    let save;
+    try {
+      result = await action(formData);
+      save = ownSave(record);
+    } catch (error) {
+      save = ownSave(record);
+      // `save` is set when the save's answer came back: what failed came after
+      // it, the refresh of `withRefresh` / `autoRevalidate` or the action.
+      const answeredInvalid = save ? errorsOf(save.value) : null;
+      if (answeredInvalid) {
+        // An answer with messages: they stand.
+        globalThis.console?.error?.(error);
+        setErrors(answeredInvalid);
+        finish();
+        return;
+      }
+      if (save && error === save.refreshError) {
+        // Only the refresh after the save failed (`withRefresh`,
+        // `autoRevalidate`): the save succeeded. Its answer is the result,
+        // judged as any other below (one that is not JSON is unconfirmed).
+        globalThis.console?.error?.(error);
+        result = save.value;
+      } else {
+        const refused = error instanceof RuactActionError && error.status === 422 ? errorsOf(error.body) : null;
+        if (refused) {
+          setErrors(refused);
+          finish();
+        } else {
+          fail(error);
+        }
+        return;
+      }
+    } finally {
+      formSaves.delete(formData);
+    }
+
+    // Unseen, a string is taken as the text it most likely is. A JSON string
+    // (`render json: "ok".to_json`) of its own call is an answer.
+    if (save ? unconfirmed(save) : typeof result === "string") {
+      fail(new Error("ruact <Form>: the save answered with a body that is not JSON"));
+      return;
+    }
+
+    const invalid = errorsOf(result) ?? (save ? errorsOf(save.value) : null);
+    if (invalid) {
+      setErrors(invalid);
+      finish();
+      return;
+    }
+
+    setErrors(NO_ERRORS);
+    if (typeof onSuccess === "function") {
+      try {
+        await onSuccess(result);
+      } catch (error) {
+        // The save itself succeeded: report the handler's error, as an
+        // uncaught one would be, and finish.
+        if (typeof globalThis.reportError === "function") globalThis.reportError(error);
+        else globalThis.console?.error?.(error);
+      }
+    }
+    // Its own call redirected with a full load. Unseen, any full-load redirect
+    // during the save counts: staying busy is the side that never sends twice.
+    if (save ? save.fullLoad : fullLoadRedirects !== loadsBefore) {
+      stayBusyWhileLeaving();
+      return;
+    }
+    if (resetOnSuccess && mounted.current) setGeneration((n) => n + 1);
+    finish();
+  }
+
+  function handleSubmit(event) {
+    // React bubbles a submit through portals: a form rendered in a portal from
+    // the children is not this one, and is left to itself.
+    if (event.target !== event.currentTarget) return;
+    const form = event.currentTarget;
+    const submitter = event.nativeEvent?.submitter ?? null;
+    // A dialog submit closes its dialog and sends nothing: the browser's.
+    if (submitsToDialog(form, submitter)) return;
+    event.preventDefault();
+    if (inFlight.current) return;
+    const question = confirmationOf(form, submitter);
+    if (question !== null && !window.confirm(question)) return;
+
+    const formData = formDataOf(form, submitter);
+    inFlight.current = true;
+    setProcessing(true);
+    setFailure(null);
+    void send(formData);
+  }
+
+  const state = useMemo(() => ({ errors, processing, failure }), [errors, processing, failure]);
+  const content = typeof children === "function" ? children(state) : children;
+
+  return createElement(
+    "form",
+    {
+      ...formProps,
+      "aria-busy": processing ? "true" : formProps["aria-busy"],
+      onSubmit: handleSubmit,
+    },
+    createElement(Fragment, { key: generation }, content),
+    showFailure && failure !== null ? createElement("p", { role: "alert" }, failure.message) : null,
+  );
+}
+
+// `data-turbo-confirm`, the button's ahead of the form's, as the router and
+// Turbo read it. An empty value still asks.
+function confirmationOf(form, submitter) {
+  for (const element of [submitter, form]) {
+    if (element?.hasAttribute?.("data-turbo-confirm")) return element.getAttribute("data-turbo-confirm");
+  }
+  return null;
+}
+
+// Whether a submit is a dialog's: the clicked button's `formmethod` when it has
+// one, else the form's `method`. The property when it is a string (a field
+// named "method" shadows `form.method`), else the attribute.
+function submitsToDialog(form, submitter) {
+  let method;
+  if (submitter?.hasAttribute?.("formmethod")) {
+    method = typeof submitter.formMethod === "string" ? submitter.formMethod : submitter.getAttribute("formmethod");
+  } else {
+    method = typeof form.method === "string" ? form.method : form.getAttribute("method");
+  }
+  return String(method ?? "").trim().toLowerCase() === "dialog";
+}
+
+// The fields as the browser would submit them, the clicked button's name and
+// value included (the router builds its body the same way). The form's
+// FormData is built once, so a `formdata` listener of the app runs once.
+function formDataOf(form, submitter) {
+  if (!submitter) return new FormData(form);
+  let data;
+  try {
+    data = new FormData(form, submitter);
+  } catch {
+    return new FormData(form);
+  }
+  // A browser without `new FormData(form, submitter)` ignores the second
+  // argument: the button's pair is then added at the end. Not an image
+  // button's coordinates (`name.x`, `name.y`); a submit input without a
+  // `value` goes as "" where a browser would send its label.
+  const name = submitter.name;
+  if (!formDataTakesSubmitter() && typeof name === "string" && name !== "" && submitter.type !== "image") {
+    data.append(name, typeof submitter.value === "string" ? submitter.value : "");
+  }
+  return data;
+}
+
+// Whether this browser's `new FormData(form, submitter)` adds the submitter,
+// found once (again only if `FormData` itself changes) on a form of its own,
+// out of the document: no listener of the app sees it.
+let submitterProbe = null;
+function formDataTakesSubmitter() {
+  if (submitterProbe?.FormData === FormData) return submitterProbe.takes;
+  let takes = false;
+  try {
+    const form = document.createElement("form");
+    const button = document.createElement("button");
+    button.name = "ruact-probe";
+    button.value = "1";
+    form.appendChild(button);
+    takes = new FormData(form, button).get("ruact-probe") === "1";
+  } catch {
+    takes = false;
+  }
+  submitterProbe = { FormData, takes };
+  return takes;
+}
+
+// The validation messages of an answer, by attribute, or null when it carries
+// none: `{ errors: { title: ["..."] } }`. A single message is wrapped in an
+// array; an attribute without messages is left out.
+function errorsOf(answer) {
+  if (answer == null || typeof answer !== "object" || Array.isArray(answer)) return null;
+  if (!Object.prototype.hasOwnProperty.call(answer, "errors")) return null;
+  const source = answer.errors;
+  if (source == null || typeof source !== "object" || Array.isArray(source)) return null;
+  const messages = Object.create(null);
+  let any = false;
+  for (const [attribute, value] of Object.entries(source)) {
+    const list = (Array.isArray(value) ? value : [value]).filter((m) => m != null).map(String);
+    if (list.length === 0) continue;
+    messages[attribute] = list;
+    any = true;
+  }
+  return any ? Object.freeze(messages) : null;
+}
+
+// What a failed request means for the record. Without a status (no answer, an
+// answer that could not be read), with a 408 or a 5xx, the server may have
+// saved it before the failure; any other status means it refused the request.
+function describeFailure(error) {
+  const status = error != null && typeof error === "object" && typeof error.status === "number" ? error.status : null;
+  if (status !== null && status !== 408 && status < 500) {
+    return { message: `The server rejected the request (status ${status}).`, status, mayBeSaved: false, error };
+  }
+  const cause = status === null ? "The server did not confirm the save" : `The server answered ${status}`;
+  return {
+    message: `${cause}: it may already be saved. Check before you send it again.`,
+    status,
+    mayBeSaved: true,
+    error,
+  };
+}
+
 // Exported for tests; intentionally NOT part of the public API surface
 // the codegen consumes. The vitest suite stubs `globalThis.fetch` and
 // asserts the request shape — exporting these helpers keeps the tests
@@ -573,6 +953,7 @@ export const __internals = {
 // mutation path: FormData branching, CSRF injection, `redirect: "error"`,
 // text-first parsing, and structured `RuactActionError`. The only parameters
 // are the verb + URL + the wire payload + a human label for errors.
+// Resolves `{ value, json }`: the parsed answer and whether its body was JSON.
 async function ruactInvoke({ method, url, args, label }) {
   const init = buildFetchInit(args, method);
   let response;
@@ -592,7 +973,7 @@ async function ruactInvoke({ method, url, args, label }) {
     const body = await safeParseBody(response);
     throw new RuactActionError({ name: label, status: response.status, body, response });
   }
-  return parseResponse(response);
+  return readResponse(response);
 }
 
 // Story 9.5 — the GET fetch core for queries. Mirrors `ruactInvoke`'s
@@ -721,24 +1102,36 @@ function followRedirect(parsed) {
     !Array.isArray(parsed) &&
     typeof parsed.$redirect === "string"
   ) {
-    navigateTo(parsed.$redirect);
-    return { value: null, redirected: true };
+    const fullLoad = navigateTo(parsed.$redirect);
+    return { value: null, redirected: true, fullLoad };
   }
-  return { value: parsed, redirected: false };
+  return { value: parsed, redirected: false, fullLoad: false };
 }
 
+// Issue #148 — how many redirects this page has handed to the browser as a full
+// load. A `<Form>` knows of its own call's redirect from the call itself; it
+// reads this count only when it could not tell its own call (the action
+// converted the FormData, or sent it twice): then any full-load redirect
+// during the save counts.
+let fullLoadRedirects = 0;
+
+// Follows a redirect. Returns true when it handed it to the browser as a full
+// load (the page is leaving), false when a router followed it in place.
 function navigateTo(target) {
   const nav = typeof globalThis !== "undefined" ? globalThis.__ruact_navigate : undefined;
   if (typeof nav === "function") {
     nav(target);
-    return;
+    return false;
   }
   // No router installed — hard-navigate so the redirect is never silently
   // dropped (mirrors `revalidate()`'s loud-by-default stance, but a redirect
   // CAN fall back to a full page load where a refetch cannot).
   if (typeof window !== "undefined" && window.location && typeof window.location.assign === "function") {
+    fullLoadRedirects += 1;
     window.location.assign(target);
+    return true;
   }
+  return false;
 }
 
 function buildFetchInit(args, method = "POST") {
@@ -811,6 +1204,13 @@ function resolveCsrfToken() {
 }
 
 async function parseResponse(response) {
+  return (await readResponse(response)).value;
+}
+
+// `parseResponse`, also telling whether the body was JSON (`json`): a 2xx whose
+// body is not resolves as its text, and only `<Form>` needs to tell the two
+// apart (Issue #148).
+async function readResponse(response) {
   // Re-run-2 (2026-05-14) — read the response as TEXT first, then attempt
   // JSON parse if the body is non-empty AND the Content-Type indicates
   // JSON. This handles ALL empty-body cases (`head :no_content` (204),
@@ -818,7 +1218,7 @@ async function parseResponse(response) {
   // uniformly: empty body → null, regardless of Content-Type. Earlier
   // versions parsed JSON eagerly and failed `SyntaxError` on these.
   const text = await response.text();
-  if (text.length === 0) return null;
+  if (text.length === 0) return { value: null, json: false };
   // Re-run-3 (2026-05-15) — Content-Type matching is case-insensitive
   // per RFC 9110 §8.3.1 (`Application/JSON` and `application/json` are
   // the same media type).
@@ -828,9 +1228,9 @@ async function parseResponse(response) {
   // `application/json` and any `+json` suffix.
   const contentType = (response.headers.get("Content-Type") || "").toLowerCase();
   if (/^application\/(json|.*\+json)\b/.test(contentType)) {
-    return JSON.parse(text);
+    return { value: JSON.parse(text), json: true };
   }
-  return text;
+  return { value: text, json: false };
 }
 
 async function safeParseBody(response) {

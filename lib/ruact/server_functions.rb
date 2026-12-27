@@ -65,6 +65,8 @@ module Ruact
       # table never churns the timestamp baked into the rendered TS header.
       Snapshot.generate_v2!(entries: entries, path: json_path)
       Codegen.generate_ts!(snapshot: JSON.parse(File.read(json_path)), output_path: ts_path)
+      # Issue #148 — the runtime's declarations, which the module references.
+      Codegen.generate_runtime_types!(output_path: ts_path.dirname.join(Codegen::RUNTIME_TYPES_FILENAME))
 
       # AC2 — ALWAYS log what is exposed (even "(none)"), so a routed non-GET
       # action never becomes a callable server function silently.

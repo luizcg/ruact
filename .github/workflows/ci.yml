@@ -188,6 +188,15 @@ jobs:
         working-directory: vendor/javascript/ruact-server-functions-runtime
         run: npm install --no-audit --no-fund
       - name: Run vitest (codegen + Ruby↔JS parity + runtime + Flight conformance, both client builds)
+        # Includes `generated-form-typecheck.test.mjs`: the rendered
+        # `.ruact/` files plus a `<Form>` component run through `tsc` in a
+        # temporary app layout, under the install's tsconfig and a minimal one.
+        run: npm test
+      - name: Run the runtime's React tests (useQuery, Form)
+        # The runtime package's own suite: its jsdom tests (`usequery.test.mjs`,
+        # `form.test.mjs`) use @testing-library/react from its node_modules, so
+        # the vite-plugin run above leaves them out.
+        working-directory: vendor/javascript/ruact-server-functions-runtime
         run: npm test
       - name: Flight conformance against the lowest supported React (Story 18-1)
         # The vendored client is React 19.3.0's; the gem supports react ^19.2.8.

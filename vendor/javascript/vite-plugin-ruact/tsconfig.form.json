@@ -1,0 +1,35 @@
+{
+  "//": "Issue #148 \u2014 type-check `<Form>` as an app writes it: TSX, `strict`, React's own types (`@types/react`), the runtime resolved to its bundled .d.ts. Kept apart from the other configs, which type-check without @types/react. Run via `npm run typecheck`. What the codegen writes, imported as an app imports it (no `paths` entry for the runtime), is checked by `generated-form-typecheck.test.mjs` (in `npm test`).",
+  "//paths": "`react` is mapped to its types because, from the runtime's .d.ts, the nearest `react` is the runtime package's own untyped devDependency; in an app the generated declarations sit under app/javascript/ and find the app's @types/react.",
+  "compilerOptions": {
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "target": "ES2020",
+    "lib": [
+      "ES2020",
+      "DOM",
+      "DOM.Iterable"
+    ],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "jsx": "react-jsx",
+    "types": [],
+    "baseUrl": ".",
+    "paths": {
+      "ruact/server-functions-runtime": [
+        "../ruact-server-functions-runtime/index.d.ts"
+      ],
+      "react": [
+        "./node_modules/@types/react/index.d.ts"
+      ],
+      "react/*": [
+        "./node_modules/@types/react/*"
+      ]
+    }
+  },
+  "include": [
+    "type-tests/form/**/*.ts",
+    "type-tests/form/**/*.tsx"
+  ]
+}

@@ -483,6 +483,8 @@ module Ruact
       def missing_ruact_gitignore_entries(lines)
         entries = [
           "app/javascript/.ruact/server-functions.ts",
+          # Issue #148 — the runtime's declarations, written beside it.
+          "app/javascript/.ruact/server-functions-runtime.d.ts",
           "tmp/cache/ruact/"
         ]
         # The compiled stylesheet is a build artifact of globals.css, rebuilt by

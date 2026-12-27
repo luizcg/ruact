@@ -136,6 +136,7 @@ RSpec.describe "ruact:install .gitignore rules (issue #109)", :story_21_109 do
       expect(content).to eq(rails_gitignore + <<~ADDED)
         # ruact: generated code, JavaScript dependencies and the client build
         app/javascript/.ruact/server-functions.ts
+        app/javascript/.ruact/server-functions-runtime.d.ts
         tmp/cache/ruact/
         /node_modules/
         /public/react-client-manifest.json
@@ -209,7 +210,8 @@ RSpec.describe "ruact:install .gitignore rules (issue #109)", :story_21_109 do
     }.each do |path, (longer, other, rule)|
       it "appends #{rule} alone next to #{longer} in an app with the rest of the block" do
         before = "# ruact: generated code, JavaScript dependencies and the client build\n" \
-                 "app/javascript/.ruact/server-functions.ts\ntmp/cache/ruact/\n#{other}\n#{longer}\n"
+                 "app/javascript/.ruact/server-functions.ts\napp/javascript/.ruact/server-functions-runtime.d.ts\n" \
+                 "tmp/cache/ruact/\n#{other}\n#{longer}\n"
         File.write(gitignore, before)
         run_step
 
@@ -262,7 +264,8 @@ RSpec.describe "ruact:install .gitignore rules (issue #109)", :story_21_109 do
 
     it "counts rules with trailing spaces or CRLF line ends, as Git does", :aggregate_failures do
       before = "/node_modules/   \r\n/public/react-client-manifest.json\r\n" \
-               "app/javascript/.ruact/server-functions.ts  \ntmp/cache/ruact/\r\n"
+               "app/javascript/.ruact/server-functions.ts  \n" \
+               "app/javascript/.ruact/server-functions-runtime.d.ts \r\ntmp/cache/ruact/\r\n"
       File.write(gitignore, before)
       run_step
 
@@ -341,7 +344,9 @@ RSpec.describe "ruact:install .gitignore rules (issue #109)", :story_21_109 do
       File.write(gitignore, earlier)
       run_step
 
-      expect(content).to eq("#{earlier}/node_modules/\n/public/react-client-manifest.json\n")
+      # Issue #148 — the runtime types file beside the generated module is new too.
+      expect(content).to eq("#{earlier}app/javascript/.ruact/server-functions-runtime.d.ts\n" \
+                            "/node_modules/\n/public/react-client-manifest.json\n")
       expect(content.scan(/^# ruact/).size).to eq(1)
     end
 

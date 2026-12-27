@@ -327,6 +327,9 @@ RSpec.describe Ruact do # rubocop:disable RSpec/SpecFilePathFormat
         expect(File).to exist(File.join(app_root, "app/javascript/.ruact/.gitkeep"))
         expect(File.read(File.join(app_root, ".gitignore")))
           .to include("app/javascript/.ruact/server-functions.ts")
+        # Issue #148 — the runtime types the codegen writes beside it.
+        expect(File.read(File.join(app_root, ".gitignore")).lines)
+          .to include("app/javascript/.ruact/server-functions-runtime.d.ts\n")
         expect(File).to exist(File.join(app_root, "vite.config.js"))
         expect(File).to exist(File.join(app_root, "AGENTS.md"))
       end
@@ -950,6 +953,8 @@ RSpec.describe Ruact do # rubocop:disable RSpec/SpecFilePathFormat
         expect(content).to include("application/json")
         # Trap 4 — ruact_errors fall-through
         expect(content).to include("ruact_errors")
+        # ... and, in React, the Form component instead of a form action (Issue #148)
+        expect(content).to include("`<Form action={fn}>` (from `@/.ruact/server-functions`")
         expect(content).to include("fall-through")
         # Trap 5 — name derivation from routes
         expect(content).to include("createPost")
