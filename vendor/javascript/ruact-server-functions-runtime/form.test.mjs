@@ -10,7 +10,7 @@ import { act, cleanup, render } from "@testing-library/react";
 import { createElement as h, Fragment, useState } from "react";
 import { createPortal } from "react-dom";
 
-import { Form, RuactActionError, _makeServerFunction, withRefresh } from "./index.js";
+import { Form, RuactActionError, _makeServerFunction, configureRuactRuntime, withRefresh } from "./index.js";
 
 let originalFetch;
 let originalNavigate;
@@ -47,6 +47,45 @@ function deferred() {
 
 function jsonResponse(body, { status = 200 } = {}) {
   return textResponse(JSON.stringify(body), { status, contentType: "application/json" });
+}
+
+// What Rails' `render json: value` sends: a String goes as is (so
+// `render json: "ok"` is a bare `ok`, not JSON), anything else as `to_json`.
+function railsRenderJson(value, { status = 200 } = {}) {
+  const text = typeof value === "string" ? value : JSON.stringify(value);
+  return textResponse(text, { status, contentType: "application/json" });
+}
+
+function emptyResponse({ status = 204 } = {}) {
+  return textResponse("", { status, contentType: null });
+}
+
+// An older browser: `new FormData(form, submitter)` is `new FormData(form)`.
+function stubFormDataWithoutSubmitter() {
+  const NativeFormData = globalThis.FormData;
+  class FormDataWithoutSubmitter extends NativeFormData {
+    constructor(form) {
+      super(form);
+    }
+  }
+  vi.stubGlobal("FormData", FormDataWithoutSubmitter);
+}
+
+// A browser that fires `formdata` at the form each time a FormData is built
+// from it, as the HTML spec says (jsdom fires none).
+function stubFormDataFiringFormdata() {
+  const NativeFormData = globalThis.FormData;
+  class FormDataFiringFormdata extends NativeFormData {
+    constructor(form, submitter) {
+      super(form, submitter);
+      if (form) {
+        const event = new Event("formdata", { bubbles: true });
+        event.formData = this;
+        form.dispatchEvent(event);
+      }
+    }
+  }
+  vi.stubGlobal("FormData", FormDataFiringFormdata);
 }
 
 function textResponse(text, { status = 200, contentType = "text/html" } = {}) {
@@ -453,6 +492,22 @@ describe("Issue #148 — success", () => {
     expect(onSuccess).toHaveBeenCalledWith(null);
   });
 
+  it("takes a real server function's 204 (empty body) as a success", async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue(emptyResponse());
+    const onSuccess = vi.fn();
+    const { form, get, queryByRole } = renderForm({
+      action: _makeServerFunction({ method: "POST", path: "/comments", segments: [] }),
+      onSuccess,
+    });
+
+    await submit(form, get("save"));
+    await settle();
+
+    expect(onSuccess).toHaveBeenCalledWith(null);
+    expect(get("failure").textContent).toBe("none");
+    expect(queryByRole("alert")).toBeNull();
+  });
+
   it("restores the initial fields after a success with resetOnSuccess", async () => {
     const action = vi.fn().mockResolvedValue({});
     const { form, get } = renderForm({ action, resetOnSuccess: true }, (state) =>
@@ -668,6 +723,32 @@ describe("Issue #148 — a dialog submit is the browser's", () => {
     expect(action).toHaveBeenCalledTimes(1);
   });
 
+  it("leaves a formmethod=dialog Cancel to the browser while a save is in flight", async () => {
+    const pending = deferred();
+    const action = vi.fn(() => pending.promise);
+    const { form, get } = renderForm({ action }, (state) =>
+      h(
+        Fragment,
+        null,
+        fields(state),
+        h("button", { formMethod: "dialog", value: "cancel", "data-testid": "cancel" }, "Cancel"),
+      ),
+    );
+
+    await submit(form, get("save"));
+    expect(get("processing").textContent).toBe("true");
+    const native = watchNativeSubmits();
+    await submit(form, get("cancel"));
+    native.stop();
+
+    expect(action).toHaveBeenCalledTimes(1);
+    expect(native.seen).toHaveLength(1);
+    expect(native.seen[0].prevented).toBe(false);
+
+    await act(async () => pending.resolve({}));
+    await settle();
+  });
+
   it("leaves every submit of a method=dialog form to the browser", async () => {
     const action = vi.fn().mockResolvedValue({});
     const native = watchNativeSubmits();
@@ -763,13 +844,23 @@ describe("Issue #148 — what the form knows of its own call", () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
   });
 
+  // Each server function answers by path: `/posts` is the save.
+  function answerByPath(answers) {
+    globalThis.fetch = vi.fn((url) => {
+      const answer = answers[url];
+      return typeof answer === "function" ? answer() : Promise.resolve(answer);
+    });
+  }
+  const makeCreatePost = () => _makeServerFunction({ method: "POST", path: "/posts", segments: [] });
+  const makeAudit = () => _makeServerFunction({ method: "POST", path: "/audit", segments: [] });
+  const makeArchive = () => _makeServerFunction({ method: "POST", path: "/archive", segments: [] });
+  const prepare = () => new Promise((resolve) => setTimeout(resolve, 0));
+
   it("finishes and resets when another call redirects while its own save is in flight", async () => {
     const own = deferred();
-    globalThis.fetch = vi.fn((url) =>
-      url === "/posts" ? own.promise : Promise.resolve(jsonResponse({ $redirect: "#elsewhere" })),
-    );
-    const createPost = _makeServerFunction({ method: "POST", path: "/posts", segments: [] });
-    const archive = _makeServerFunction({ method: "POST", path: "/archive", segments: [] });
+    answerByPath({ "/posts": () => own.promise, "/archive": jsonResponse({ $redirect: "#elsewhere" }) });
+    const createPost = makeCreatePost();
+    const archive = makeArchive();
     const onSuccess = vi.fn();
     const { form, get } = renderForm({ action: createPost, onSuccess, resetOnSuccess: true });
     fill(get);
@@ -792,57 +883,182 @@ describe("Issue #148 — what the form knows of its own call", () => {
     expect(get("draft").checked).toBe(false);
   });
 
-  it("stays busy for an action that reaches the server function after an await of its own and redirects", async () => {
+  it("knows its own save inside an async wrapper: another call's redirect does not hold the form", async () => {
+    const own = deferred();
+    answerByPath({ "/posts": () => own.promise, "/archive": jsonResponse({ $redirect: "#elsewhere" }) });
+    globalThis.__ruact_revalidate = vi.fn().mockResolvedValue(undefined);
+    const createPost = makeCreatePost();
+    const archive = makeArchive();
+    const action = async (data) => {
+      await prepare();
+      return withRefresh(createPost)(data);
+    };
+    const onSuccess = vi.fn();
+    const { form, get } = renderForm({ action, onSuccess, resetOnSuccess: true });
+    fill(get);
+
+    await submit(form, get("save"));
+    await settle();
+    await act(async () => {
+      await archive({});
+    });
+    expect(window.location.hash).toBe("#elsewhere");
+    await act(async () => own.resolve(jsonResponse({ id: 1 })));
+    await settle();
+
+    expect(onSuccess).toHaveBeenCalledWith({ id: 1 });
+    expect(get("processing").textContent).toBe("false");
+    expect(get("title").value).toBe("");
+  });
+
+  it("stays busy when the wrapper's own save redirects", async () => {
     globalThis.fetch = vi.fn().mockResolvedValue(jsonResponse({ $redirect: "#saved" }));
-    const createPost = _makeServerFunction({ method: "POST", path: "/posts", segments: [] });
+    const createPost = makeCreatePost();
     const action = async (formData) => {
-      await Promise.resolve();
+      await prepare();
       return createPost(formData);
     };
     const { form, get } = renderForm({ action });
 
     await submit(form, get("save"));
     await settle();
+    await settle();
 
     expect(window.location.hash).toBe("#saved");
     expect(get("processing").textContent).toBe("true");
   });
 
-  it("treats a JSON string answer as a success, and a 2xx answer that is not JSON as unconfirmed", async () => {
-    const createPost = _makeServerFunction({ method: "POST", path: "/posts", segments: [] });
+  it("takes a JSON-encoded string answer as a success inside an async wrapper", async () => {
+    // `render json: "ok".to_json` sends `"ok"`.
+    globalThis.fetch = vi.fn().mockResolvedValue(railsRenderJson(JSON.stringify("ok")));
+    globalThis.__ruact_revalidate = vi.fn().mockResolvedValue(undefined);
+    const createPost = makeCreatePost();
+    const action = async (data) => {
+      await prepare();
+      return withRefresh(createPost)(data);
+    };
     const onSuccess = vi.fn();
-    const { form, get, queryByRole } = renderForm({ action: createPost, onSuccess });
+    const { form, get, queryByRole } = renderForm({ action, onSuccess });
 
-    globalThis.fetch = vi.fn().mockResolvedValue(jsonResponse("ok"));
     await submit(form, get("save"));
     await settle();
+    await settle();
+
     expect(onSuccess).toHaveBeenCalledWith("ok");
-    expect(queryByRole("alert")).toBeNull();
     expect(get("failure").textContent).toBe("none");
+    expect(queryByRole("alert")).toBeNull();
+  });
 
-    globalThis.fetch = vi.fn().mockResolvedValue(textResponse("<html>captive portal</html>"));
+  it("keeps the messages of the wrapper's own save when the refresh after it fails", async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue(jsonResponse({ errors: { title: ["Title is too short"] } }));
+    globalThis.__ruact_revalidate = vi.fn().mockRejectedValue(new Error("refresh failed"));
+    const createPost = makeCreatePost();
+    const action = async (data) => {
+      await prepare();
+      return withRefresh(createPost)(data);
+    };
+    const { form, get, queryByRole } = renderForm({ action });
+    fill(get);
+
     await submit(form, get("save"));
     await settle();
-    expect(onSuccess).toHaveBeenCalledTimes(1);
+    await settle();
+
+    expect(get("title-errors").textContent).toBe("Title is too short");
+    expect(get("failure").textContent).toBe("none");
+    expect(queryByRole("alert")).toBeNull();
+    expectFilled(get);
+  });
+
+  it("judges the call that sent the form's data, not a server function the wrapper called first", async () => {
+    answerByPath({ "/audit": jsonResponse({ ok: true }), "/posts": textResponse("<html>captive portal</html>") });
+    const audit = makeAudit();
+    const createPost = makeCreatePost();
+    const action = async (data) => {
+      await audit({ step: "before" });
+      return createPost(data);
+    };
+    const onSuccess = vi.fn();
+    const { form, get, getByRole } = renderForm({ action, onSuccess });
+
+    await submit(form, get("save"));
+    await settle();
+    await settle();
+
+    expect(onSuccess).not.toHaveBeenCalled();
     expect(get("failure").textContent).toBe("null|true");
-    expect(queryByRole("alert").textContent).toMatch(/did not confirm the save/);
+    expect(getByRole("alert").textContent).toMatch(/did not confirm the save/);
+  });
+
+  it("keeps the fallback when the action converts the FormData into something else", async () => {
+    const own = deferred();
+    answerByPath({ "/posts": () => own.promise, "/archive": jsonResponse({ $redirect: "#elsewhere" }) });
+    const createPost = makeCreatePost();
+    const archive = makeArchive();
+    const action = (data) => createPost(Object.fromEntries(data));
+    const onSuccess = vi.fn();
+    const { form, get, getByRole } = renderForm({ action, onSuccess });
+
+    // Unseen, a string is taken as the text it most likely is.
+    globalThis.fetch = vi.fn().mockResolvedValue(railsRenderJson(JSON.stringify("ok")));
+    await submit(form, get("save"));
+    await settle();
+    expect(onSuccess).not.toHaveBeenCalled();
+    expect(getByRole("alert").textContent).toMatch(/did not confirm the save/);
+
+    // Unseen, any full-load redirect during the save holds the form.
+    answerByPath({ "/posts": () => own.promise, "/archive": jsonResponse({ $redirect: "#elsewhere" }) });
+    await submit(form, get("save"));
+    await act(async () => {
+      await archive({});
+    });
+    await act(async () => own.resolve(jsonResponse({ id: 1 })));
+    await settle();
+    expect(onSuccess).toHaveBeenCalledWith({ id: 1 });
+    expect(get("processing").textContent).toBe("true");
+  });
+
+  it("keeps the fallback when one action sends the same FormData twice", async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue(jsonResponse({ id: 1 }));
+    globalThis.__ruact_revalidate = vi.fn().mockRejectedValue(new Error("refresh failed"));
+    const createPost = makeCreatePost();
+    const action = async (data) => {
+      await createPost(data);
+      return withRefresh(createPost)(data);
+    };
+    const onSuccess = vi.fn();
+    const { form, get, getByRole } = renderForm({ action, onSuccess });
+    fill(get);
+
+    await submit(form, get("save"));
+    await settle();
+    await settle();
+
+    // Which call was the save is not known: no success is claimed.
+    expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+    expect(onSuccess).not.toHaveBeenCalled();
+    expect(get("failure").textContent).toBe("null|true");
+    expect(getByRole("alert").textContent).toMatch(/may already be saved/);
+    expectFilled(get);
   });
 
   it("leaves what any other caller of the server function receives as it was", async () => {
-    const createPost = _makeServerFunction({ method: "POST", path: "/posts", segments: [] });
-    globalThis.fetch = vi.fn().mockResolvedValue(jsonResponse("ok"));
+    const createPost = makeCreatePost();
+    globalThis.fetch = vi.fn().mockResolvedValue(railsRenderJson(JSON.stringify("ok")));
     await expect(createPost({})).resolves.toBe("ok");
     globalThis.fetch = vi.fn().mockResolvedValue(textResponse("<html>portal</html>"));
     await expect(createPost({})).resolves.toBe("<html>portal</html>");
     globalThis.fetch = vi.fn().mockResolvedValue(jsonResponse({ errors: { title: ["short"] } }));
     globalThis.__ruact_revalidate = vi.fn().mockRejectedValue(new Error("refresh failed"));
     await expect(withRefresh(createPost)({})).rejects.toThrow("refresh failed");
+    globalThis.fetch = vi.fn().mockResolvedValue(jsonResponse({ id: 1 }));
+    await expect(withRefresh(createPost)(new FormData())).rejects.toThrow("refresh failed");
   });
 
   it("shows the messages of an answer whose refresh then fails (withRefresh)", async () => {
     globalThis.fetch = vi.fn().mockResolvedValue(jsonResponse({ errors: { title: ["Title is too short"] } }));
     globalThis.__ruact_revalidate = vi.fn().mockRejectedValue(new Error("refresh failed"));
-    const createPost = withRefresh(_makeServerFunction({ method: "POST", path: "/posts", segments: [] }));
+    const createPost = withRefresh(makeCreatePost());
     const onSuccess = vi.fn();
     const { form, get, queryByRole } = renderForm({ action: createPost, onSuccess });
     fill(get);
@@ -878,6 +1094,142 @@ describe("Issue #148 — what the form knows of its own call", () => {
   });
 });
 
+describe("Issue #148 — a save whose refresh then fails", () => {
+  let logged;
+  beforeEach(() => {
+    logged = vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+
+  it.each([
+    ["withRefresh", (fn) => withRefresh(fn), () => {}],
+    ["autoRevalidate", (fn) => fn, () => configureRuactRuntime({ autoRevalidate: true })],
+    [
+      "an async wrapper with withRefresh",
+      (fn) => async (data) => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        return withRefresh(fn)(data);
+      },
+      () => {},
+    ],
+  ])("%s: the save succeeded, so onSuccess and the reset run, the refresh error is logged, no failure shows", async (_name, wrap, setup) => {
+    setup();
+    try {
+      const refreshError = new Error("refresh failed");
+      globalThis.fetch = vi.fn().mockResolvedValue(jsonResponse({ id: 1 }));
+      globalThis.__ruact_revalidate = vi.fn().mockRejectedValue(refreshError);
+      const action = wrap(_makeServerFunction({ method: "POST", path: "/posts", segments: [] }));
+      const onSuccess = vi.fn();
+      const { form, get, queryByRole } = renderForm({ action, onSuccess, resetOnSuccess: true });
+      fill(get);
+
+      await submit(form, get("save"));
+      await settle();
+      await settle();
+
+      expect(globalThis.__ruact_revalidate).toHaveBeenCalledTimes(1);
+      expect(onSuccess).toHaveBeenCalledWith({ id: 1 });
+      expect(get("failure").textContent).toBe("none");
+      expect(queryByRole("alert")).toBeNull();
+      expect(get("title").value).toBe("");
+      expect(get("processing").textContent).toBe("false");
+      expect(logged).toHaveBeenCalledWith(refreshError);
+    } finally {
+      configureRuactRuntime({ autoRevalidate: false });
+    }
+  });
+
+  it("is a failure when the action fails on its own after the save", async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue(jsonResponse({ id: 1 }));
+    const createPost = _makeServerFunction({ method: "POST", path: "/posts", segments: [] });
+    const action = async (data) => {
+      await createPost(data);
+      throw new Error("the wrapper failed");
+    };
+    const onSuccess = vi.fn();
+    const { form, get, getByRole } = renderForm({ action, onSuccess });
+
+    await submit(form, get("save"));
+    await settle();
+
+    expect(onSuccess).not.toHaveBeenCalled();
+    expect(getByRole("alert").textContent).toMatch(/did not confirm the save/);
+  });
+
+  it("is unconfirmed when the answer was not JSON, refresh or not", async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue(textResponse("<html>captive portal</html>"));
+    globalThis.__ruact_revalidate = vi.fn().mockRejectedValue(new Error("refresh failed"));
+    const action = withRefresh(_makeServerFunction({ method: "POST", path: "/posts", segments: [] }));
+    const onSuccess = vi.fn();
+    const { form, get, getByRole } = renderForm({ action, onSuccess });
+
+    await submit(form, get("save"));
+    await settle();
+
+    expect(onSuccess).not.toHaveBeenCalled();
+    expect(get("failure").textContent).toBe("null|true");
+    expect(getByRole("alert").textContent).toMatch(/did not confirm the save/);
+  });
+});
+
+describe("Issue #148 — what Rails' render json: sends", () => {
+  beforeEach(() => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+
+  it("takes render json: \"ok\".to_json (a JSON string) as a success", async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue(railsRenderJson(JSON.stringify("ok")));
+    const onSuccess = vi.fn();
+    const { form, get, queryByRole } = renderForm({
+      action: _makeServerFunction({ method: "POST", path: "/posts", segments: [] }),
+      onSuccess,
+    });
+
+    await submit(form, get("save"));
+    await settle();
+
+    expect(onSuccess).toHaveBeenCalledWith("ok");
+    expect(queryByRole("alert")).toBeNull();
+  });
+
+  it("cannot read render json: \"ok\": Rails sends the bare ok, which is not JSON", async () => {
+    const response = railsRenderJson("ok");
+    expect(await response.text()).toBe("ok");
+    globalThis.fetch = vi.fn().mockResolvedValue(railsRenderJson("ok"));
+    const onSuccess = vi.fn();
+    const { form, get, getByRole } = renderForm({
+      action: _makeServerFunction({ method: "POST", path: "/posts", segments: [] }),
+      onSuccess,
+    });
+    fill(get);
+
+    await submit(form, get("save"));
+    await settle();
+
+    expect(onSuccess).not.toHaveBeenCalled();
+    expect(get("failure").textContent).toBe("null|true");
+    expect(getByRole("alert").textContent).toBe(
+      "The server did not confirm the save: it may already be saved. Check before you send it again.",
+    );
+    expectFilled(get);
+  });
+
+  it("takes a 2xx answer that is not JSON as unconfirmed", async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue(textResponse("<html>captive portal</html>"));
+    const onSuccess = vi.fn();
+    const { form, get, getByRole } = renderForm({
+      action: _makeServerFunction({ method: "POST", path: "/posts", segments: [] }),
+      onSuccess,
+    });
+
+    await submit(form, get("save"));
+    await settle();
+
+    expect(onSuccess).not.toHaveBeenCalled();
+    expect(get("failure").textContent).toBe("null|true");
+    expect(getByRole("alert").textContent).toMatch(/did not confirm the save/);
+  });
+});
+
 describe("Issue #148 — the clicked button goes with the fields", () => {
   it("sends the button's name and value once where FormData takes the submitter", async () => {
     const action = vi.fn().mockResolvedValue({});
@@ -890,14 +1242,7 @@ describe("Issue #148 — the clicked button goes with the fields", () => {
   });
 
   it("sends them once where FormData ignores the submitter argument (an older browser)", async () => {
-    const NativeFormData = globalThis.FormData;
-    // An older browser: `new FormData(form, submitter)` is `new FormData(form)`.
-    class FormDataWithoutSubmitter extends NativeFormData {
-      constructor(form) {
-        super(form);
-      }
-    }
-    vi.stubGlobal("FormData", FormDataWithoutSubmitter);
+    stubFormDataWithoutSubmitter();
     const action = vi.fn().mockResolvedValue({});
     const { form, get } = renderForm({ action }, (state) =>
       h(
@@ -916,5 +1261,62 @@ describe("Issue #148 — the clicked button goes with the fields", () => {
     expect(sent.getAll("intent")).toEqual(["publish"]);
     expect(sent.has("commit")).toBe(false);
     expect(sent.get("post[title]")).toBe("Hi");
+  });
+
+  it("sends a hidden field and the button that share a name both, on an older browser", async () => {
+    stubFormDataWithoutSubmitter();
+    const action = vi.fn().mockResolvedValue({});
+    const { form, get } = renderForm({ action }, () =>
+      h(
+        Fragment,
+        null,
+        h("input", { type: "hidden", name: "intent", value: "draft" }),
+        h("button", { name: "intent", value: "publish", "data-testid": "publish" }, "Publish"),
+      ),
+    );
+
+    await submit(form, get("publish"));
+    await settle();
+
+    expect(action.mock.calls[0][0].getAll("intent")).toEqual(["draft", "publish"]);
+  });
+
+  it.each([
+    ["where FormData takes the submitter", () => {}],
+    ["on an older browser", stubFormDataWithoutSubmitter],
+  ])("adds no bare entry for an image button %s", async (_name, setup) => {
+    setup();
+    const action = vi.fn().mockResolvedValue({});
+    const { form } = renderForm({ action }, () =>
+      h(Fragment, null, h("input", { name: "q", defaultValue: "x" }), h("input", { type: "image", name: "go", alt: "Go" })),
+    );
+
+    await submit(form, form.querySelector('input[type="image"]'));
+    await settle();
+
+    const names = [...action.mock.calls[0][0].keys()];
+    expect(names).not.toContain("go");
+    expect(names).toContain("q");
+  });
+
+  it("builds the FormData from the form once, so a formdata listener runs once and adds no duplicate", async () => {
+    stubFormDataFiringFormdata();
+    const action = vi.fn().mockResolvedValue({});
+    const listener = vi.fn((event) => event.formData.set("commit", "Save"));
+    const onDocument = vi.fn();
+    document.addEventListener("formdata", onDocument);
+    try {
+      const { form, get } = renderForm({ action });
+      form.addEventListener("formdata", listener);
+
+      await submit(form, get("save"));
+      await settle();
+
+      expect(action.mock.calls[0][0].getAll("commit")).toEqual(["Save"]);
+      expect(listener).toHaveBeenCalledTimes(1);
+      expect(onDocument).toHaveBeenCalledTimes(1);
+    } finally {
+      document.removeEventListener("formdata", onDocument);
+    }
   });
 });

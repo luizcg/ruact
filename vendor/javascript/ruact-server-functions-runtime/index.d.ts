@@ -268,7 +268,9 @@ export type FormProps = Omit<FormHTMLAttributes<HTMLFormElement>, "action" | "on
   children?: ReactNode | ((state: FormState) => ReactNode);
   /**
    * Called after a save that succeeded, with the action's answer: its JSON, or
-   * `null` (a `204`, a redirect). A promise it returns is awaited before the
+   * `null` (a `204`, a redirect). A save whose answer came back but whose
+   * refresh after it failed (`withRefresh`, `autoRevalidate`) succeeded too:
+   * the refresh error is logged. A promise it returns is awaited before the
    * form is free again.
    */
   onSuccess?: (result: unknown) => unknown;
