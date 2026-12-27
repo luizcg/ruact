@@ -87,20 +87,20 @@ READ IT instead of simulating the name generation. Regenerate after routes/queri
 2. **`{}` props are Ruby, not JavaScript.** `<Badge label={@post.title} />`
    evaluates `@post.title` as a Ruby expression: no JS ternaries, no `{...spread}`.
    A quoted value (`title="Hi"`) is a plain string; a bare attribute is `true`.
-3. **One action, two response shapes.** A `Ruact::Server` non-GET action
-   answers JSON — its instance variables, or `204`, or `{"$redirect": path}` —
-   when the request's `Accept` header is exactly `application/json`, which is
-   what every generated-accessor call sends (including
-   `<form action={createPost}>`). Any other request shape renders normally
-   (a Flight stream for client-side navigation, an HTML page otherwise). You
-   cannot infer the response shape from the controller body alone — the
-   caller picks it.
-4. **`ruact_errors` requires fall-through.** On a function call's failed-save
-   branch, call `ruact_errors(@post)` and let the action END — the implicit
-   render injects `errors: { attribute: [messages] }` into the JSON (an explicit
-   `render` opts out). On a page form, `ruact_errors(@post)` then
-   `render :new, status: :unprocessable_entity` re-renders the page through ruact
-   (view: `errors={ruact_errors}`); `redirect_to` instead carries them via flash.
+3. **One action, two response shapes.** A `Ruact::Server` non-GET action answers
+   JSON — its instance variables, or `204`, or `{"$redirect": path}` — when the
+   request's `Accept` header is exactly `application/json`, which every
+   generated-accessor call sends (`<form action={createPost}>` too). Any other
+   request renders normally (Flight for client-side navigation, HTML otherwise).
+   The caller picks the shape, not the controller body.
+4. **`ruact_errors` requires fall-through.** On a function call's failed-save branch,
+   call `ruact_errors(@post)` and let the action END: the implicit render injects
+   `errors: { attribute: [messages] }` into the JSON (an explicit `render` opts out).
+   On a page form, `ruact_errors(@post)` then `render :new, status: :unprocessable_entity`
+   re-renders the page through ruact (view: `errors={ruact_errors}`); `redirect_to`
+   carries them via flash instead. A bare `<form action={fn}>` drops the result and
+   resets the fields even on a failed save: use `useActionState` with each field's
+   `defaultValue` from the submitted `FormData`, or `onSubmit` + `preventDefault()`.
 5. **Accessor names are derived, not declared.** `posts#create` → `createPost`,
    `posts#publish_all` → `publishAllPosts`; query methods camelCase the same
    way (`search_users` → `searchUsers`). Collisions fail loudly at boot;
