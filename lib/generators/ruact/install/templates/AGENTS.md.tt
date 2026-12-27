@@ -98,9 +98,9 @@ READ IT instead of simulating the name generation. Regenerate after routes/queri
    `errors: { attribute: [messages] }` into the JSON (an explicit `render` opts out). An `@post`
    is returned too, and without `ruact_props` it raises under `strict_serialization` (a 500).
    On a page form, `ruact_errors(@post)` then `render :new, status: :unprocessable_entity`
-   (view: `errors={ruact_errors}`); `redirect_to` carries them via flash instead. A resolved
-   `<form action={fn}>` call (`useActionState` too) drops its result and resets the fields:
-   submit in `onSubmit` + `preventDefault()`, and catch a rejected call (403, 413, no answer).
+   (view: `errors={ruact_errors}`); `redirect_to` carries them via flash instead. A resolved form
+   action (`useActionState`'s too) resets the fields, and a bare `<form action={fn}>` drops its
+   result: submit in `onSubmit` + `preventDefault()`, and catch a rejected call (403, 413, no answer).
 5. **Accessor names are derived, not declared.** `posts#create` → `createPost`,
    `posts#publish_all` → `publishAllPosts`; query methods camelCase the same
    way (`search_users` → `searchUsers`). Collisions fail loudly at boot;
