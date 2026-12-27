@@ -145,6 +145,12 @@ export function _makeServerFunction(descriptor) {
   //   undefined → fall back to the app-wide `runtimeOptions.autoRevalidate`;
   //   true/false → an explicit per-call decision that WINS over the global (D5).
   const invoke = async function (callArgs, refreshOverride) {
+    // Issue #148 — a <Form> calling this function hands it a record of its own
+    // call (see `formCallSlot`): taken here, before the first await, so no
+    // other call can take it.
+    const formCall = formCallSlot;
+    formCallSlot = null;
+    if (formCall) formCall.seen = true;
     if (callArgs.length > 2) {
       throw new TypeError(
         `ruact server function ${method} ${path} called with ${callArgs.length} arguments — ` +
@@ -154,8 +160,14 @@ export function _makeServerFunction(descriptor) {
     const args = pickWirePayload(callArgs);
     const url = interpolatePath(path, segments, args);
     // AC4 — a failed mutation throws HERE, before any refresh is sequenced.
-    const parsed = await ruactInvoke({ method, url, args, label: path });
-    const { value, redirected } = followRedirect(parsed);
+    const { value: parsed, json } = await ruactInvoke({ method, url, args, label: path });
+    const { value, redirected, fullLoad } = followRedirect(parsed);
+    if (formCall) {
+      formCall.answered = true;
+      formCall.value = value;
+      formCall.json = json;
+      formCall.fullLoad = fullLoad;
+    }
     // AC2 — redirect wins: the destination already re-renders; skip the refresh.
     if (redirected) return value;
     const refresh =
@@ -557,6 +569,17 @@ export async function revalidate(path) {
 // router's for a form it hands to the browser.
 const FORM_LEFT_MS = 10_000;
 
+// Issue #148 — the record of the call a <Form> is making. The form sets it just
+// around its synchronous `action(formData)` call; the first server function
+// that runs inside takes it (`_makeServerFunction`'s invoker) and writes there
+// what only it knows: whether the answer was JSON, whether it redirected with
+// a full load, and the answer itself, before any refresh. So the form reads
+// its own call, never another one in flight, and what the function resolves
+// for any other caller does not change. An action that reaches the server
+// function only after an await of its own leaves the record unseen; the form
+// then judges by the value, as it can.
+let formCallSlot = null;
+
 // No messages. A map without a prototype, so `errors.constructor` reads
 // nothing, as any attribute without messages does.
 const NO_ERRORS = Object.freeze(Object.create(null));
@@ -590,11 +613,18 @@ const NO_ERRORS = Object.freeze(Object.create(null));
  *   - A rejected call (an error status, no answer) or a 2xx answer that is not
  *     JSON is a failure: the input stays, `failure` says whether the record may
  *     already be saved (no status, a 408 or a 5xx) or the request was refused,
- *     and the form shows that message itself unless `showFailure={false}`.
+ *     and the form shows that message itself unless `showFailure={false}`. An
+ *     answer with messages whose refresh (`withRefresh`, `autoRevalidate`)
+ *     then fails still shows its messages.
  *
  * While a request is in flight `processing` is true, the form is `aria-busy`,
  * and another submit sends nothing. `data-turbo-confirm` on the form or on the
  * clicked button (the button's first) is asked before anything is sent.
+ *
+ * Only this form's own submit is handled: a form rendered in a portal from the
+ * children (whose submit React bubbles up here) and a dialog submit
+ * (`method="dialog"`, `formmethod="dialog"`) are left to themselves and to the
+ * browser.
  *
  * @param {object} props
  * @returns {import("react").ReactElement}
@@ -653,17 +683,33 @@ export function Form({ action, children, onSuccess, resetOnSuccess = false, show
 
   async function send(formData) {
     const loadsBefore = fullLoadRedirects;
+    const call = { seen: false, answered: false, value: undefined, json: false, fullLoad: false };
     let result;
     try {
-      result = await action(formData);
+      let pending;
+      formCallSlot = call;
+      try {
+        pending = action(formData);
+      } finally {
+        formCallSlot = null;
+      }
+      result = await pending;
       // A 2xx whose body is not JSON (a proxy's page, a captive portal)
-      // resolves as its text: the server did not confirm the save.
-      if (typeof result === "string") {
+      // resolves as its text: the server did not confirm the save. A JSON
+      // string (`render json: "ok"`) is an answer. Unseen, a string is taken
+      // as the text it most likely is.
+      if (call.seen ? call.answered && !call.json && typeof result === "string" : typeof result === "string") {
         throw new Error("ruact <Form>: the save answered with a body that is not JSON");
       }
     } catch (error) {
-      const refused = error instanceof RuactActionError && error.status === 422 ? errorsOf(error.body) : null;
+      // The answer carried messages and what failed came after it (the
+      // refresh of `withRefresh` / `autoRevalidate`): the messages stand.
+      const answeredInvalid = call.answered ? errorsOf(call.value) : null;
+      const refused =
+        answeredInvalid ??
+        (error instanceof RuactActionError && error.status === 422 ? errorsOf(error.body) : null);
       if (refused) {
+        if (answeredInvalid) globalThis.console?.error?.(error);
         setErrors(refused);
       } else {
         globalThis.console?.error?.(error);
@@ -692,7 +738,9 @@ export function Form({ action, children, onSuccess, resetOnSuccess = false, show
         else globalThis.console?.error?.(error);
       }
     }
-    if (fullLoadRedirects !== loadsBefore) {
+    // Its own call redirected with a full load. Unseen, any full-load redirect
+    // during the save counts: staying busy is the side that never sends twice.
+    if (call.seen ? call.fullLoad : fullLoadRedirects !== loadsBefore) {
       stayBusyWhileLeaving();
       return;
     }
@@ -701,10 +749,15 @@ export function Form({ action, children, onSuccess, resetOnSuccess = false, show
   }
 
   function handleSubmit(event) {
-    event.preventDefault();
-    if (inFlight.current) return;
+    // React bubbles a submit through portals: a form rendered in a portal from
+    // the children is not this one, and is left to itself.
+    if (event.target !== event.currentTarget) return;
     const form = event.currentTarget;
     const submitter = event.nativeEvent?.submitter ?? null;
+    // A dialog submit closes its dialog and sends nothing: the browser's.
+    if (submitsToDialog(form, submitter)) return;
+    event.preventDefault();
+    if (inFlight.current) return;
     const question = confirmationOf(form, submitter);
     if (question !== null && !window.confirm(question)) return;
 
@@ -739,14 +792,37 @@ function confirmationOf(form, submitter) {
   return null;
 }
 
+// Whether a submit is a dialog's: the clicked button's `formmethod` when it has
+// one, else the form's `method`. The property when it is a string (a field
+// named "method" shadows `form.method`), else the attribute.
+function submitsToDialog(form, submitter) {
+  let method;
+  if (submitter?.hasAttribute?.("formmethod")) {
+    method = typeof submitter.formMethod === "string" ? submitter.formMethod : submitter.getAttribute("formmethod");
+  } else {
+    method = typeof form.method === "string" ? form.method : form.getAttribute("method");
+  }
+  return String(method ?? "").trim().toLowerCase() === "dialog";
+}
+
 // The fields as the browser would submit them, the clicked button's name and
-// value included (the router builds its body the same way).
+// value included (the router builds its body the same way). A browser without
+// `new FormData(form, submitter)` ignores the second argument: the pair is
+// then added at the end, once. (An image button's coordinates are not.)
 function formDataOf(form, submitter) {
+  let data;
   try {
-    return submitter ? new FormData(form, submitter) : new FormData(form);
+    data = submitter ? new FormData(form, submitter) : new FormData(form);
   } catch {
     return new FormData(form);
   }
+  const name = submitter?.name;
+  if (typeof name === "string" && name !== "" && submitter.type !== "image") {
+    const value = typeof submitter.value === "string" ? submitter.value : "";
+    const count = (entries) => entries.getAll(name).filter((entry) => entry === value).length;
+    if (count(data) === count(new FormData(form))) data.append(name, value);
+  }
+  return data;
 }
 
 // The validation messages of an answer, by attribute, or null when it carries
@@ -813,6 +889,7 @@ export const __internals = {
 // mutation path: FormData branching, CSRF injection, `redirect: "error"`,
 // text-first parsing, and structured `RuactActionError`. The only parameters
 // are the verb + URL + the wire payload + a human label for errors.
+// Resolves `{ value, json }`: the parsed answer and whether its body was JSON.
 async function ruactInvoke({ method, url, args, label }) {
   const init = buildFetchInit(args, method);
   let response;
@@ -832,7 +909,7 @@ async function ruactInvoke({ method, url, args, label }) {
     const body = await safeParseBody(response);
     throw new RuactActionError({ name: label, status: response.status, body, response });
   }
-  return parseResponse(response);
+  return readResponse(response);
 }
 
 // Story 9.5 — the GET fetch core for queries. Mirrors `ruactInvoke`'s
@@ -961,22 +1038,25 @@ function followRedirect(parsed) {
     !Array.isArray(parsed) &&
     typeof parsed.$redirect === "string"
   ) {
-    navigateTo(parsed.$redirect);
-    return { value: null, redirected: true };
+    const fullLoad = navigateTo(parsed.$redirect);
+    return { value: null, redirected: true, fullLoad };
   }
-  return { value: parsed, redirected: false };
+  return { value: parsed, redirected: false, fullLoad: false };
 }
 
 // Issue #148 — how many redirects this page has handed to the browser as a full
-// load. `<Form>` reads it around its call: a save that moved the count is
-// leaving the page, so the form stays busy until the page is gone.
+// load. A `<Form>` knows of its own call's redirect from the call itself; it
+// reads this count only for an action that reached the server function after
+// an await of its own (then any full-load redirect during the save counts).
 let fullLoadRedirects = 0;
 
+// Follows a redirect. Returns true when it handed it to the browser as a full
+// load (the page is leaving), false when a router followed it in place.
 function navigateTo(target) {
   const nav = typeof globalThis !== "undefined" ? globalThis.__ruact_navigate : undefined;
   if (typeof nav === "function") {
     nav(target);
-    return;
+    return false;
   }
   // No router installed — hard-navigate so the redirect is never silently
   // dropped (mirrors `revalidate()`'s loud-by-default stance, but a redirect
@@ -984,7 +1064,9 @@ function navigateTo(target) {
   if (typeof window !== "undefined" && window.location && typeof window.location.assign === "function") {
     fullLoadRedirects += 1;
     window.location.assign(target);
+    return true;
   }
+  return false;
 }
 
 function buildFetchInit(args, method = "POST") {
@@ -1057,6 +1139,13 @@ function resolveCsrfToken() {
 }
 
 async function parseResponse(response) {
+  return (await readResponse(response)).value;
+}
+
+// `parseResponse`, also telling whether the body was JSON (`json`): a 2xx whose
+// body is not resolves as its text, and only `<Form>` needs to tell the two
+// apart (Issue #148).
+async function readResponse(response) {
   // Re-run-2 (2026-05-14) — read the response as TEXT first, then attempt
   // JSON parse if the body is non-empty AND the Content-Type indicates
   // JSON. This handles ALL empty-body cases (`head :no_content` (204),
@@ -1064,7 +1153,7 @@ async function parseResponse(response) {
   // uniformly: empty body → null, regardless of Content-Type. Earlier
   // versions parsed JSON eagerly and failed `SyntaxError` on these.
   const text = await response.text();
-  if (text.length === 0) return null;
+  if (text.length === 0) return { value: null, json: false };
   // Re-run-3 (2026-05-15) — Content-Type matching is case-insensitive
   // per RFC 9110 §8.3.1 (`Application/JSON` and `application/json` are
   // the same media type).
@@ -1074,9 +1163,9 @@ async function parseResponse(response) {
   // `application/json` and any `+json` suffix.
   const contentType = (response.headers.get("Content-Type") || "").toLowerCase();
   if (/^application\/(json|.*\+json)\b/.test(contentType)) {
-    return JSON.parse(text);
+    return { value: JSON.parse(text), json: true };
   }
-  return text;
+  return { value: text, json: false };
 }
 
 async function safeParseBody(response) {

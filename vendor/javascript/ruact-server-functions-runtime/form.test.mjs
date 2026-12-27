@@ -8,8 +8,9 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { act, cleanup, render } from "@testing-library/react";
 import { createElement as h, Fragment, useState } from "react";
+import { createPortal } from "react-dom";
 
-import { Form, RuactActionError, _makeServerFunction } from "./index.js";
+import { Form, RuactActionError, _makeServerFunction, withRefresh } from "./index.js";
 
 let originalFetch;
 let originalNavigate;
@@ -18,6 +19,7 @@ beforeEach(() => {
   originalFetch = globalThis.fetch;
   originalNavigate = globalThis.__ruact_navigate;
   delete globalThis.__ruact_navigate;
+  delete globalThis.__ruact_revalidate;
 });
 
 afterEach(() => {
@@ -26,7 +28,9 @@ afterEach(() => {
   if (originalNavigate === undefined) delete globalThis.__ruact_navigate;
   else globalThis.__ruact_navigate = originalNavigate;
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   vi.useRealTimers();
+  delete globalThis.__ruact_revalidate;
   if (window.location.hash) history.replaceState(null, "", window.location.pathname);
 });
 
@@ -42,12 +46,28 @@ function deferred() {
 }
 
 function jsonResponse(body, { status = 200 } = {}) {
+  return textResponse(JSON.stringify(body), { status, contentType: "application/json" });
+}
+
+function textResponse(text, { status = 200, contentType = "text/html" } = {}) {
   return {
     ok: status >= 200 && status < 300,
     status,
-    headers: { get: (n) => (n.toLowerCase() === "content-type" ? "application/json" : null) },
-    text: () => Promise.resolve(JSON.stringify(body)),
+    headers: { get: (n) => (n.toLowerCase() === "content-type" ? contentType : null) },
+    text: () => Promise.resolve(text),
   };
+}
+
+// Records every native submit that reaches the document, and stops the ones
+// left to the browser (jsdom would try to navigate).
+function watchNativeSubmits() {
+  const seen = [];
+  const listener = (event) => {
+    seen.push({ target: event.target, prevented: event.defaultPrevented });
+    event.preventDefault();
+  };
+  document.addEventListener("submit", listener);
+  return { seen, stop: () => document.removeEventListener("submit", listener) };
 }
 
 // The fields of the verification table: a text input, a textarea, a select
@@ -464,6 +484,11 @@ describe("Issue #148 — success", () => {
   });
 
   it("restores the fields only after onSuccess has finished, with the defaults it brought", async () => {
+    // Three values: the default at mount ("Old"), the default onSuccess brings
+    // ("New"), and what the user picked ("Typed"). Only a reset after
+    // onSuccess, by rendering the fields anew, ends on "New": a reset before
+    // onSuccess keeps "Old" (React applies a select's defaultValue at mount
+    // only), form.reset() goes back to "Old", and no reset keeps "Typed".
     const done = deferred();
     let setDefault;
     function Page() {
@@ -486,6 +511,7 @@ describe("Issue #148 — success", () => {
               { name: "title", defaultValue: title, "data-testid": "kind" },
               h("option", { value: "Old" }, "Old"),
               h("option", { value: "New" }, "New"),
+              h("option", { value: "Typed" }, "Typed"),
             ),
             h("span", { "data-testid": "processing" }, String(processing)),
             h("button", { "data-testid": "save" }, "Save"),
@@ -494,16 +520,17 @@ describe("Issue #148 — success", () => {
     }
     const view = render(h(Page));
     const get = (id) => view.getByTestId(id);
-    get("kind").value = "New";
+    get("kind").value = "Typed";
 
     await submit(get("form"), get("save"));
     await settle();
     // onSuccess still running: still processing, fields untouched.
     expect(get("processing").textContent).toBe("true");
-    expect(get("kind").value).toBe("New");
+    expect(get("kind").value).toBe("Typed");
 
     // What onSuccess refreshes (a revalidate()) lands before the reset.
     await act(async () => setDefault("New"));
+    expect(get("kind").value).toBe("Typed");
     await act(async () => done.resolve());
     await settle();
 
@@ -608,5 +635,286 @@ describe("Issue #148 — a save that redirects", () => {
 
     expect(navigate).toHaveBeenCalledWith("/posts/1");
     expect(get("processing").textContent).toBe("false");
+  });
+});
+
+describe("Issue #148 — a dialog submit is the browser's", () => {
+  it("leaves a formmethod=dialog button to the browser: nothing sent, nothing asked, not prevented", async () => {
+    const action = vi.fn().mockResolvedValue({});
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const native = watchNativeSubmits();
+    const { form, get } = renderForm({ action, "data-turbo-confirm": "Sure?" }, (state) =>
+      h(
+        Fragment,
+        null,
+        fields(state),
+        h("button", { formMethod: "dialog", value: "cancel", "data-testid": "cancel" }, "Cancel"),
+      ),
+    );
+
+    await submit(form, get("cancel"));
+    await settle();
+    native.stop();
+
+    expect(action).not.toHaveBeenCalled();
+    expect(confirm).not.toHaveBeenCalled();
+    expect(native.seen).toHaveLength(1);
+    expect(native.seen[0].prevented).toBe(false);
+    expect(get("processing").textContent).toBe("false");
+
+    // The save button of the same form still saves.
+    await submit(form, get("save"));
+    await settle();
+    expect(action).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves every submit of a method=dialog form to the browser", async () => {
+    const action = vi.fn().mockResolvedValue({});
+    const native = watchNativeSubmits();
+    const { form, get } = renderForm({ action, method: "dialog" });
+
+    await submit(form, get("save"));
+    await settle();
+    native.stop();
+
+    expect(action).not.toHaveBeenCalled();
+    expect(native.seen[0].prevented).toBe(false);
+  });
+
+  it("saves when a button's formmethod overrides a method=dialog form", async () => {
+    const action = vi.fn().mockResolvedValue({});
+    const { form } = renderForm({ action, method: "dialog" }, () =>
+      h("button", { formMethod: "post", "data-testid": "post" }, "Save"),
+    );
+
+    await submit(form, form.querySelector("button"));
+    await settle();
+
+    expect(action).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("Issue #148 — only the submitted form acts", () => {
+  it("leaves a plain form portaled out of its children alone", async () => {
+    const action = vi.fn().mockResolvedValue({});
+    const native = watchNativeSubmits();
+    const { form, get, getByTestId } = renderForm({ action }, (state) =>
+      h(
+        Fragment,
+        null,
+        fields(state),
+        createPortal(
+          h(
+            "form",
+            { "data-testid": "inner" },
+            h("input", { name: "q", defaultValue: "search" }),
+            h("button", { "data-testid": "inner-save" }, "Search"),
+          ),
+          document.body,
+        ),
+      ),
+    );
+    fill(get);
+
+    await submit(getByTestId("inner"), getByTestId("inner-save"));
+    await settle();
+    native.stop();
+
+    expect(action).not.toHaveBeenCalled();
+    expect(native.seen).toHaveLength(1);
+    expect(native.seen[0].target).toBe(getByTestId("inner"));
+    expect(native.seen[0].prevented).toBe(false);
+    expect(get("processing").textContent).toBe("false");
+    expect(form.hasAttribute("aria-busy")).toBe(false);
+  });
+
+  it("lets a Form portaled out of another Form's children send only its own fields", async () => {
+    const outer = vi.fn().mockResolvedValue({});
+    const inner = vi.fn().mockResolvedValue({});
+    const { get, getByTestId } = renderForm({ action: outer }, (state) =>
+      h(
+        Fragment,
+        null,
+        fields(state),
+        createPortal(
+          h(
+            Form,
+            { action: inner, "data-testid": "inner" },
+            h("input", { name: "comment[body]", defaultValue: "Nice" }),
+            h("button", { "data-testid": "inner-save" }, "Comment"),
+          ),
+          document.body,
+        ),
+      ),
+    );
+    fill(get);
+
+    await submit(getByTestId("inner"), getByTestId("inner-save"));
+    await settle();
+
+    expect(outer).not.toHaveBeenCalled();
+    expect(inner).toHaveBeenCalledTimes(1);
+    expect(Object.fromEntries(inner.mock.calls[0][0].entries())).toEqual({ "comment[body]": "Nice" });
+  });
+});
+
+describe("Issue #148 — what the form knows of its own call", () => {
+  beforeEach(() => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+
+  it("finishes and resets when another call redirects while its own save is in flight", async () => {
+    const own = deferred();
+    globalThis.fetch = vi.fn((url) =>
+      url === "/posts" ? own.promise : Promise.resolve(jsonResponse({ $redirect: "#elsewhere" })),
+    );
+    const createPost = _makeServerFunction({ method: "POST", path: "/posts", segments: [] });
+    const archive = _makeServerFunction({ method: "POST", path: "/archive", segments: [] });
+    const onSuccess = vi.fn();
+    const { form, get } = renderForm({ action: createPost, onSuccess, resetOnSuccess: true });
+    fill(get);
+
+    await submit(form, get("save"));
+    expect(get("processing").textContent).toBe("true");
+    // Another component's call redirects (in full) meanwhile.
+    await act(async () => {
+      await archive({});
+    });
+    expect(window.location.hash).toBe("#elsewhere");
+
+    await act(async () => own.resolve(jsonResponse({ id: 1 })));
+    await settle();
+
+    expect(onSuccess).toHaveBeenCalledWith({ id: 1 });
+    expect(get("processing").textContent).toBe("false");
+    // resetOnSuccess ran: its own save did not redirect.
+    expect(get("title").value).toBe("");
+    expect(get("draft").checked).toBe(false);
+  });
+
+  it("stays busy for an action that reaches the server function after an await of its own and redirects", async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue(jsonResponse({ $redirect: "#saved" }));
+    const createPost = _makeServerFunction({ method: "POST", path: "/posts", segments: [] });
+    const action = async (formData) => {
+      await Promise.resolve();
+      return createPost(formData);
+    };
+    const { form, get } = renderForm({ action });
+
+    await submit(form, get("save"));
+    await settle();
+
+    expect(window.location.hash).toBe("#saved");
+    expect(get("processing").textContent).toBe("true");
+  });
+
+  it("treats a JSON string answer as a success, and a 2xx answer that is not JSON as unconfirmed", async () => {
+    const createPost = _makeServerFunction({ method: "POST", path: "/posts", segments: [] });
+    const onSuccess = vi.fn();
+    const { form, get, queryByRole } = renderForm({ action: createPost, onSuccess });
+
+    globalThis.fetch = vi.fn().mockResolvedValue(jsonResponse("ok"));
+    await submit(form, get("save"));
+    await settle();
+    expect(onSuccess).toHaveBeenCalledWith("ok");
+    expect(queryByRole("alert")).toBeNull();
+    expect(get("failure").textContent).toBe("none");
+
+    globalThis.fetch = vi.fn().mockResolvedValue(textResponse("<html>captive portal</html>"));
+    await submit(form, get("save"));
+    await settle();
+    expect(onSuccess).toHaveBeenCalledTimes(1);
+    expect(get("failure").textContent).toBe("null|true");
+    expect(queryByRole("alert").textContent).toMatch(/did not confirm the save/);
+  });
+
+  it("leaves what any other caller of the server function receives as it was", async () => {
+    const createPost = _makeServerFunction({ method: "POST", path: "/posts", segments: [] });
+    globalThis.fetch = vi.fn().mockResolvedValue(jsonResponse("ok"));
+    await expect(createPost({})).resolves.toBe("ok");
+    globalThis.fetch = vi.fn().mockResolvedValue(textResponse("<html>portal</html>"));
+    await expect(createPost({})).resolves.toBe("<html>portal</html>");
+    globalThis.fetch = vi.fn().mockResolvedValue(jsonResponse({ errors: { title: ["short"] } }));
+    globalThis.__ruact_revalidate = vi.fn().mockRejectedValue(new Error("refresh failed"));
+    await expect(withRefresh(createPost)({})).rejects.toThrow("refresh failed");
+  });
+
+  it("shows the messages of an answer whose refresh then fails (withRefresh)", async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue(jsonResponse({ errors: { title: ["Title is too short"] } }));
+    globalThis.__ruact_revalidate = vi.fn().mockRejectedValue(new Error("refresh failed"));
+    const createPost = withRefresh(_makeServerFunction({ method: "POST", path: "/posts", segments: [] }));
+    const onSuccess = vi.fn();
+    const { form, get, queryByRole } = renderForm({ action: createPost, onSuccess });
+    fill(get);
+
+    await submit(form, get("save"));
+    await settle();
+
+    expect(globalThis.__ruact_revalidate).toHaveBeenCalledTimes(1);
+    expect(get("title-errors").textContent).toBe("Title is too short");
+    expect(get("failure").textContent).toBe("none");
+    expect(queryByRole("alert")).toBeNull();
+    expect(onSuccess).not.toHaveBeenCalled();
+    expectFilled(get);
+    expect(get("processing").textContent).toBe("false");
+  });
+
+  it("treats a 500 whose body carries an errors map as a failure, not as messages", async () => {
+    const action = vi.fn().mockRejectedValue(
+      new RuactActionError({ name: "/posts", status: 500, body: { errors: { title: ["is taken"] } }, response: null }),
+    );
+    const { form, get, getByRole } = renderForm({ action });
+    fill(get);
+
+    await submit(form, get("save"));
+    await settle();
+
+    expect(get("title-errors").textContent).toBe("");
+    expect(get("failure").textContent).toBe("500|true");
+    expect(getByRole("alert").textContent).toBe(
+      "The server answered 500: it may already be saved. Check before you send it again.",
+    );
+    expectFilled(get);
+  });
+});
+
+describe("Issue #148 — the clicked button goes with the fields", () => {
+  it("sends the button's name and value once where FormData takes the submitter", async () => {
+    const action = vi.fn().mockResolvedValue({});
+    const { form, get } = renderForm({ action });
+
+    await submit(form, get("save"));
+    await settle();
+
+    expect(action.mock.calls[0][0].getAll("commit")).toEqual(["Save"]);
+  });
+
+  it("sends them once where FormData ignores the submitter argument (an older browser)", async () => {
+    const NativeFormData = globalThis.FormData;
+    // An older browser: `new FormData(form, submitter)` is `new FormData(form)`.
+    class FormDataWithoutSubmitter extends NativeFormData {
+      constructor(form) {
+        super(form);
+      }
+    }
+    vi.stubGlobal("FormData", FormDataWithoutSubmitter);
+    const action = vi.fn().mockResolvedValue({});
+    const { form, get } = renderForm({ action }, (state) =>
+      h(
+        Fragment,
+        null,
+        fields(state),
+        h("button", { name: "intent", value: "publish", "data-testid": "publish" }, "Publish"),
+      ),
+    );
+    fill(get);
+
+    await submit(form, get("publish"));
+    await settle();
+
+    const sent = action.mock.calls[0][0];
+    expect(sent.getAll("intent")).toEqual(["publish"]);
+    expect(sent.has("commit")).toBe(false);
+    expect(sent.get("post[title]")).toBe("Hi");
   });
 });

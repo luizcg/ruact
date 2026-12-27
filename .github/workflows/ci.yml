@@ -188,6 +188,9 @@ jobs:
         working-directory: vendor/javascript/ruact-server-functions-runtime
         run: npm install --no-audit --no-fund
       - name: Run vitest (codegen + Ruby↔JS parity + runtime + Flight conformance, both client builds)
+        # Includes `generated-form-typecheck.test.mjs`: the rendered
+        # `.ruact/` files plus a `<Form>` component run through `tsc` in a
+        # temporary app layout, under the install's tsconfig and a minimal one.
         run: npm test
       - name: Run the runtime's React tests (useQuery, Form)
         # The runtime package's own suite: its jsdom tests (`usequery.test.mjs`,

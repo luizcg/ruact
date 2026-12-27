@@ -282,7 +282,10 @@ export type FormProps = Omit<FormHTMLAttributes<HTMLFormElement>, "action" | "on
  * Issue #148 — a form that saves through a server function. It sends the
  * fields as `FormData` from `onSubmit`, so no field is reset, gives its
  * children the validation messages, the pending state and the failure, sends
- * once at a time, asks `data-turbo-confirm`, and follows a redirect.
+ * once at a time, asks `data-turbo-confirm`, and follows a redirect. The
+ * clicked button's name and value go with the fields. A dialog submit
+ * (`method="dialog"`, `formmethod="dialog"`) and a form rendered in a portal
+ * from the children are left alone.
  *
  *     <Form action={createPost}>
  *       {({ errors, processing }) => (
