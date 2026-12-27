@@ -106,6 +106,7 @@ module Ruact
           allow(SnapshotWriter).to receive(:write_if_changed!)
           allow(Snapshot).to receive(:generate_v2!)
           allow(Codegen).to receive(:generate_ts!)
+          allow(Codegen).to receive(:generate_runtime_types!)
           allow(File).to receive(:write).and_call_original
 
           as_json(combined_route_set)
@@ -113,6 +114,7 @@ module Ruact
           expect(SnapshotWriter).not_to have_received(:write_if_changed!)
           expect(Snapshot).not_to have_received(:generate_v2!)
           expect(Codegen).not_to have_received(:generate_ts!)
+          expect(Codegen).not_to have_received(:generate_runtime_types!)
           expect(File).not_to have_received(:write)
         end
       end

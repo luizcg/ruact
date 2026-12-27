@@ -55,8 +55,10 @@ module Ruact
       # at route-draw so the failure surfaces during boot, not at first request.
       # Story 9.5 added `_makeQuery` (the v2 query import) and `useQuery` (the
       # query hook re-export) to this list. Story 9.9 removed `_makeRef` (the
-      # demolished v1 runtime export).
+      # demolished v1 runtime export). Issue #148 added `Form` (the component
+      # re-export).
       RESERVED_BY_RUACT = %w[
+        Form
         _makeQuery
         _makeServerFunction
         revalidate

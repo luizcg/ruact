@@ -6,6 +6,12 @@
 // The runtime accepts a wider `FormData` argument as well as the conservative
 // `Record<string, unknown>` shape; the FormData branch fires through the
 // `<form action={fn}>` wiring.
+//
+// Issue #148 — `Form` is a React component, so its props are typed with
+// React's own types: an app that type-checks its components has them
+// (`@types/react`).
+
+import type { FormHTMLAttributes, ReactElement, ReactNode } from "react";
 
 /**
  * Re-run-3 (2026-05-15), refined Re-run-4 (2026-05-15) — local alias
@@ -218,3 +224,74 @@ export class RuactActionError extends Error {
   readonly body: unknown;
   readonly response: RuactResponse;
 }
+
+/**
+ * Issue #148 — the validation messages a save sent back, by attribute, as Rails
+ * names them (`title`, `base`): `{ title: ["Title is too short (minimum is 5
+ * characters)"] }`. An attribute without messages reads `undefined`.
+ */
+export type FormErrors = { readonly [attribute: string]: string[] | undefined };
+
+/**
+ * Issue #148 — a request that failed. `mayBeSaved` is true when the server may
+ * have saved the record before the failure (no answer, an answer that could
+ * not be read, a 408 or a 5xx); false when it refused the request (any other
+ * error status). `message` says so in a sentence; `<Form>` shows it unless
+ * `showFailure={false}`.
+ */
+export interface FormFailure {
+  readonly message: string;
+  readonly status: number | null;
+  readonly mayBeSaved: boolean;
+  readonly error: unknown;
+}
+
+/** Issue #148 — what `<Form>` gives a children function on every render. */
+export interface FormState {
+  /** The messages of the last save, by attribute; `{}` when there are none. */
+  readonly errors: FormErrors;
+  /** True while a request is in flight. Another submit then sends nothing. */
+  readonly processing: boolean;
+  /** The last request's failure, or null. */
+  readonly failure: FormFailure | null;
+}
+
+/**
+ * Issue #148 — the props of `<Form>`: those of a `<form>` element, but for
+ * `action`, which is the server function, and `onSubmit`, which the component
+ * owns.
+ */
+export type FormProps = Omit<FormHTMLAttributes<HTMLFormElement>, "action" | "onSubmit" | "children"> & {
+  /** The server function the form's fields are sent to, as `FormData`. */
+  action: (formData: RuactFormData) => Promise<unknown>;
+  /** The fields, or a function of the form's state that renders them. */
+  children?: ReactNode | ((state: FormState) => ReactNode);
+  /**
+   * Called after a save that succeeded, with the action's answer: its JSON, or
+   * `null` (a `204`, a redirect). A promise it returns is awaited before the
+   * form is free again.
+   */
+  onSuccess?: (result: unknown) => unknown;
+  /** After a save that succeeded (and `onSuccess`), render the fields anew from their initial values. Off by default. */
+  resetOnSuccess?: boolean;
+  /** Set to `false` to show no failure message of the form's own. Default `true`. */
+  showFailure?: boolean;
+};
+
+/**
+ * Issue #148 — a form that saves through a server function. It sends the
+ * fields as `FormData` from `onSubmit`, so no field is reset, gives its
+ * children the validation messages, the pending state and the failure, sends
+ * once at a time, asks `data-turbo-confirm`, and follows a redirect.
+ *
+ *     <Form action={createPost}>
+ *       {({ errors, processing }) => (
+ *         <>
+ *           <input name="post[title]" />
+ *           {errors.title}
+ *           <button disabled={processing}>Save</button>
+ *         </>
+ *       )}
+ *     </Form>
+ */
+export function Form(props: FormProps): ReactElement;

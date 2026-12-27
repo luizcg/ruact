@@ -1,0 +1,612 @@
+// @vitest-environment jsdom
+//
+// Issue #148 — the `<Form>` component: a form that saves through a server
+// function and gives its children the validation messages, the pending state
+// and the failure of a request. Runs under jsdom so the submit goes through
+// React's own `onSubmit`, with the browser's `FormData` and submitter.
+
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { act, cleanup, render } from "@testing-library/react";
+import { createElement as h, Fragment, useState } from "react";
+
+import { Form, RuactActionError, _makeServerFunction } from "./index.js";
+
+let originalFetch;
+let originalNavigate;
+
+beforeEach(() => {
+  originalFetch = globalThis.fetch;
+  originalNavigate = globalThis.__ruact_navigate;
+  delete globalThis.__ruact_navigate;
+});
+
+afterEach(() => {
+  cleanup();
+  globalThis.fetch = originalFetch;
+  if (originalNavigate === undefined) delete globalThis.__ruact_navigate;
+  else globalThis.__ruact_navigate = originalNavigate;
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+  if (window.location.hash) history.replaceState(null, "", window.location.pathname);
+});
+
+// A promise the test settles by hand, so a request can stay in flight.
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function jsonResponse(body, { status = 200 } = {}) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (n) => (n.toLowerCase() === "content-type" ? "application/json" : null) },
+    text: () => Promise.resolve(JSON.stringify(body)),
+  };
+}
+
+// The fields of the verification table: a text input, a textarea, a select
+// and a checkbox, plus a named submit button.
+function fields({ errors, processing, failure }) {
+  return h(
+    Fragment,
+    null,
+    h("input", { name: "post[title]", "data-testid": "title" }),
+    h("span", { "data-testid": "title-errors" }, errors["post.title"] ?? errors.title),
+    h("textarea", { name: "post[body]", "data-testid": "body" }),
+    h(
+      "select",
+      { name: "post[kind]", "data-testid": "kind", defaultValue: "article" },
+      h("option", { value: "article" }, "Article"),
+      h("option", { value: "note" }, "Note"),
+    ),
+    h("input", { type: "checkbox", name: "post[draft]", value: "1", "data-testid": "draft" }),
+    h("span", { "data-testid": "processing" }, String(processing)),
+    h("span", { "data-testid": "failure" }, failure ? `${failure.status}|${failure.mayBeSaved}` : "none"),
+    h("button", { name: "commit", value: "Save", "data-testid": "save" }, "Save"),
+  );
+}
+
+function renderForm(props = {}, children = fields) {
+  const view = render(h(Form, { "data-testid": "form", ...props }, children));
+  const get = (id) => view.getByTestId(id);
+  return { ...view, get, form: get("form") };
+}
+
+function fill(get) {
+  get("title").value = "Hi";
+  get("body").value = "Body typed";
+  get("kind").value = "note";
+  get("draft").checked = true;
+}
+
+function expectFilled(get) {
+  expect(get("title").value).toBe("Hi");
+  expect(get("body").value).toBe("Body typed");
+  expect(get("kind").value).toBe("note");
+  expect(get("draft").checked).toBe(true);
+}
+
+async function submit(form, submitter) {
+  await act(async () => {
+    form.requestSubmit(submitter);
+  });
+}
+
+async function settle() {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+describe("Issue #148 — Form sends the form to the server function", () => {
+  it("sends every named field and the clicked button as FormData, and the page does not submit itself", async () => {
+    const action = vi.fn().mockResolvedValue({});
+    const nativeSubmits = vi.fn();
+    const { form, get } = renderForm({ action });
+    document.addEventListener("submit", nativeSubmits);
+    fill(get);
+
+    await submit(form, get("save"));
+    await settle();
+    document.removeEventListener("submit", nativeSubmits);
+
+    expect(action).toHaveBeenCalledTimes(1);
+    const sent = action.mock.calls[0][0];
+    expect(sent).toBeInstanceOf(FormData);
+    expect(Object.fromEntries(sent.entries())).toEqual({
+      "post[title]": "Hi",
+      "post[body]": "Body typed",
+      "post[kind]": "note",
+      "post[draft]": "1",
+      commit: "Save",
+    });
+    // The event reached the document already prevented: the router leaves it.
+    expect(nativeSubmits.mock.calls[0][0].defaultPrevented).toBe(true);
+  });
+
+  it("sends no value for an unchecked checkbox", async () => {
+    const action = vi.fn().mockResolvedValue({});
+    const { form, get } = renderForm({ action });
+
+    await submit(form, get("save"));
+    await settle();
+
+    expect(action.mock.calls[0][0].has("post[draft]")).toBe(false);
+  });
+
+  it("renders plain children as well as a children function", async () => {
+    const view = render(h(Form, { action: vi.fn() }, h("input", { name: "title", "data-testid": "plain" })));
+    expect(view.getByTestId("plain").tagName).toBe("INPUT");
+  });
+
+  it("throws at render when the action is not a function", () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(() => render(h(Form, { action: undefined }, null))).toThrow(/needs an action/);
+  });
+});
+
+describe("Issue #148 — a save that fails validation", () => {
+  it("keeps every field as typed and gives the children the messages by attribute", async () => {
+    const action = vi.fn().mockResolvedValue({ errors: { title: ["Title is too short (minimum is 5 characters)"] } });
+    const onSuccess = vi.fn();
+    const { form, get } = renderForm({ action, onSuccess, resetOnSuccess: true });
+    fill(get);
+
+    await submit(form, get("save"));
+    await settle();
+
+    expect(get("title-errors").textContent).toBe("Title is too short (minimum is 5 characters)");
+    expectFilled(get);
+    expect(get("failure").textContent).toBe("none");
+    expect(get("processing").textContent).toBe("false");
+    expect(onSuccess).not.toHaveBeenCalled();
+  });
+
+  it("gives the messages as arrays, a single string wrapped, and ignores empty entries", async () => {
+    const seen = [];
+    const action = vi.fn().mockResolvedValue({ errors: { title: "can't be blank", body: [], base: ["Closed"] } });
+    const { form } = renderForm({ action }, (state) => {
+      seen.push(state.errors);
+      return h("button", null, "Save");
+    });
+
+    await submit(form, form.querySelector("button"));
+    await settle();
+
+    const last = seen[seen.length - 1];
+    expect(last.title).toEqual(["can't be blank"]);
+    expect(last.base).toEqual(["Closed"]);
+    expect(last.body).toBeUndefined();
+    // Only the map's own keys: a field named like an Object member reads nothing.
+    expect(last.constructor).toBeUndefined();
+  });
+
+  it("treats an empty errors map as a success", async () => {
+    const onSuccess = vi.fn();
+    const action = vi.fn().mockResolvedValue({ errors: {} });
+    const { form, get } = renderForm({ action, onSuccess });
+
+    await submit(form, get("save"));
+    await settle();
+
+    expect(onSuccess).toHaveBeenCalledWith({ errors: {} });
+  });
+
+  it("drops the messages of an earlier save when the next one succeeds", async () => {
+    const action = vi
+      .fn()
+      .mockResolvedValueOnce({ errors: { title: ["Title is too short"] } })
+      .mockResolvedValueOnce({ id: 1 });
+    const { form, get } = renderForm({ action });
+
+    await submit(form, get("save"));
+    await settle();
+    expect(get("title-errors").textContent).toBe("Title is too short");
+
+    await submit(form, get("save"));
+    await settle();
+    expect(get("title-errors").textContent).toBe("");
+  });
+
+  it("shows the messages of a 422 that carries an errors map", async () => {
+    const action = vi.fn().mockRejectedValue(
+      new RuactActionError({ name: "/posts", status: 422, body: { errors: { title: ["is taken"] } }, response: null }),
+    );
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { form, get } = renderForm({ action });
+    fill(get);
+
+    await submit(form, get("save"));
+    await settle();
+
+    expect(get("title-errors").textContent).toBe("is taken");
+    expect(get("failure").textContent).toBe("none");
+    expectFilled(get);
+  });
+});
+
+describe("Issue #148 — one request at a time", () => {
+  it("reports processing and aria-busy while the request is in flight", async () => {
+    const pending = deferred();
+    const action = vi.fn(() => pending.promise);
+    const { form, get } = renderForm({ action });
+
+    await submit(form, get("save"));
+    expect(get("processing").textContent).toBe("true");
+    expect(form.getAttribute("aria-busy")).toBe("true");
+
+    await act(async () => pending.resolve({}));
+    await settle();
+    expect(get("processing").textContent).toBe("false");
+    expect(form.hasAttribute("aria-busy")).toBe(false);
+  });
+
+  it("sends nothing on a second submit while the first is in flight, even in the same tick", async () => {
+    const pending = deferred();
+    const action = vi.fn(() => pending.promise);
+    const { form, get } = renderForm({ action });
+
+    await act(async () => {
+      form.requestSubmit(get("save"));
+      form.requestSubmit(get("save"));
+    });
+    await submit(form, get("save"));
+    expect(action).toHaveBeenCalledTimes(1);
+
+    await act(async () => pending.resolve({}));
+    await settle();
+    await submit(form, get("save"));
+    expect(action).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not ask the confirmation again for a submit while one is in flight", async () => {
+    const pending = deferred();
+    const action = vi.fn(() => pending.promise);
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const { form, get } = renderForm({ action, "data-turbo-confirm": "Sure?" });
+
+    await submit(form, get("save"));
+    await submit(form, get("save"));
+
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(action).toHaveBeenCalledTimes(1);
+    await act(async () => pending.resolve({}));
+  });
+});
+
+describe("Issue #148 — a request that fails", () => {
+  beforeEach(() => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+
+  it.each([
+    [500, true, "The server answered 500: it may already be saved. Check before you send it again."],
+    [408, true, "The server answered 408: it may already be saved. Check before you send it again."],
+    [503, true, "The server answered 503: it may already be saved. Check before you send it again."],
+    [422, false, "The server rejected the request (status 422)."],
+    [403, false, "The server rejected the request (status 403)."],
+    [413, false, "The server rejected the request (status 413)."],
+  ])("status %i: keeps the input, says whether it may be saved, and shows its own message", async (status, mayBeSaved, message) => {
+    const action = vi.fn().mockRejectedValue(
+      new RuactActionError({ name: "/posts", status, body: { error_class: "Boom" }, response: null }),
+    );
+    const { form, get, getByRole } = renderForm({ action });
+    fill(get);
+
+    await submit(form, get("save"));
+    await settle();
+
+    expectFilled(get);
+    expect(get("failure").textContent).toBe(`${status}|${mayBeSaved}`);
+    expect(getByRole("alert").textContent).toBe(message);
+    expect(get("processing").textContent).toBe("false");
+  });
+
+  it("says the save may be done when no answer came back", async () => {
+    const action = vi.fn().mockRejectedValue(new Error("ruact action :/posts request failed: Failed to fetch"));
+    const { form, get, getByRole } = renderForm({ action });
+
+    await submit(form, get("save"));
+    await settle();
+
+    expect(get("failure").textContent).toBe("null|true");
+    expect(getByRole("alert").textContent).toBe(
+      "The server did not confirm the save: it may already be saved. Check before you send it again.",
+    );
+  });
+
+  it("treats a 2xx answer that is not JSON as unconfirmed", async () => {
+    const onSuccess = vi.fn();
+    const action = vi.fn().mockResolvedValue("<html>captive portal</html>");
+    const { form, get, getByRole } = renderForm({ action, onSuccess });
+
+    await submit(form, get("save"));
+    await settle();
+
+    expect(get("failure").textContent).toBe("null|true");
+    expect(getByRole("alert").textContent).toMatch(/did not confirm the save/);
+    expect(onSuccess).not.toHaveBeenCalled();
+  });
+
+  it("gives the failure to the children and shows no message of its own with showFailure={false}", async () => {
+    const action = vi.fn().mockRejectedValue(
+      new RuactActionError({ name: "/posts", status: 500, body: null, response: null }),
+    );
+    const { form, get, queryByRole } = renderForm({ action, showFailure: false });
+
+    await submit(form, get("save"));
+    await settle();
+
+    expect(get("failure").textContent).toBe("500|true");
+    expect(queryByRole("alert")).toBeNull();
+  });
+
+  it("drops the messages of an earlier save, and the failure once the next submit starts", async () => {
+    const pending = deferred();
+    const action = vi
+      .fn()
+      .mockResolvedValueOnce({ errors: { title: ["Title is too short"] } })
+      .mockRejectedValueOnce(new Error("network"))
+      .mockImplementationOnce(() => pending.promise);
+    const { form, get, queryByRole } = renderForm({ action });
+
+    await submit(form, get("save"));
+    await settle();
+    await submit(form, get("save"));
+    await settle();
+    expect(get("title-errors").textContent).toBe("");
+    expect(queryByRole("alert")).not.toBeNull();
+
+    await submit(form, get("save"));
+    expect(queryByRole("alert")).toBeNull();
+    await act(async () => pending.resolve({}));
+  });
+});
+
+describe("Issue #148 — confirmation", () => {
+  it("asks the form's data-turbo-confirm and sends nothing when cancelled", async () => {
+    const action = vi.fn().mockResolvedValue({});
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    const { form, get } = renderForm({ action, "data-turbo-confirm": "Delete it?" });
+
+    await submit(form, get("save"));
+    await settle();
+
+    expect(confirm).toHaveBeenCalledWith("Delete it?");
+    expect(action).not.toHaveBeenCalled();
+    expect(get("processing").textContent).toBe("false");
+  });
+
+  it("sends when confirmed, and the button's question wins over the form's", async () => {
+    const action = vi.fn().mockResolvedValue({});
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const { form } = renderForm({ action, "data-turbo-confirm": "Form?" }, () =>
+      h("button", { "data-turbo-confirm": "Button?" }, "Go"),
+    );
+
+    await submit(form, form.querySelector("button"));
+    await settle();
+
+    expect(confirm).toHaveBeenCalledWith("Button?");
+    expect(action).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks nothing without the attribute", async () => {
+    const confirm = vi.spyOn(window, "confirm");
+    const action = vi.fn().mockResolvedValue({});
+    const { form, get } = renderForm({ action });
+
+    await submit(form, get("save"));
+
+    expect(confirm).not.toHaveBeenCalled();
+  });
+});
+
+describe("Issue #148 — success", () => {
+  it("calls onSuccess with the result and keeps the fields without resetOnSuccess", async () => {
+    const onSuccess = vi.fn();
+    const action = vi.fn().mockResolvedValue({ comment: { id: 7 } });
+    const { form, get } = renderForm({ action, onSuccess });
+    fill(get);
+
+    await submit(form, get("save"));
+    await settle();
+
+    expect(onSuccess).toHaveBeenCalledWith({ comment: { id: 7 } });
+    expectFilled(get);
+  });
+
+  it("calls onSuccess with null for a 204", async () => {
+    const onSuccess = vi.fn();
+    const action = vi.fn().mockResolvedValue(null);
+    const { form, get } = renderForm({ action, onSuccess });
+
+    await submit(form, get("save"));
+    await settle();
+
+    expect(onSuccess).toHaveBeenCalledWith(null);
+  });
+
+  it("restores the initial fields after a success with resetOnSuccess", async () => {
+    const action = vi.fn().mockResolvedValue({});
+    const { form, get } = renderForm({ action, resetOnSuccess: true }, (state) =>
+      h(
+        Fragment,
+        null,
+        h("input", { name: "title", defaultValue: "Draft", "data-testid": "title" }),
+        h(
+          "select",
+          { name: "kind", defaultValue: "article", "data-testid": "kind" },
+          h("option", { value: "article" }, "Article"),
+          h("option", { value: "note" }, "Note"),
+        ),
+        h("input", { type: "checkbox", name: "draft", "data-testid": "draft" }),
+        h("span", { "data-testid": "processing" }, String(state.processing)),
+        h("button", { "data-testid": "save" }, "Save"),
+      ),
+    );
+    get("title").value = "Typed";
+    get("kind").value = "note";
+    get("draft").checked = true;
+
+    await submit(form, get("save"));
+    await settle();
+
+    expect(get("title").value).toBe("Draft");
+    expect(get("kind").value).toBe("article");
+    expect(get("draft").checked).toBe(false);
+  });
+
+  it("restores the fields only after onSuccess has finished, with the defaults it brought", async () => {
+    const done = deferred();
+    let setDefault;
+    function Page() {
+      const [title, setTitle] = useState("Old");
+      setDefault = setTitle;
+      return h(
+        Form,
+        {
+          action: () => Promise.resolve({}),
+          resetOnSuccess: true,
+          "data-testid": "form",
+          onSuccess: () => done.promise,
+        },
+        ({ processing }) =>
+          h(
+            Fragment,
+            null,
+            h(
+              "select",
+              { name: "title", defaultValue: title, "data-testid": "kind" },
+              h("option", { value: "Old" }, "Old"),
+              h("option", { value: "New" }, "New"),
+            ),
+            h("span", { "data-testid": "processing" }, String(processing)),
+            h("button", { "data-testid": "save" }, "Save"),
+          ),
+      );
+    }
+    const view = render(h(Page));
+    const get = (id) => view.getByTestId(id);
+    get("kind").value = "New";
+
+    await submit(get("form"), get("save"));
+    await settle();
+    // onSuccess still running: still processing, fields untouched.
+    expect(get("processing").textContent).toBe("true");
+    expect(get("kind").value).toBe("New");
+
+    // What onSuccess refreshes (a revalidate()) lands before the reset.
+    await act(async () => setDefault("New"));
+    await act(async () => done.resolve());
+    await settle();
+
+    expect(get("processing").textContent).toBe("false");
+    expect(get("kind").value).toBe("New");
+  });
+
+  it("reports an onSuccess that throws and still finishes the save", async () => {
+    const reported = vi.fn();
+    const originalReport = globalThis.reportError;
+    globalThis.reportError = reported;
+    try {
+      const boom = new Error("toast failed");
+      const action = vi.fn().mockResolvedValue({});
+      const { form, get, queryByRole } = renderForm({
+        action,
+        onSuccess: () => {
+          throw boom;
+        },
+      });
+
+      await submit(form, get("save"));
+      await settle();
+
+      expect(reported).toHaveBeenCalledWith(boom);
+      expect(get("processing").textContent).toBe("false");
+      expect(queryByRole("alert")).toBeNull();
+    } finally {
+      globalThis.reportError = originalReport;
+    }
+  });
+});
+
+describe("Issue #148 — a save that redirects", () => {
+  function redirectingFetch(target) {
+    globalThis.fetch = vi.fn().mockResolvedValue(jsonResponse({ $redirect: target }));
+  }
+
+  it("follows the redirect and stays busy while the page leaves", async () => {
+    redirectingFetch("#saved");
+    const createPost = _makeServerFunction({ method: "POST", path: "/posts", segments: [] });
+    const onSuccess = vi.fn();
+    const { form, get } = renderForm({ action: createPost, onSuccess, resetOnSuccess: true });
+    fill(get);
+
+    await submit(form, get("save"));
+    await settle();
+
+    // Without a router the runtime loads the target in full.
+    expect(window.location.hash).toBe("#saved");
+    expect(onSuccess).toHaveBeenCalledWith(null);
+    expect(get("processing").textContent).toBe("true");
+    // Not reset: the next page replaces this one.
+    expectFilled(get);
+
+    await submit(form, get("save"));
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("gives the form back when the page comes back from the back-forward cache", async () => {
+    redirectingFetch("#saved");
+    const createPost = _makeServerFunction({ method: "POST", path: "/posts", segments: [] });
+    const { form, get } = renderForm({ action: createPost });
+
+    await submit(form, get("save"));
+    await settle();
+    expect(get("processing").textContent).toBe("true");
+
+    await act(async () => {
+      window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+    });
+    expect(get("processing").textContent).toBe("false");
+  });
+
+  it("gives the form back when the page is still there after the hand-off delay", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    redirectingFetch("#saved");
+    const createPost = _makeServerFunction({ method: "POST", path: "/posts", segments: [] });
+    const { form, get } = renderForm({ action: createPost });
+
+    await submit(form, get("save"));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(get("processing").textContent).toBe("true");
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    expect(get("processing").textContent).toBe("false");
+  });
+
+  it("finishes as a plain success when a router followed the redirect in place", async () => {
+    redirectingFetch("/posts/1");
+    const navigate = vi.fn();
+    globalThis.__ruact_navigate = navigate;
+    const createPost = _makeServerFunction({ method: "POST", path: "/posts", segments: [] });
+    const { form, get } = renderForm({ action: createPost });
+
+    await submit(form, get("save"));
+    await settle();
+
+    expect(navigate).toHaveBeenCalledWith("/posts/1");
+    expect(get("processing").textContent).toBe("false");
+  });
+});

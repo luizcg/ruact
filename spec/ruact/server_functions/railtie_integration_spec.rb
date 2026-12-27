@@ -127,6 +127,13 @@ module Ruact
         expect(JSON.parse(File.read(real_json)).fetch("version")).to eq(2)
       end
 
+      it "writes the runtime types beside the TS, which references them (Issue #148)", :aggregate_failures do
+        write!
+        types = File.join(@tmpdir, "app/javascript/.ruact/server-functions-runtime.d.ts")
+        expect(File.read(types)).to eq(Ruact::ServerFunctions::Codegen.render_runtime_types)
+        expect(File.read(real_ts)).to include(%(/// <reference path="./server-functions-runtime.d.ts" />))
+      end
+
       it "renders _makeServerFunction calls targeting real routes into the TS" do
         write!
         ts = File.read(real_ts)
