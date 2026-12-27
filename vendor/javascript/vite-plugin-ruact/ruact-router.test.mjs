@@ -778,7 +778,10 @@ describe("ruact-router — confirmation and one submission at a time (Issue #146
     }
     getAttribute(n) { return n in this.attrs ? this.attrs[n] : null; }
     hasAttribute(n) { return n in this.attrs; }
-    set innerHTML(html) { this.childNodes = [{ nodeValue: html }]; }
+    // Markup assigned here would be parsed by a browser: recorded, so a test can
+    // tell it from text.
+    set innerHTML(html) { this.markup = html; this.childNodes = [{ nodeValue: html }]; }
+    set textContent(text) { this.childNodes = [{ nodeValue: String(text) }]; }
     replaceChildren(...nodes) { this.childNodes = nodes; }
     get label() { return this.tagName === "INPUT" ? this.value : this.childNodes.map((n) => n.nodeValue).join(""); }
   }
@@ -1207,6 +1210,314 @@ describe("ruact-router — confirmation and one submission at a time (Issue #146
       await settle();
       expect(input.value).toBe("Saving...");
       expect(fields).toEqual([["commit", "Create"]]);
+    });
+  });
+
+  // Every way a form's answer can end, each hop of a redirect included.
+  describe("busy until the answer is on screen, or the page is left", () => {
+    const redirect = (to) => respond({ body: `0:{"redirectUrl":"${to}","redirectType":"push"}\n` });
+
+    it("stays busy through two redirects, until the last page is on screen", async () => {
+      const form = new dom.FakeForm({ action: "/posts", method: "post" });
+      const button = new FakeButton();
+      const destination = deferred();
+      fetch
+        .mockResolvedValueOnce(redirect("/posts/9"))
+        .mockResolvedValueOnce(redirect("/posts/9/edit"))
+        .mockReturnValueOnce(destination.promise);
+
+      submit(dom.listeners, form, button);
+      await settle();
+      expect(fetch.mock.calls.map((c) => c[0])).toEqual(["/posts", "/posts/9", "/posts/9/edit"]);
+      expect(button.disabled).toBe(true);
+      submit(dom.listeners, form, button);
+      await settle();
+      expect(fetch).toHaveBeenCalledTimes(3);
+
+      destination.resolve(respond({ body: page, url: `${ORIGIN}/posts/9/edit` }));
+      await settle();
+      expect(onNavigate).toHaveBeenCalledTimes(1);
+      expect(button.disabled).toBe(false);
+      expect(form.hasAttribute("aria-busy")).toBe(false);
+    });
+
+    it("keeps a GET form busy through the redirect it is answered with", async () => {
+      const form = new dom.FakeForm({ action: "/search", method: "get" });
+      const button = new FakeButton();
+      const destination = deferred();
+      fetch
+        .mockResolvedValueOnce(redirect("/results"))
+        .mockReturnValueOnce(destination.promise);
+
+      submit(dom.listeners, form, button);
+      await settle();
+      expect(fetch.mock.calls.map((c) => c[0])).toEqual(["/search", "/results"]);
+      expect(button.disabled).toBe(true);
+      submit(dom.listeners, form, button);
+      await settle();
+      expect(fetch).toHaveBeenCalledTimes(2);
+
+      destination.resolve(respond({ body: page, url: `${ORIGIN}/results` }));
+      await settle();
+      expect(onNavigate).toHaveBeenCalledTimes(1);
+      expect(button.disabled).toBe(false);
+    });
+
+    // The old document stays on screen until the browser has the next one: a
+    // second click there would send the form again.
+    it.each([
+      ["a POST redirected to a page that is not ruact's", "post",
+        [redirect("/posts/9"), respond({ contentType: "text/html", boundary: "native", url: `${ORIGIN}/posts/9` })]],
+      ["a POST redirected to a non-Flight page", "post",
+        [redirect("/posts/9"), respond({ contentType: "text/html", body: "<p>x</p>", url: `${ORIGIN}/posts/9` })]],
+      ["a POST whose fetch was redirected to a page that is not ruact's", "post",
+        [{ ...respond({ contentType: "text/html", boundary: "native", url: `${ORIGIN}/posts/9` }), redirected: true }]],
+      ["a GET answered by a page that is not ruact's", "get",
+        [respond({ contentType: "text/html", boundary: "native", url: `${ORIGIN}/search` })]],
+      ["a GET answered with a non-Flight page", "get",
+        [respond({ contentType: "text/html", body: "<p>x</p>", url: `${ORIGIN}/search` })]],
+    ])("stays busy when %s loads the page in full", async (_label, method, answers) => {
+      const form = new dom.FakeForm({ action: "/search", method });
+      const button = new FakeButton({ "data-turbo-submits-with": "Saving..." });
+      answers.forEach((answer) => fetch.mockResolvedValueOnce(answer));
+
+      submit(dom.listeners, form, button);
+      await settle();
+      expect(location.assign).toHaveBeenCalledTimes(1);
+      expect(button.disabled).toBe(true);
+      expect(button.label).toBe("Saving...");
+      expect(form.getAttribute("aria-busy")).toBe("true");
+
+      submit(dom.listeners, form, button);
+      await settle();
+      expect(fetch).toHaveBeenCalledTimes(answers.length);
+    });
+
+    it("gets a streamed page's form back with the first rows, while the stream is still open", async () => {
+      const form = new dom.FakeForm({ action: "/posts", method: "post" });
+      const button = new FakeButton({ "data-turbo-submits-with": "Saving..." });
+      let stream;
+      const body = new ReadableStream({
+        start(controller) {
+          stream = controller;
+          controller.enqueue(new TextEncoder().encode(page));
+        },
+      });
+      fetch.mockResolvedValue({ ...respond({ body: page }), body });
+
+      submit(dom.listeners, form, button);
+      await settle();
+      expect(onNavigate).toHaveBeenCalledTimes(1);
+      expect(button.disabled).toBe(false);
+      expect(button.label).toBe("Create");
+      expect(form.hasAttribute("aria-busy")).toBe(false);
+      stream.close();
+      await settle();
+    });
+  });
+
+  // A request in flight: the form sends nothing more, whichever button the
+  // second submit came through, the router's or the browser's to send.
+  describe("a second submit through a button the router leaves to the browser", () => {
+    it("is stopped while the form's request is in flight", async () => {
+      const form = new dom.FakeForm({ action: "/posts", method: "post", "data-turbo-confirm": "Sure?" });
+      fetch.mockReturnValue(new Promise(() => {}));
+
+      submit(dom.listeners, form, new FakeButton());
+      const blank = new FakeButton({ formTarget: "_blank", formtarget: "_blank" });
+      const second = submit(dom.listeners, form, blank);
+      const elsewhere = new FakeButton({ formAction: "https://elsewhere.example/posts", formaction: "https://elsewhere.example/posts" });
+      const third = submit(dom.listeners, form, elsewhere);
+      await settle();
+
+      expect(second.defaultPrevented).toBe(true);
+      expect(third.defaultPrevented).toBe(true);
+      expect(window.confirm).toHaveBeenCalledTimes(1);
+      expect(fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it("still lets a button that closes the dialog close it", async () => {
+      const form = new dom.FakeForm({ action: "/posts", method: "post" });
+      fetch.mockReturnValue(new Promise(() => {}));
+
+      submit(dom.listeners, form, new FakeButton());
+      const close = submit(dom.listeners, form, new FakeButton({ formMethod: "dialog", formmethod: "dialog" }));
+
+      expect(close.defaultPrevented).toBe(false);
+      expect(fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it("is the browser's again once the request settled", async () => {
+      const form = new dom.FakeForm({ action: "/posts", method: "post" });
+      fetch.mockResolvedValue(respond({ body: page }));
+
+      submit(dom.listeners, form, new FakeButton());
+      await settle();
+      const blank = submit(dom.listeners, form, new FakeButton({ formTarget: "_blank", formtarget: "_blank" }));
+
+      expect(blank.defaultPrevented).toBe(false);
+      expect(fetch).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  // A download or a 204 leaves the page in place after a native submit: the
+  // form comes back after a while, without a reload.
+  describe("a form handed to the browser", () => {
+    const fakeSettle = async () => {
+      for (let i = 0; i < 5; i += 1) await vi.advanceTimersByTimeAsync(0);
+    };
+
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      vi.spyOn(HTMLFormElement.prototype, "submit").mockImplementation(() => {});
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it.each([
+      ["a native submit", [respond({ contentType: "text/plain", boundary: "native" })]],
+      ["a full load", [{ ...respond({ contentType: "text/html", boundary: "native", url: `${ORIGIN}/posts/9` }), redirected: true }]],
+    ])("is released after 10 seconds when the page is still there after %s", async (_label, answers) => {
+      const form = new dom.FakeForm({ action: "/posts", method: "post" });
+      const button = new FakeButton({ "data-turbo-submits-with": "Saving..." });
+      answers.forEach((answer) => fetch.mockResolvedValueOnce(answer));
+
+      submit(dom.listeners, form, button);
+      await fakeSettle();
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(button.disabled).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(button.disabled).toBe(false);
+      expect(button.label).toBe("Create");
+      expect(form.hasAttribute("aria-busy")).toBe(false);
+    });
+
+    it("does not release a newer submission of the same form", async () => {
+      const form = new dom.FakeForm({ action: "/posts", method: "post" });
+      const button = new FakeButton();
+      fetch
+        .mockResolvedValueOnce(respond({ contentType: "text/plain", boundary: "native" }))
+        .mockReturnValueOnce(new Promise(() => {}));
+
+      submit(dom.listeners, form, button);
+      await fakeSettle();
+      await vi.advanceTimersByTimeAsync(4_000);
+      // Back from the back-forward cache, and submitted again.
+      dom.listeners.window.pageshow.forEach((fn) => fn({ persisted: true }));
+      submit(dom.listeners, form, button);
+      await fakeSettle();
+      expect(fetch).toHaveBeenCalledTimes(2);
+
+      await vi.advanceTimersByTimeAsync(6_000);
+      expect(button.disabled).toBe(true);
+      expect(form.getAttribute("aria-busy")).toBe("true");
+    });
+
+    it("leaves no timer behind after teardown", async () => {
+      const form = new dom.FakeForm({ action: "/posts", method: "post" });
+      const button = new FakeButton();
+      fetch.mockResolvedValueOnce(respond({ contentType: "text/plain", boundary: "native" }));
+
+      submit(dom.listeners, form, button);
+      await fakeSettle();
+      expect(vi.getTimerCount()).toBe(1);
+
+      teardownRouter();
+      expect(vi.getTimerCount()).toBe(0);
+      expect(button.disabled).toBe(false);
+      setupRouter({ onNavigate, moduleRegistry: {}, onError });
+    });
+  });
+
+  it("shows data-turbo-submits-with on a <button> as text, never as markup", async () => {
+    const form = new dom.FakeForm({ action: "/posts", method: "post" });
+    const text = '<img src=x onerror="alert(1)">';
+    const button = new FakeButton({ "data-turbo-submits-with": text }, { label: "Create" });
+    const original = button.childNodes[0];
+    const answer = deferred();
+    fetch.mockReturnValue(answer.promise);
+
+    submit(dom.listeners, form, button);
+    await flush();
+    expect(button.markup).toBeUndefined();
+    expect(button.label).toBe(text);
+
+    answer.resolve(respond({ body: page }));
+    await settle();
+    expect(button.childNodes[0]).toBe(original);
+  });
+
+  // A body that cannot be built is reported like any other failure to send the
+  // form, and leaves the form as it was.
+  it.each(["post", "get"])("reports a %s form whose body cannot be built, and leaves it usable", async (method) => {
+    const form = new dom.FakeForm({ action: "/posts", method });
+    const button = new FakeButton();
+    const failure = new TypeError("not a form");
+    globalThis.FormData = class { constructor() { throw failure; } };
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      submit(dom.listeners, form, button);
+      await settle();
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+
+    expect(unhandled).toEqual([]);
+    expect(console.error).toHaveBeenCalledWith("[ruact-router] Form submission error:", failure);
+    expect(onError).toHaveBeenCalledWith(failure);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(button.disabled).toBe(false);
+    expect(form.hasAttribute("aria-busy")).toBe(false);
+  });
+
+  describe("data-turbo-confirm on the submitter alone", () => {
+    it("asks for a form the router sends", async () => {
+      const form = new dom.FakeForm({ action: "/posts/1", method: "post" });
+      fetch.mockResolvedValue(respond({ body: page }));
+
+      submit(dom.listeners, form, new FakeButton({ "data-turbo-confirm": "Button?" }));
+      await settle();
+
+      expect(window.confirm).toHaveBeenCalledWith("Button?");
+      expect(fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it("asks for a form the browser submits, and stops it when cancelled", () => {
+      const form = new dom.FakeForm({ action: "/posts/1", method: "post", "data-ruact": "false" });
+      const button = new FakeButton({ "data-turbo-confirm": "Button?" });
+      window.confirm.mockReturnValue(false);
+
+      const event = submit(dom.listeners, form, button);
+
+      expect(window.confirm).toHaveBeenCalledWith("Button?");
+      expect(event.defaultPrevented).toBe(true);
+    });
+
+    it("asks an empty one, ahead of the form's", async () => {
+      const form = new dom.FakeForm({ action: "/posts/1", method: "post", "data-turbo-confirm": "Form?" });
+      fetch.mockResolvedValue(respond({ body: page }));
+
+      submit(dom.listeners, form, new FakeButton({ "data-turbo-confirm": "" }));
+      await settle();
+
+      expect(window.confirm).toHaveBeenCalledTimes(1);
+      expect(window.confirm).toHaveBeenCalledWith("");
+    });
+
+    it("asks nothing for a <button formmethod=\"dialog\">", () => {
+      const form = new dom.FakeForm({ action: "/posts/1", method: "post", "data-turbo-confirm": "Form?" });
+      const button = new FakeButton({ formMethod: "dialog", formmethod: "dialog", "data-turbo-confirm": "Button?" });
+
+      const event = submit(dom.listeners, form, button);
+
+      expect(window.confirm).not.toHaveBeenCalled();
+      expect(event.defaultPrevented).toBe(false);
+      expect(fetch).not.toHaveBeenCalled();
     });
   });
 });
