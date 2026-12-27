@@ -205,7 +205,8 @@ module Ruact
       # liveValidation>` sends the fields the user changed; ruact runs the
       # `before_action` callbacks, then validates the record instead of running
       # the action, inside a transaction it rolls back, and answers the
-      # messages of the changed fields.
+      # messages of the changed fields. What the callbacks write stays, as for
+      # any request: `ruact_validation_request?` lets one skip a validation.
       #
       #   ruact_live_validation                 # PostsController: @post or Post.new, post_params
       #   ruact_live_validation { current_user.posts.build(post_params) }

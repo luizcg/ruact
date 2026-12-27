@@ -287,10 +287,15 @@ export type FormProps = Omit<FormHTMLAttributes<HTMLFormElement>, "action" | "on
    * value is committed (the field is left, an option or a box is picked), and
    * merge the messages into `errors`. Needs `ruact_live_validation` in the
    * controller, and an `action` that is the generated server function (or
-   * `withRefresh` of one). The request runs the `before_action` callbacks,
-   * not the action, writes nothing, sends no file, follows no redirect, sets
-   * no `processing` and shows no failure; an answer older than a later
-   * request or submit is dropped. Off by default.
+   * `withRefresh` of one). The request goes to the function's path plus
+   * `/__ruact_validate`; it runs the controller's `before_action` and
+   * `after_action` callbacks (what they write stays; they can skip it with
+   * `ruact_validation_request?`), not the action. What ruact validates is
+   * rolled back. It sends no file, follows no redirect, sets no `processing`
+   * and shows no failure; an answer older than a later request or submit is
+   * dropped. Fields of a nested collection (`[comments_attributes][0][body]`)
+   * get no live messages. Give a form reused for another record
+   * `key={record.id}`. Off by default.
    */
   liveValidation?: boolean;
 };

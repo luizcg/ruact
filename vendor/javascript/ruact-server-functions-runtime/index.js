@@ -210,17 +210,22 @@ const REFRESH_INVOKER = Symbol("ruactRefreshInvoker");
 // one, and <Form liveValidation> sends nothing through it.
 const LIVE_VALIDATOR = Symbol("ruactLiveValidator");
 
-// Issue #149 — what marks a validation request. The server needs BOTH and
-// answers it in place of the action; one alone it refuses with a 400, so a
-// header lost on the way never makes a validation a save.
+// Issue #149 — what marks a validation request. It goes to the function's
+// path plus LIVE_VALIDATION_SUFFIX, a URL an older ruact does not route (a
+// 404 there, never a save during a rolling deploy); the server takes the
+// suffix off and answers in place of the action. The header and the field (the
+// changed names) go with it: the server refuses any one of the three without
+// the others with a 400.
+const LIVE_VALIDATION_SUFFIX = "/__ruact_validate";
 const LIVE_VALIDATION_HEADER = "Ruact-Live-Validation";
 const LIVE_VALIDATION_FIELD = "_ruact_live_validation[]";
 
 /**
  * Issue #149 — asks the function's route whether the fields are valid, in
- * place of the action. Sends the form's fields without any file, marked (the
- * header and the changed field names), with the CSRF token and the
- * `defaultHeaders` a save has. Follows no redirect and refreshes nothing.
+ * place of the action. Sends the form's fields without any file to the
+ * function's path plus `/__ruact_validate`, marked (the header and the changed
+ * field names), with the CSRF token and the `defaultHeaders` a save has.
+ * Follows no redirect (an HTTP one fails the request) and refreshes nothing.
  * Resolves `{ errors, validated }` (the messages by attribute and the
  * attributes the answer covers), or null when the answer is not a validation
  * (a `204` from a controller that did not declare it, a `$redirect` of a
@@ -234,7 +239,7 @@ async function askForValidation({ method, path, segments = [] }, formData, names
     body.append(name, value);
   }
   for (const name of names) body.append(LIVE_VALIDATION_FIELD, name);
-  const url = interpolatePath(path, segments, body);
+  const url = interpolatePath(path, segments, body).replace(/\/+$/, "") + LIVE_VALIDATION_SUFFIX;
   const init = buildFetchInit(body, method);
   init.headers[LIVE_VALIDATION_HEADER] = "1";
   let response;
@@ -782,6 +787,10 @@ export function Form({
   const element = useRef(null);
   const changed = useRef(new Set());
   const latest = useRef(0);
+  // A field committed while a save is in flight is asked about once that
+  // save comes back with messages (a save that succeeded starts over).
+  const changedInFlight = useRef(false);
+  const validate = useRef(null);
   const validator = liveValidation && typeof action[LIVE_VALIDATOR] === "function" ? action[LIVE_VALIDATOR] : null;
   const userRef = formProps.ref;
   const setElement = useCallback(
@@ -809,14 +818,7 @@ export function Form({
     // element, so a portal's fields (React bubbles their events through the
     // tree, the DOM does not) are not heard, and a field must belong to this
     // form, not to a form nested in it.
-    const onChange = (event) => {
-      const field = event.target;
-      if (!field || field.form !== form) return;
-      const name = field.name;
-      if (typeof name !== "string" || name === "" || field.type === "file") return;
-      changed.current.add(name);
-      // A save in flight answers for every field.
-      if (inFlight.current) return;
+    const ask = () => {
       const request = ++latest.current;
       validator(new FormData(form), [...changed.current]).then(
         (answer) => {
@@ -828,9 +830,34 @@ export function Form({
         },
       );
     };
+    const onChange = (event) => {
+      const field = event.target;
+      if (!field || field.form !== form) return;
+      const name = field.name;
+      if (typeof name !== "string" || name === "" || field.type === "file") return;
+      changed.current.add(name);
+      // Not while a save is in flight: asked once it comes back with messages.
+      if (inFlight.current) {
+        changedInFlight.current = true;
+        return;
+      }
+      ask();
+    };
+    validate.current = ask;
     form.addEventListener("change", onChange);
-    return () => form.removeEventListener("change", onChange);
+    return () => {
+      form.removeEventListener("change", onChange);
+      if (validate.current === ask) validate.current = null;
+    };
   }, [liveValidation, validator]);
+
+  // A save came back with messages: the fields committed while it was in
+  // flight are asked about now, against the values the form holds.
+  const validateChangedInFlight = () => {
+    if (!changedInFlight.current) return;
+    changedInFlight.current = false;
+    validate.current?.();
+  };
 
   const finish = () => {
     inFlight.current = false;
@@ -883,6 +910,7 @@ export function Form({
         globalThis.console?.error?.(error);
         setErrors(answeredInvalid);
         finish();
+        validateChangedInFlight();
         return;
       }
       if (save && error === save.refreshError) {
@@ -896,6 +924,7 @@ export function Form({
         if (refused) {
           setErrors(refused);
           finish();
+          validateChangedInFlight();
         } else {
           fail(error);
         }
@@ -916,11 +945,13 @@ export function Form({
     if (invalid) {
       setErrors(invalid);
       finish();
+      validateChangedInFlight();
       return;
     }
 
     setErrors(NO_ERRORS);
     changed.current.clear();
+    changedInFlight.current = false;
     if (typeof onSuccess === "function") {
       try {
         await onSuccess(result);
@@ -955,8 +986,10 @@ export function Form({
     if (question !== null && !window.confirm(question)) return;
 
     const formData = formDataOf(form, submitter);
-    // A validation answer older than this submit is dropped.
+    // A validation answer older than this submit is dropped; this submit
+    // answers for every field committed so far.
     latest.current += 1;
+    changedInFlight.current = false;
     inFlight.current = true;
     setProcessing(true);
     setFailure(null);

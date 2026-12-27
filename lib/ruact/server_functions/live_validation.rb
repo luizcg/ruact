@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 require_relative "validation_errors"
+require_relative "live_validation_path"
+require_relative "live_validation_rollback"
 
 module Ruact
   module ServerFunctions
@@ -15,20 +17,29 @@ module Ruact
     #     # ruact_live_validation { current_user.posts.build(post_params) }
     #   end
     #
-    # A validation request carries TWO marks, and needs both: the header
-    # `Ruact-Live-Validation: 1` and the body field `_ruact_live_validation[]`
-    # (the names of the fields the user changed). {#send_action} — the only
-    # way to the action, reached after the `before_action` callbacks — never
-    # calls the action when either mark is there: both answer the validation;
-    # one alone is refused with a 400. So a normal save, which carries neither
-    # (a browser form cannot send the header), is never taken for a validation,
-    # and a validation whose header is lost on the way still carries the body
-    # field, which travels with the very data the action would save: it is
-    # refused, never saved.
+    # A validation request goes to the function's path plus
+    # `/__ruact_validate`, which {LiveValidationPath::Middleware} takes off
+    # and marks in the Rack env: that mark, which no header or parameter can
+    # set, is what makes it a validation. An older ruact routes that URL
+    # nowhere and answers 404, so a page built with this one never saves
+    # through a validation during a rolling deploy.
     #
-    # The record is looked up, assigned and validated inside a transaction
-    # that is always rolled back, so nothing it writes stays: a `has_many` ids
-    # assignment on a saved record, a callback that writes, a block that saves.
+    # It also carries the header `Ruact-Live-Validation: 1` and the body field
+    # `_ruact_live_validation[]` (the names of the fields the user changed).
+    # {#send_action} — the only way to the action, reached after the
+    # `before_action` callbacks — never calls the action when the request
+    # carries any of the three: all three answer the validation; any other mix
+    # is refused with a 400. A normal save carries none (a browser form cannot
+    # send the header, nor reach the suffixed URL as a save).
+    #
+    # What ruact or the block builds and validates runs inside a transaction
+    # that is always rolled back, on every database of the current role, so
+    # nothing it writes stays: a `has_many` ids assignment on a saved record, a
+    # callback of the model that writes, a block that saves. The controller's
+    # own `before_action` and `after_action` callbacks run outside it, as for
+    # any request: what they write stays. {#ruact_validation_request?} lets
+    # one skip a validation (`after_action :verify_authorized, unless:
+    # :ruact_validation_request?`).
     module LiveValidation
       # The header a validation request carries, and its only value.
       HEADER = "Ruact-Live-Validation"
@@ -41,23 +52,36 @@ module Ruact
 
       # The attributes whose messages an input name shows, as Rails keys them:
       #
-      #   title                               → title
-      #   post[title]                         → title
-      #   post[tag_ids][]                     → tag_ids, tags
-      #   post[author_id]                     → author_id, author
-      #   post[comments_attributes][0][body]  → comments.body
+      #   title                                             → title
+      #   post[title]                                       → title
+      #   post[tag_ids][]                                   → tag_ids, tags
+      #   post[author_id]                                   → author_id, author
+      #   post[author_attributes][name]                     → author.name
+      #   post[author_attributes][address_attributes][city] → author.address.city
+      #   post[comments_attributes][0][body]                → (none)
       #
-      # `base` is the record as a whole, never a field's.
+      # A field of a collection (an index, or any key under `*_attributes`
+      # that is not one itself) gets none: Rails keys every row's messages
+      # the same (`comments.body`), so a row the user did not touch would mark
+      # the one they filled. Its messages show after a submit. `base` is the
+      # record as a whole, never a field's.
       #
       # @param name [String] an input's `name`
       # @return [Array<String>]
       def self.attributes_for(name)
-        segments = name.to_s.scan(/[^\[\]]+/).grep_v(/\A\d+\z/)
-        return [] if segments.empty?
+        segments = name.to_s.scan(/[^\[\]]+/)
+        return [] if segments.empty? || segments.any? { |segment| segment.match?(/\A\d+\z/) }
 
         attribute = segments.last
-        nested = segments[0...-1].reverse.find { |segment| segment.end_with?("_attributes") }
-        prefix = nested ? "#{nested.delete_suffix('_attributes')}." : ""
+        nested = []
+        segments[0...-1].each do |segment|
+          if segment.end_with?("_attributes")
+            nested << segment.delete_suffix("_attributes")
+          elsif nested.any?
+            return [] # a row's key: a collection
+          end
+        end
+        prefix = nested.map { |association| "#{association}." }.join
         keys = [attribute]
         if attribute.end_with?("_ids")
           keys << attribute.delete_suffix("_ids").pluralize
@@ -73,6 +97,18 @@ module Ruact
         names.flat_map { |name| attributes_for(name) }.uniq
       end
 
+      # True when ruact answers this request in place of the action: a live
+      # validation, or a request it refuses for carrying only part of one. The
+      # action never runs then. For the controller's own callbacks:
+      #
+      #   after_action :verify_authorized, unless: :ruact_validation_request?
+      #   rate_limit to: 10, within: 3.minutes, only: :create, unless: :ruact_validation_request?
+      #
+      # @return [Boolean]
+      def ruact_validation_request?
+        __ruact_live_validation_marks != :none
+      end
+
       private
 
       def send_action(...)
@@ -86,14 +122,22 @@ module Ruact
       end
 
       # :none when the request carries no mark; the changed field names when it
-      # carries both, well formed; a Symbol naming what is wrong otherwise.
+      # carries all three, well formed; a Symbol naming what is wrong otherwise.
       def __ruact_live_validation_marks
+        return @__ruact_live_validation_marks if defined?(@__ruact_live_validation_marks)
+
+        @__ruact_live_validation_marks = __ruact_read_live_validation_marks
+      end
+
+      def __ruact_read_live_validation_marks
+        routed = LiveValidationPath.marked?(request.env)
         header = request.headers[HEADER]
-        names = __ruact_live_validation_names
-        return :none if header.nil? && names.nil?
-        return :header_only if names.nil?
-        return :field_only if header.nil?
+        present, names = __ruact_live_validation_names
+        return :none unless routed || header || present
+        return :not_the_validation_url unless routed
+        return :header_missing if header.nil?
         return :header_value unless header == "1"
+        return :field_missing unless present
         return :get if request.get? || request.head?
 
         list = names.is_a?(String) ? [names] : names
@@ -102,22 +146,24 @@ module Ruact
         list
       end
 
-      # The body field as the request sent it (the query string counts too, so
-      # a mark there is never ignored), nil when absent. A body that cannot be
-      # parsed carries no field ruact can read: without the header the request
-      # goes on as it would have, with it it is refused.
+      # `[present, value]` of the body field as the request sent it (the query
+      # string counts too, so a mark there is never ignored; a key with no
+      # value is present). A body that cannot be parsed carries no field ruact
+      # can read: an unmarked request goes on as it would have, a marked one is
+      # refused.
       def __ruact_live_validation_names
         [request.request_parameters, request.query_parameters].each do |source|
-          return source[PARAM] if source.key?(PARAM)
+          return [true, source[PARAM]] if source.key?(PARAM)
         end
-        nil
+        [false, nil]
       rescue ActionController::BadRequest, ActionDispatch::Http::Parameters::ParseError
-        nil
+        [false, nil]
       end
 
       def __ruact_refuse_live_validation(reason)
-        render plain: "ruact: not a valid live validation request (#{reason}): it needs the " \
-                      "#{HEADER}: 1 header and the #{PARAM}[] field together, on a non-GET request",
+        render plain: "ruact: not a valid live validation request (#{reason}): it goes to the " \
+                      "function's path plus #{LiveValidationPath::SUFFIX}, with the #{HEADER}: 1 header " \
+                      "and the #{PARAM}[] field, on a non-GET request",
                status: :bad_request
       end
 
@@ -131,7 +177,7 @@ module Ruact
         # The block and the params method read `params` as a save would.
         params.delete(PARAM)
         attributes = LiveValidation.attributes_of(names)
-        errors = __ruact_without_writes do
+        errors = LiveValidationRollback.call do
           record = __ruact_live_validation_record(declaration)
           record.valid?
           ValidationErrors.normalize(record.errors)
@@ -194,42 +240,6 @@ module Ruact
         raise Ruact::ConfigurationError,
               "ruact_live_validation in #{self.class.name}: no model #{controller_path.classify} to " \
               "build the record from. Pass a block that returns it."
-      end
-
-      # Runs the block inside a transaction on the base pool and on every other
-      # connected pool of the current role, each rolled back however the block
-      # ends. `requires_new` makes it a savepoint inside a transaction the app
-      # already opened (an `around_action`), which a plain nested transaction
-      # would not roll back. Without Active Record, or with no pool, as is.
-      def __ruact_without_writes(&work)
-        __ruact_live_validation_pools.reverse.reduce(work) do |inner, pool|
-          -> { __ruact_rolled_back_on(pool, &inner) }
-        end.call
-      end
-
-      def __ruact_rolled_back_on(pool)
-        result = nil
-        pool.with_connection do |connection|
-          connection.transaction(requires_new: true) do
-            result = yield
-            raise ::ActiveRecord::Rollback
-          end
-        end
-        result
-      end
-
-      def __ruact_live_validation_pools
-        return [] unless defined?(::ActiveRecord::Base)
-
-        base = begin
-          ::ActiveRecord::Base.connection_pool
-        rescue ::ActiveRecord::ConnectionNotEstablished
-          nil
-        end
-        others = ::ActiveRecord::Base.connection_handler
-                                     .connection_pool_list(::ActiveRecord::Base.current_role)
-                                     .select(&:connected?)
-        [base, *others].compact.uniq
       end
 
       def __ruact_log_live_validation_unanswered(declaration)
