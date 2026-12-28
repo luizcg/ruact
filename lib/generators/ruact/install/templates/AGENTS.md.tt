@@ -93,12 +93,12 @@ READ IT instead of simulating the name generation. Regenerate after routes/queri
    generated-accessor call sends (`<form action={createPost}>` too). Any other
    request renders normally (Flight for client-side navigation, HTML otherwise).
    The caller picks the shape, not the controller body.
-4. **`ruact_errors` requires fall-through.** On a function call's failed save, call
-   `ruact_errors(post)` on a LOCAL `post` and let the action END: the implicit render injects
-   `errors: { attribute: [messages] }` into the JSON (an explicit `render` opts out). An `@post`
-   is returned too, and without `ruact_props` it raises under `strict_serialization` (a 500).
-   On a page form, `ruact_errors(@post)` then `render :new, status: :unprocessable_entity`
-   (view: `errors={ruact_errors}`); `redirect_to` carries them via flash instead. In React, use
+4. **Validation errors need fall-through.** On a function call's failed save, let the action
+   END: `redirect_to @post if @post.save` answers `errors: { attribute: [messages] }` from the
+   `@post` (left out of the JSON itself); a local needs `ruact_errors(post)`, and a call sends
+   only what it registered. An explicit `render`, `head` or `redirect_to` sends no `errors`.
+   On a page form, `render :new, status: :unprocessable_entity` (view: `errors={ruact_errors}`
+   reads the `@post`'s); `redirect_to` carries `ruact_errors(@post)` via flash. In React, use
    `<Form action={fn}>` (from `@/.ruact/server-functions`; children get `{ errors, processing }`).
    Never a form action (it resets the fields); by hand: `onSubmit` + `preventDefault()` + `catch`.
 5. **Accessor names are derived, not declared.** `posts#create` → `createPost`,

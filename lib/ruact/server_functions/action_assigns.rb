@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require_relative "record_errors"
+
 module Ruact
   module ServerFunctions
     # What a server function's JSON is made of (decision, 2026-10-03): the
@@ -17,6 +19,12 @@ module Ruact
     # a user model without `ruact_props` made every call a 500. A page
     # render's view still sees every ivar; only the function-call JSON
     # narrows.
+    #
+    # Issue #150 — and the validation errors it carries when the action did
+    # not call `ruact_errors`: those of the records the ivars hold, the
+    # callbacks' too (`set_post`, then a failed `@post.update`), except a
+    # callback's record that already had errors when the action started. A
+    # record with errors and no `ruact_props` is left out of the JSON.
     module ActionAssigns
       # The snapshot's own name, kept out of what it filters.
       CALLBACK_IVARS_KEY = "__ruact_callback_ivars"
@@ -28,8 +36,24 @@ module Ruact
           @__ruact_callback_ivars = instance_variables.to_h do |name|
             [name.to_s.delete_prefix("@"), instance_variable_get(name)]
           end
+          @__ruact_records_with_errors_before = __ruact_records_with_errors_before
         end
         super
+      end
+
+      # Issue #150 — the callbacks' records that already have errors when the
+      # action starts. Their errors are not the action's: ruact does not send
+      # them on its own (the action can, with `ruact_errors`). A record a
+      # callback set without errors and the action then invalidated
+      # (`set_post`, then `@post.update(...)` failing) is not here.
+      #
+      # @return [Hash{Object=>true}] by identity
+      def __ruact_records_with_errors_before
+        reportable = RecordErrors.reportable(@__ruact_callback_ivars,
+                                             hidden: Ruact.config.server_function_hidden_ivars)
+        # By identity from the start: two loads of one row are `==`.
+        found = RecordErrors.with_errors(reportable.values)
+        found.each_with_object({}.compare_by_identity) { |(record, _errors), before| before[record] = true }
       end
 
       # +assigns+ minus what callbacks set and the action left holding the
@@ -45,6 +69,42 @@ module Ruact
         assigns.reject do |name, value|
           name == CALLBACK_IVARS_KEY || name.start_with?("_") || hidden.include?(name) ||
             (before.key?(name) && before[name].equal?(value))
+        end
+      end
+
+      # Issue #150 — the `errors` of a function call's JSON, or nil for none:
+      # what `ruact_errors` registered, with any argument (`ruact_errors(nil)`
+      # sends `{}`); without a call, the messages of the records the ivars hold
+      # with errors (+invalid+), minus a callback's that had them before the
+      # action ran. The names they came from are kept for the dev log.
+      def __ruact_function_call_errors(visible, invalid)
+        return __ruact_errors if __ruact_errors_touched?
+
+        found = __ruact_action_records_with_errors(invalid)
+        return if found.empty?
+
+        reportable = RecordErrors.reportable(visible, hidden: Ruact.config.server_function_hidden_ivars)
+        @__ruact_automatic_errors = reportable.filter_map do |name, value|
+          name if found.any? { |(record, _errors)| record.equal?(value) }
+        end
+        RecordErrors.messages(found)
+      end
+
+      # Issue #150 — +assigns+ minus the records with errors that declare no
+      # `ruact_props`: a failed save's `@post` sends its messages, not its
+      # columns, and does not fail under `strict_serialization`. A
+      # {Ruact::Serializable} record keeps its props. In every environment.
+      def __ruact_without_invalid_records(assigns, invalid)
+        return assigns if invalid.empty?
+
+        invalid_records = invalid.each_with_object({}.compare_by_identity) { |(record, _), set| set[record] = true }
+        assigns.reject do |_name, value|
+          next false unless invalid_records.key?(value)
+
+          case value
+          when Ruact::Serializable then false
+          else true
+          end
         end
       end
     end

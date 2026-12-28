@@ -712,7 +712,8 @@ function withLiveAnswer(current, answer) {
  * React resets no field, and the ruact router leaves the form alone. The
  * answer:
  *
- *   - `{ errors: { title: [...] } }` (a fall-through after `ruact_errors`), or
+ *   - `{ errors: { title: [...] } }` (an action that ends without rendering
+ *     after a failed save: `ruact_errors`, or an `@post` left with errors), or
  *     a 422 whose JSON carries an `errors` map: the messages, by attribute, go
  *     to the children as `errors`; the fields keep what was typed.
  *   - Any other answer is a success: `onSuccess(result)` runs (awaited when it

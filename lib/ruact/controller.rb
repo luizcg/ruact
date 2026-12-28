@@ -179,7 +179,8 @@ module Ruact
     def __ruact_render(template: nil, locals: {}, status: nil, details: {})
       # Story 13.3 (FR98, AC4) — seed the collector from a redirect-back flash
       # before the view evaluates, so `errors={ruact_errors}` surfaces surviving
-      # errors (no-op on a plain render — `ruact_errors` then returns `{}`).
+      # errors (no-op on a plain render — `ruact_errors` then returns the
+      # errors of the records assigned for the view, issue #150, or `{}`).
       __ruact_read_errors_from_flash
       # Resolved the way `render status:` resolves it (Rack::Utils.status_code),
       # and set BEFORE anything is written: the streamed Flight response sends
