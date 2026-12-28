@@ -17,16 +17,17 @@
 # booted app:
 #
 #   - the errors of a record the action assigned, and of a callback's record
-#     the action invalidated, but not of a callback's record that already had
-#     errors when the action started;
+#     the action invalidated or validated again, but not of a callback's
+#     record whose errors the action did not touch;
 #   - never a hidden ivar (`server_function_hidden_ivars`, `_`-prefixed), never
 #     an object whose `errors` is not an `ActiveModel::Errors`, and nothing
-#     raises on a frozen object, a delegator or a BasicObject;
+#     raises on a frozen object, a delegator, a BasicObject or a message that
+#     cannot be built;
 #   - several records merge by attribute; none with errors → today's answer;
 #   - a `ruact_errors` call wins, `ruact_errors(nil)` sends none; an explicit
 #     render, head or redirect answers as before;
 #   - the invalid record is left out of the JSON (strict or not) unless it
-#     declares `ruact_props`;
+#     declares `ruact_props`; reading leaves a record without errors as it was;
 #   - a page reading `ruact_errors` after a plain `render :new` gets them.
 
 require "action_controller/railtie"
@@ -92,6 +93,34 @@ module ServerAutomaticErrorsSpecSupport
     validates :email, presence: true
   end
 
+  # Serializable, with no props declared: it would send `{}`.
+  class NoPropsPost < ActiveRecord::Base
+    include Ruact::Serializable
+
+    self.table_name = "auto_posts"
+    validates :title, length: { minimum: 5 }
+  end
+
+  # Another model with a title, and another message for it.
+  class Titled
+    include ActiveModel::Model
+
+    attr_accessor :title
+
+    validates :title, presence: true
+  end
+
+  # A form whose `errors` is its inner record's.
+  class DelegatingForm
+    include ActiveModel::Validations
+
+    def initialize(record)
+      @record = record
+    end
+
+    def errors = @record.errors
+  end
+
   # A model whose `errors` is something else: a Hash of messages.
   class OwnErrors
     include ActiveModel::Validations
@@ -132,7 +161,8 @@ module ServerAutomaticErrorsSpecSupport
     before_action :set_post, only: %i[update update_reassigned]
     # A callback that leaves its record with errors before the action runs.
     before_action :set_checked_post,
-                  only: %i[update_checked update_checked_again update_checked_replaced update_checked_reloaded]
+                  only: %i[update_checked update_checked_again update_checked_added update_checked_replaced
+                           update_checked_reloaded update_checked_other]
 
     def create
       @post = AutoPost.new(post_params)
@@ -156,6 +186,17 @@ module ServerAutomaticErrorsSpecSupport
     def update_checked_again
       @post.validate
       nil
+    end
+
+    def update_checked_added
+      @post.errors.add(:base, "Locked")
+      nil
+    end
+
+    # Another record the action failed to save, next to the callback's.
+    def update_checked_other
+      @other = AutoPost.new(title: "Long title", body: "")
+      @other.save
     end
 
     # Another load of the callback's row: `==` to it, not the same object.
@@ -188,6 +229,38 @@ module ServerAutomaticErrorsSpecSupport
       @user = AutoUser.new
       @same = @post
       [@post, @copy, @user].each(&:valid?)
+    end
+
+    def create_union
+      @post = AutoPost.new(title: "No", body: "Body").tap(&:valid?)
+      @titled = Titled.new.tap(&:valid?)
+    end
+
+    # Messages ActiveModel cannot build: no `coupon_code` reader, no `count`.
+    def create_unbuildable
+      @post = AutoPost.new(title: "Long title", body: "Body")
+      @post.errors.add(:coupon_code, :invalid)
+      @post.errors.add(:title, :greater_than)
+      @post.errors.add(:body, :blank)
+      nil
+    end
+
+    def create_no_props
+      @post = NoPropsPost.new(title: "No").tap(&:valid?)
+    end
+
+    # Never validated: reading must not give it an `@errors`.
+    def create_untouched_form
+      @signup = Signup.new
+    end
+
+    def create_delegating
+      @form = DelegatingForm.new(AutoPost.new(title: "No", body: "Body").tap(&:valid?))
+    end
+
+    def create_account
+      @account = AutoUser.new.tap(&:valid?)
+      @note = "account"
     end
 
     def create_valid
@@ -322,16 +395,35 @@ module ServerAutomaticErrorsSpecSupport
       ruact_errors(nil)
       render :new, status: :unprocessable_entity
     end
+
+    def create_account
+      @account = AutoUser.new.tap(&:valid?)
+      @post = AutoPost.new(post_params).tap(&:valid?)
+      render :new, status: :unprocessable_entity
+    end
+  end
+
+  # A page controller without Ruact::Server.
+  class AutoPageOnlyController < ActionController::Base
+    include Ruact::Controller
+    include Params
+
+    def create
+      @post = AutoPost.new(post_params)
+      render :new, status: :unprocessable_entity unless @post.save
+    end
   end
 end
 
-ControllerRequestSpecSupport.write_view(
-  "server_automatic_errors_spec_support/auto_page", "new", <<~ERB
-    <div>
-      <DemoButton label={"auto-page"} errors={ruact_errors} />
-    </div>
-  ERB
-)
+%w[auto_page auto_page_only].each do |page|
+  ControllerRequestSpecSupport.write_view(
+    "server_automatic_errors_spec_support/#{page}", "new", <<~ERB
+      <div>
+        <DemoButton label={"auto-page"} errors={ruact_errors} />
+      </div>
+    ERB
+  )
+end
 
 if defined?(ControllerRequestSpecSupport) &&
    !ControllerRequestSpecSupport.instance_variable_get(:@__ruact_automatic_errors_routes_appended)
@@ -340,13 +432,14 @@ if defined?(ControllerRequestSpecSupport) &&
     scope module: "server_automatic_errors_spec_support" do
       post  "/auto/posts", to: "auto_posts#create"
       patch "/auto/posts/:id", to: "auto_posts#update"
-      %w[update_reassigned update_checked update_checked_again update_checked_replaced
-         update_checked_reloaded].each do |action|
+      %w[update_reassigned update_checked update_checked_again update_checked_added update_checked_replaced
+         update_checked_reloaded update_checked_other].each do |action|
         patch "/auto/posts/:id/#{action}", to: "auto_posts##{action}"
       end
       %w[create_hidden create_not_models create_several create_valid empty_action create_count
          create_registered create_registered_nil create_rendered create_headed create_redirected
-         create_props create_form_object create_odd create_read].each do |action|
+         create_props create_form_object create_odd create_read create_union create_unbuildable
+         create_no_props create_untouched_form create_delegating create_account].each do |action|
         post "/auto/posts/#{action}", to: "auto_posts##{action}"
       end
       post "/auto/odd", to: "odd_callbacks#create"
@@ -354,6 +447,8 @@ if defined?(ControllerRequestSpecSupport) &&
       get  "/auto/page/new", to: "auto_page#new"
       post "/auto/page", to: "auto_page#create"
       post "/auto/page/registered", to: "auto_page#create_registered"
+      post "/auto/page/account", to: "auto_page#create_account"
+      post "/auto/page_only", to: "auto_page_only#create"
     end
   end
 end
@@ -436,9 +531,21 @@ RSpec.describe "Issue #150: validation errors without a ruact_errors call", :aut
       expect(body).to eq("note" => "checked")
     end
 
-    it "does not send them when the action validates it again" do
+    it "sends them when the action validates it again, so a failed update keeps the input",
+       :aggregate_failures do
       patch "/auto/posts/#{saved.id}/update_checked_again", {}, json
-      expect(last_response.status).to eq(204)
+      expect(last_response.status).to eq(200)
+      expect(body).to eq("errors" => { "title" => [title_message] })
+    end
+
+    it "sends them all when the action adds one" do
+      patch "/auto/posts/#{saved.id}/update_checked_added", {}, json
+      expect(body).to eq("errors" => { "title" => [title_message], "base" => ["Locked"] })
+    end
+
+    it "sends only the messages of the record the action failed to save next to it" do
+      patch "/auto/posts/#{saved.id}/update_checked_other", {}, json
+      expect(body).to eq("errors" => { "body" => ["Body can't be blank"] })
     end
 
     it "sends the errors of another load of the row the action assigned in its place" do
@@ -473,13 +580,53 @@ RSpec.describe "Issue #150: validation errors without a ruact_errors call", :aut
       expect(body).not_to have_key("post")
     end
 
+    it "leaves out a record held by a name added to server_function_hidden_ivars" do
+      Ruact.configure { |c| c.server_function_hidden_ivars += ["account"] }
+      post "/auto/posts/create_account", {}, json
+      expect(body).to eq("note" => "account")
+    end
+
     it "does not raise on a callback's BasicObject, delegator or frozen object" do
       post "/auto/odd", { post: { title: "Hi", body: "Body" } }, json
       expect(body).to eq("errors" => { "title" => [title_message] })
     end
   end
 
+  describe "a message that cannot be built" do
+    before { allow(Rails.logger).to receive(:warn) }
+
+    it "sends the save as failed, the field as invalid, and warns", :aggregate_failures do
+      post "/auto/posts/create_unbuildable", {}, json
+      expect(last_response.status).to eq(200)
+      expect(body).to eq(
+        "errors" => { "coupon_code" => ["Coupon code is invalid"], "title" => ["Title is invalid"],
+                      "body" => ["Body can't be blank"] }
+      )
+      expect(Rails.logger).to have_received(:warn)
+        .with(/\A\[ruact\] ServerAutomaticErrorsSpecSupport::AutoPost#coupon_code: .*NoMethodError/)
+      expect(Rails.logger).to have_received(:warn)
+        .with(/\A\[ruact\] ServerAutomaticErrorsSpecSupport::AutoPost#title: .*MissingInterpolationArgument/)
+    end
+  end
+
+  describe "a record ruact reads" do
+    it "is left as it was when it has no errors" do
+      post "/auto/posts/create_untouched_form", {}, json
+      expect(body).to eq("signup" => {})
+    end
+
+    it "is asked when its errors is its own method" do
+      post "/auto/posts/create_delegating", {}, json
+      expect(body).to eq("errors" => { "title" => [title_message] })
+    end
+  end
+
   describe "several records" do
+    it "joins the messages two records have on one attribute" do
+      post "/auto/posts/create_union", {}, json
+      expect(body).to eq("errors" => { "title" => [title_message, "Title can't be blank"] })
+    end
+
     it "merges their messages by attribute, each record once", :aggregate_failures do
       post "/auto/posts/create_several", {}, json
       expect(body.keys).to eq(["errors"])
@@ -557,6 +704,11 @@ RSpec.describe "Issue #150: validation errors without a ruact_errors call", :aut
       post "/auto/posts/create_props", {}, json
       expect(body).to eq("post" => { "id" => nil, "title" => "No" }, "errors" => { "title" => [title_message] })
     end
+
+    it "is left out when it is Serializable and declares no props" do
+      post "/auto/posts/create_no_props", {}, json
+      expect(body).to eq("errors" => { "title" => [title_message] })
+    end
   end
 
   describe "a page form" do
@@ -565,6 +717,19 @@ RSpec.describe "Issue #150: validation errors without a ruact_errors call", :aut
       expect(last_response.status).to eq(422)
       expect(last_response.body).to include(title_message)
       expect(last_response.body).not_to include("Name can't be blank")
+    end
+
+    it "leaves out a record held by a name added to server_function_hidden_ivars", :aggregate_failures do
+      Ruact.configure { |c| c.server_function_hidden_ivars += ["account"] }
+      post "/auto/page/account", { post: { title: "Hi", body: "Body" } }, flight
+      expect(last_response.body).to include(title_message)
+      expect(last_response.body).not_to include("Name can't be blank")
+    end
+
+    it "gives the view the errors on a controller with Ruact::Controller only", :aggregate_failures do
+      post "/auto/page_only", { post: { title: "Hi", body: "Body" } }, flight
+      expect(last_response.status).to eq(422)
+      expect(last_response.body).to include(title_message)
     end
 
     it "gives the view what was registered when the action called ruact_errors" do

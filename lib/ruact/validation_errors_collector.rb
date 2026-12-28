@@ -115,7 +115,13 @@ module Ruact
       return __ruact_errors if __ruact_errors_touched?
 
       found = __ruact_action_records_with_errors(__ruact_records_with_errors(__ruact_visible_assigns))
-      found.empty? ? __ruact_errors : ServerFunctions::RecordErrors.messages(found)
+      found.empty? ? __ruact_errors : ServerFunctions::RecordErrors.messages(found, logger: __ruact_errors_logger)
+    end
+
+    # Where a message ruact could not build is reported: `Rails.logger`, as
+    # ruact's other request warnings.
+    def __ruact_errors_logger
+      ::Rails.logger if defined?(::Rails) && ::Rails.respond_to?(:logger)
     end
 
     # The instance variables a view would see, minus the collector's own. Empty
@@ -139,13 +145,15 @@ module Ruact
     end
 
     # +found+ minus the records a callback left with errors before a function
-    # call's action ran (see {ServerFunctions::ActionAssigns}): those errors are
-    # not the action's. Outside a function call there is no such snapshot.
+    # call's action ran and whose errors the action did not touch (no error
+    # object they did not hold then; see {ServerFunctions::ActionAssigns}):
+    # those errors are not the action's. Outside a function call there is no
+    # such snapshot.
     def __ruact_action_records_with_errors(found)
       before = @__ruact_records_with_errors_before
       return found unless before
 
-      found.reject { |(record, _errors)| before.key?(record) }
+      ServerFunctions::RecordErrors.given_new_errors(found, before)
     end
 
     # Whether `ruact_errors` was called in a writing form this request (or the
