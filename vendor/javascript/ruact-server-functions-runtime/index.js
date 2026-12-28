@@ -976,7 +976,11 @@ export function Form({
       stayBusyWhileLeaving();
       return;
     }
-    if (resetOnSuccess && mounted.current) setGeneration((n) => n + 1);
+    if (resetOnSuccess && mounted.current) {
+      // The fields start over: what was committed while onSuccess ran goes too.
+      changed.current.clear();
+      setGeneration((n) => n + 1);
+    }
     finish();
   }
 

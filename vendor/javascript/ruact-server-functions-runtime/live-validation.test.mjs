@@ -385,6 +385,27 @@ describe("Issue #149 — an answer older than a later request is ignored", () =>
     expect(calls[1].init.headers["Ruact-Live-Validation"]).toBeUndefined();
   });
 
+  it("asks nothing for a field committed while onSuccess runs, and a reset form forgets it", async () => {
+    const afterSave = deferred();
+    const calls = queueFetch(emptyResponse(), jsonResponse({ errors: {}, validated: ["body"] }));
+    const { get, form } = renderForm({
+      action: createPost(),
+      resetOnSuccess: true,
+      onSuccess: () => afterSave.promise,
+    });
+
+    await submit(form, get("save"));
+    await settle();
+    await commit(get("title"), "Hi");
+    await act(async () => afterSave.resolve());
+    await settle();
+    expect(calls).toHaveLength(1);
+
+    await commit(get("body"), "Body");
+    await settle();
+    expect(calls[1].init.body.getAll("_ruact_live_validation[]")).toEqual(["post[body]"]);
+  });
+
   it("asks after the render that gives the form back: a field disabled while saving is sent", async () => {
     // The record's id lives in a fieldset disabled while the save is in
     // flight. Asked before React re-renders, the FormData would lack it and

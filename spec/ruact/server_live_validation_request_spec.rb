@@ -754,10 +754,10 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
       before = rows
       post "/live/posts/__ruact/validate",
            { live_post: { title: "Hello world", body: "b", live_author_id: author.id } }, json
-      expect(last_response.status).to eq(400)
-      expect(last_response.body).to include("(header_missing)")
+      expect([last_response.status, last_response.body[/\(\w+\)/]]).to eq([400, "(header_missing)"])
       expect(support::RAN).to be_empty
       expect(support::AFTER).to eq(["create"])
+      expect(support::SEEN).to eq([[:before, true], [:after, true]])
       expect(rows).to eq(before)
     end
 
@@ -967,6 +967,8 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
       expect(last_response.status).to eq(404)
       expect(support::RAN).to be_empty
       expect(rows).to eq(before)
+      post "/live/plain/__ruact/validate", {}, json
+      expect([last_response.status, support::RAN]).to eq([404, []])
       post "/live/plain", {}, json
       expect(support::RAN).to eq(%i[plain_before plain_create])
     end
@@ -1013,6 +1015,9 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
       post "/live/posts", title, live
       expect(last_response.status).to eq(400)
       expect(support::SEEN).to eq([[:before, true], [:after, true]])
+      support::SEEN.clear
+      post "/live/posts", title, json
+      expect([last_response.status, support::SEEN]).to eq([400, [[:before, true], [:after, true]]])
     end
 
     it "is true for a refused request that has the field but no header" do
