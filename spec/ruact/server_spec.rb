@@ -65,6 +65,14 @@ RSpec.describe Ruact::Server, :story_9_1 do
       expect(added).to eq([:ruact_errors])
     end
 
+    it "keeps `ruact_validation_request?` private: a public controller method is routable as an action" do
+      # Issue #149 — callbacks (`unless: :ruact_validation_request?`) call it
+      # as any private method of the controller.
+      controller = ServerConcernUnitSupport::ConcernController
+      expect(controller.private_method_defined?(:ruact_validation_request?)).to be(true)
+      expect(controller.action_methods).not_to include("ruact_validation_request?")
+    end
+
     it "keeps INHERITED host rescue_from handlers more recent than its own (review patch)",
        :aggregate_failures do
       # Rails resolves handlers by walking `rescue_handlers` from the most

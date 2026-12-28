@@ -42,8 +42,16 @@ module Ruact
     # has it, so a form's `_method=delete` is already DELETE when the verb is
     # read, and an app without it (API-shaped) does not fail to boot the way
     # `insert_after Rack::MethodOverride` would.
+    #
+    # Issue #149 — the live validation URL is read just before it, so the
+    # boundary and the router see the function's own path. A validation that
+    # reaches a controller without Ruact::Server answers 404. See
+    # Ruact::ServerFunctions::LiveValidationPath.
     initializer "ruact.navigation_boundary" do |app|
+      require_relative "server_functions/live_validation_path"
+      app.config.middleware.use Ruact::ServerFunctions::LiveValidationPath::Middleware
       app.config.middleware.use Ruact::NavigationBoundary::Middleware
+      ActiveSupport.on_load(:action_controller) { prepend Ruact::ServerFunctions::LiveValidationPath::Guard }
     end
 
     # Story 19-1 (ADR D1) — in development, a `load_async` that cannot run in

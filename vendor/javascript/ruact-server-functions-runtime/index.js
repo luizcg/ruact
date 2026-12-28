@@ -192,12 +192,82 @@ export function _makeServerFunction(descriptor) {
   // accessor shape — the generated `.ruact/server-functions.ts` stays byte-
   // identical (AC6). Keyed by a module-private Symbol so host code can't collide.
   Object.defineProperty(accessor, REFRESH_INVOKER, { value: invoke, enumerable: false });
+  // Issue #149 — the function's own validation request, for <Form liveValidation>.
+  Object.defineProperty(accessor, LIVE_VALIDATOR, {
+    value: (formData, names) => askForValidation({ method, path, segments }, formData, names),
+    enumerable: false,
+  });
   return accessor;
 }
 
 // Story 15.6 (FR110) — module-private handle used by `withRefresh` to reach a
 // server-function accessor's core invoker (see `_makeServerFunction`).
 const REFRESH_INVOKER = Symbol("ruactRefreshInvoker");
+
+// Issue #149 — module-private handle to a server function's own validation
+// request (see `askForValidation`). Only `_makeServerFunction` and
+// `withRefresh` put it on a function, so an action of the app's own never has
+// one, and <Form liveValidation> sends nothing through it.
+const LIVE_VALIDATOR = Symbol("ruactLiveValidator");
+
+// Issue #149 — what marks a validation request. It goes to the function's
+// path plus LIVE_VALIDATION_SUFFIX, a URL an older ruact does not route (a
+// 404 there, never a save during a rolling deploy); the server takes the
+// suffix off and answers in place of the action. The header and the field (the
+// changed names) go with it: the server refuses any one of the three without
+// the others with a 400.
+const LIVE_VALIDATION_SUFFIX = "/__ruact/validate";
+const LIVE_VALIDATION_HEADER = "Ruact-Live-Validation";
+const LIVE_VALIDATION_FIELD = "_ruact_live_validation[]";
+
+/**
+ * Issue #149 — asks the function's route whether the fields are valid, in
+ * place of the action. Sends the form's fields without any file to the
+ * function's path plus `/__ruact/validate`, marked (the header and the changed
+ * field names), with the CSRF token and the `defaultHeaders` a save has.
+ * Follows no redirect (an HTTP one fails the request) and refreshes nothing.
+ * Resolves `{ errors, validated }` (the messages by attribute and the
+ * attributes the answer covers), or null when the answer is not a validation
+ * (a `204` from a controller that did not declare it, a `$redirect` of a
+ * `before_action`). Rejects as a save would on an error status.
+ */
+async function askForValidation({ method, path, segments = [] }, formData, names) {
+  const body = new FormData();
+  for (const [name, value] of formData.entries()) {
+    if (typeof value !== "string") continue; // a file: never sent
+    if (name === LIVE_VALIDATION_FIELD || name.startsWith("_ruact_live_validation")) continue;
+    body.append(name, value);
+  }
+  for (const name of names) body.append(LIVE_VALIDATION_FIELD, name);
+  const url = interpolatePath(path, segments, body).replace(/\/+$/, "") + LIVE_VALIDATION_SUFFIX;
+  const init = buildFetchInit(body, method);
+  init.headers[LIVE_VALIDATION_HEADER] = "1";
+  let response;
+  try {
+    response = await fetch(url, init);
+  } catch (err) {
+    throw new Error(`ruact live validation ${path} request failed: ${err?.message ?? err}`);
+  }
+  if (!response.ok) {
+    const answer = await safeParseBody(response);
+    throw new RuactActionError({ name: path, status: response.status, body: answer, response });
+  }
+  const { value } = await readResponse(response);
+  return validationAnswerOf(value);
+}
+
+// `{ errors, validated }` from a validation answer, or null.
+function validationAnswerOf(answer) {
+  if (answer == null || typeof answer !== "object" || Array.isArray(answer)) return null;
+  const { validated } = answer;
+  if (!Array.isArray(validated) || !validated.every((name) => typeof name === "string")) return null;
+  const errors = errorsOf(answer) ?? NO_ERRORS;
+  const messages = Object.create(null);
+  for (const attribute of validated) {
+    if (errors[attribute]) messages[attribute] = errors[attribute];
+  }
+  return { errors: messages, validated };
+}
 
 /**
  * Story 15.6 (FR110) — per-call auto-revalidate wrapper. Wraps a generated
@@ -221,9 +291,13 @@ export function withRefresh(accessor) {
         "(imported from @/.ruact/server-functions)",
     );
   }
-  return function ruactRefreshingCall(...callArgs) {
+  const refreshing = function ruactRefreshingCall(...callArgs) {
     return invoke(callArgs, true);
   };
+  // Issue #149 — still the generated function: <Form liveValidation> asks its
+  // route. The validation request never refreshes.
+  Object.defineProperty(refreshing, LIVE_VALIDATOR, { value: accessor[LIVE_VALIDATOR], enumerable: false });
+  return refreshing;
 }
 
 /**
@@ -601,6 +675,24 @@ function unconfirmed(save) {
 // nothing, as any attribute without messages does.
 const NO_ERRORS = Object.freeze(Object.create(null));
 
+// Issue #149 — the messages after a validation answer: the attributes it
+// validated take its result (none when valid), the others keep theirs (the
+// last submit's included).
+function withLiveAnswer(current, answer) {
+  const next = Object.create(null);
+  let any = false;
+  for (const [attribute, messages] of Object.entries(current)) {
+    if (answer.validated.includes(attribute)) continue;
+    next[attribute] = messages;
+    any = true;
+  }
+  for (const [attribute, messages] of Object.entries(answer.errors)) {
+    next[attribute] = messages;
+    any = true;
+  }
+  return any ? Object.freeze(next) : NO_ERRORS;
+}
+
 /**
  * Issue #148 — a form that saves through a server function.
  *
@@ -653,7 +745,15 @@ const NO_ERRORS = Object.freeze(Object.create(null));
  * @param {object} props
  * @returns {import("react").ReactElement}
  */
-export function Form({ action, children, onSuccess, resetOnSuccess = false, showFailure = true, ...formProps }) {
+export function Form({
+  action,
+  children,
+  onSuccess,
+  resetOnSuccess = false,
+  showFailure = true,
+  liveValidation = false,
+  ...formProps
+}) {
   if (typeof action !== "function") {
     throw new TypeError(
       "ruact <Form> needs an action: a server function imported from @/.ruact/server-functions",
@@ -681,6 +781,90 @@ export function Form({ action, children, onSuccess, resetOnSuccess = false, show
     };
   }, []);
 
+  // Issue #149 — live validation. The names of the fields the user changed
+  // since the last save that succeeded, and the number of the latest request
+  // (a validation or a submit): an answer to an older one is dropped.
+  const element = useRef(null);
+  const changed = useRef(new Set());
+  const latest = useRef(0);
+  // A field committed while a save is in flight is asked about once that save
+  // comes back with messages or fails, after the render that gives the form
+  // back (a save that succeeded starts over; the page leaving for a redirect
+  // asks nothing).
+  const changedInFlight = useRef(false);
+  const validate = useRef(null);
+  const validator = liveValidation && typeof action[LIVE_VALIDATOR] === "function" ? action[LIVE_VALIDATOR] : null;
+  const userRef = formProps.ref;
+  const setElement = useCallback(
+    (node) => {
+      element.current = node;
+      if (typeof userRef === "function") userRef(node);
+      else if (userRef && typeof userRef === "object") userRef.current = node;
+    },
+    [userRef],
+  );
+
+  useEffect(() => {
+    if (!liveValidation) return undefined;
+    if (!validator) {
+      globalThis.console?.warn?.(
+        "ruact <Form liveValidation>: the action is not a server function from @/.ruact/server-functions " +
+          "(or withRefresh of one), so no field is validated while it is filled.",
+      );
+      return undefined;
+    }
+    const form = element.current;
+    if (!form) return undefined;
+    // The browser's `change`: a value committed (a text field left, an option
+    // or a box picked), not each keystroke. A native listener on the form
+    // element, so a portal's fields (React bubbles their events through the
+    // tree, the DOM does not) are not heard, and a field must belong to this
+    // form, not to a form nested in it.
+    const ask = () => {
+      const request = ++latest.current;
+      validator(new FormData(form), [...changed.current]).then(
+        (answer) => {
+          if (!answer || request !== latest.current || !mounted.current) return;
+          setErrors((current) => withLiveAnswer(current, answer));
+        },
+        (error) => {
+          globalThis.console?.warn?.("ruact <Form liveValidation>: the validation request failed", error);
+        },
+      );
+    };
+    const onChange = (event) => {
+      const field = event.target;
+      if (!field || field.form !== form) return;
+      const name = field.name;
+      if (typeof name !== "string" || name === "" || field.type === "file") return;
+      changed.current.add(name);
+      // Not while a save is in flight: asked once it comes back with messages.
+      if (inFlight.current) {
+        changedInFlight.current = true;
+        return;
+      }
+      ask();
+    };
+    validate.current = ask;
+    form.addEventListener("change", onChange);
+    return () => {
+      form.removeEventListener("change", onChange);
+      if (validate.current === ask) validate.current = null;
+    };
+  }, [liveValidation, validator]);
+
+  // The save is over and the form is given back: the fields committed while
+  // it was in flight are asked about now, against the values the form holds.
+  // After the render, not in the handler that ends the save: until React
+  // re-renders, a control disabled by `processing` (a fieldset, a hidden id
+  // inside it) is missing from the form's FormData. A save that succeeded
+  // cleared the flag, and a redirect keeps `processing` true.
+  useEffect(() => {
+    if (processing || !changedInFlight.current) return;
+    changedInFlight.current = false;
+    validate.current?.();
+  }, [processing]);
+
   const finish = () => {
     inFlight.current = false;
     setProcessing(false);
@@ -695,6 +879,9 @@ export function Form({ action, children, onSuccess, resetOnSuccess = false, show
       clearTimeout(timer);
       window.removeEventListener("pageshow", onPageshow);
       if (leaving.current === release) leaving.current = null;
+      // What was committed while the page was leaving is asked about on the
+      // next commit.
+      changedInFlight.current = false;
       finish();
     };
     const onPageshow = (event) => {
@@ -769,6 +956,7 @@ export function Form({ action, children, onSuccess, resetOnSuccess = false, show
     }
 
     setErrors(NO_ERRORS);
+    changed.current.clear();
     if (typeof onSuccess === "function") {
       try {
         await onSuccess(result);
@@ -779,13 +967,20 @@ export function Form({ action, children, onSuccess, resetOnSuccess = false, show
         else globalThis.console?.error?.(error);
       }
     }
+    // The save succeeded: what was committed while it ran (onSuccess
+    // included) is asked about on the next commit, not now.
+    changedInFlight.current = false;
     // Its own call redirected with a full load. Unseen, any full-load redirect
     // during the save counts: staying busy is the side that never sends twice.
     if (save ? save.fullLoad : fullLoadRedirects !== loadsBefore) {
       stayBusyWhileLeaving();
       return;
     }
-    if (resetOnSuccess && mounted.current) setGeneration((n) => n + 1);
+    if (resetOnSuccess && mounted.current) {
+      // The fields start over: what was committed while onSuccess ran goes too.
+      changed.current.clear();
+      setGeneration((n) => n + 1);
+    }
     finish();
   }
 
@@ -803,6 +998,10 @@ export function Form({ action, children, onSuccess, resetOnSuccess = false, show
     if (question !== null && !window.confirm(question)) return;
 
     const formData = formDataOf(form, submitter);
+    // A validation answer older than this submit is dropped; this submit
+    // answers for every field committed so far.
+    latest.current += 1;
+    changedInFlight.current = false;
     inFlight.current = true;
     setProcessing(true);
     setFailure(null);
@@ -816,6 +1015,7 @@ export function Form({ action, children, onSuccess, resetOnSuccess = false, show
     "form",
     {
       ...formProps,
+      ref: setElement,
       "aria-busy": processing ? "true" : formProps["aria-busy"],
       onSubmit: handleSubmit,
     },
@@ -1153,7 +1353,8 @@ function buildFetchInit(args, method = "POST") {
   // case-sensitive in JS) and either downgrade the Accept negotiation
   // or — for the FormData branch — kill the multipart boundary the
   // browser sets automatically.
-  const RESERVED = new Set(["accept", "content-type", "x-csrf-token"]);
+  // Issue #149 — nor mark every save as a validation request.
+  const RESERVED = new Set(["accept", "content-type", "x-csrf-token", "ruact-live-validation"]);
   const extra = typeof runtimeOptions.defaultHeaders === "function"
     ? runtimeOptions.defaultHeaders()
     : runtimeOptions.defaultHeaders;

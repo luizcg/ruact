@@ -15,6 +15,7 @@ require_relative "server_functions/error_rendering"
 require_relative "server_functions/bucket_two_payload"
 require_relative "server_functions/name_bridge"
 require_relative "server_functions/action_assigns"
+require_relative "server_functions/live_validation"
 require_relative "redirect_path"
 require_relative "validation_errors_collector"
 
@@ -72,11 +73,18 @@ module Ruact
 
     # A function call returns the action's own ivars, not its callbacks'.
     include Ruact::ServerFunctions::ActionAssigns
+    # Issue #149 — a live validation request is answered in place of the
+    # action. Included after ActionAssigns, so its `send_action` runs first.
+    include Ruact::ServerFunctions::LiveValidation
 
     include Ruact::ServerFunctions::ErrorRendering
     include Ruact::ValidationErrorsCollector
 
     included do
+      # Issue #149 — what `ruact_live_validation` declared: nil (not declared),
+      # true (the convention) or the block. Inherited by subclasses.
+      class_attribute :__ruact_live_validation, instance_accessor: false, default: nil
+
       # Story 8.5 salvage — prepended so the size check wins the race against
       # every other callback, including `verify_authenticity_token`.
       prepend_before_action :__ruact_enforce_upload_limit!
@@ -191,6 +199,26 @@ module Ruact
         end
 
         __ruact_function_name_overrides[action.to_s] = js
+      end
+
+      # Issue #149 — live validation for `create` and `update`. `<Form
+      # liveValidation>` sends the fields the user changed; ruact runs the
+      # `before_action` callbacks, then validates the record instead of running
+      # the action, inside a transaction it rolls back, and answers the
+      # messages of the changed fields. What the callbacks write stays, as for
+      # any request: `ruact_validation_request?` lets one skip a validation.
+      #
+      #   ruact_live_validation                 # PostsController: @post or Post.new, post_params
+      #   ruact_live_validation { current_user.posts.build(post_params) }
+      #
+      # Without a block: the `@post` a callback set, with `post_params`
+      # assigned, or a new `Post` on `create`. An edit with no such record
+      # raises {Ruact::ConfigurationError}: ruact never finds a record by id.
+      # With a block: the record the block returns, params assigned by it.
+      #
+      # @yieldreturn [#valid?, #errors] the record to validate
+      def ruact_live_validation(&block)
+        self.__ruact_live_validation = block || true
       end
 
       # The action-name → js-identifier override map for this controller,
@@ -434,6 +462,7 @@ module Ruact
     # outcome: a `$redirect` directive, a `204 No Content` (no exposed ivars),
     # or the ordinary serialized-ivars JSON.
     def __ruact_function_call_shape
+      return "live validation" if @__ruact_live_validation_answered
       return "function-call $redirect" if @__ruact_function_redirect
       return "function-call JSON (204, no ivars)" if response.status == 204
 

@@ -248,7 +248,11 @@ export interface FormFailure {
 
 /** Issue #148 — what `<Form>` gives a children function on every render. */
 export interface FormState {
-  /** The messages of the last save, by attribute; `{}` when there are none. */
+  /**
+   * The messages of the last save, by attribute; `{}` when there are none.
+   * With `liveValidation`, a changed field's messages are its latest live
+   * result.
+   */
   readonly errors: FormErrors;
   /** True while a request is in flight. Another submit then sends nothing. */
   readonly processing: boolean;
@@ -278,6 +282,22 @@ export type FormProps = Omit<FormHTMLAttributes<HTMLFormElement>, "action" | "on
   resetOnSuccess?: boolean;
   /** Set to `false` to show no failure message of the form's own. Default `true`. */
   showFailure?: boolean;
+  /**
+   * Issue #149 — ask the model about each field the user changes, when its
+   * value is committed (the field is left, an option or a box is picked), and
+   * merge the messages into `errors`. Needs `ruact_live_validation` in the
+   * controller, and an `action` that is the generated server function (or
+   * `withRefresh` of one). The request goes to the function's path plus
+   * `/__ruact/validate`; it runs the controller's `before_action` and
+   * `after_action` callbacks (what they write stays; they can skip it with
+   * `ruact_validation_request?`), not the action. What ruact validates is
+   * rolled back. It sends no file, follows no redirect, sets no `processing`
+   * and shows no failure; an answer older than a later request or submit is
+   * dropped. Fields of a nested collection (`[comments_attributes][0][body]`,
+   * `[comments_attributes][][body]`) get no live messages. Give a form reused
+   * for another record `key={record.id}`. Off by default.
+   */
+  liveValidation?: boolean;
 };
 
 /**

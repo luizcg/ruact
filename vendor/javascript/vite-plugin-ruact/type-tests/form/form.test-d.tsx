@@ -68,3 +68,13 @@ export const urlAction = <Form action="/posts" />;
 
 // @ts-expect-error — `processing` is a boolean.
 export const wrongState = <Form action={createPost}>{({ processing }) => processing.toFixed()}</Form>;
+
+// Issue #149 — live validation is a boolean prop.
+export const live = (
+  <Form action={createPost} liveValidation>
+    {({ errors }) => <input name="post[title]" aria-invalid={errors.title !== undefined} />}
+  </Form>
+);
+
+// @ts-expect-error — `liveValidation` is a boolean.
+export const liveString = <Form action={createPost} liveValidation="yes" />;

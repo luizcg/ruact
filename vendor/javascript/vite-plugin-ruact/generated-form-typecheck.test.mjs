@@ -63,6 +63,11 @@ export function PostForm() {
 
 // @ts-expect-error — \`action\` is required.
 export const missingAction = <Form>{null}</Form>;
+
+// Issue #149 — live validation, a boolean.
+export const live = <Form action={createPost} liveValidation>{null}</Form>;
+// @ts-expect-error — \`liveValidation\` is a boolean.
+export const liveString = <Form action={createPost} liveValidation="yes">{null}</Form>;
 `;
 
 const MINIMAL_TSCONFIG = {
