@@ -396,6 +396,12 @@ module ServerAutomaticErrorsSpecSupport
       render :new, status: :unprocessable_entity
     end
 
+    def unbuildable
+      @post = AutoPost.new(title: "Long title", body: "Body")
+      @post.errors.add(:coupon_code, :invalid)
+      render :new, status: :unprocessable_entity
+    end
+
     def create_account
       @account = AutoUser.new.tap(&:valid?)
       @post = AutoPost.new(post_params).tap(&:valid?)
@@ -448,6 +454,7 @@ if defined?(ControllerRequestSpecSupport) &&
       post "/auto/page", to: "auto_page#create"
       post "/auto/page/registered", to: "auto_page#create_registered"
       post "/auto/page/account", to: "auto_page#create_account"
+      post "/auto/page/unbuildable", to: "auto_page#unbuildable"
       post "/auto/page_only", to: "auto_page_only#create"
     end
   end
@@ -606,6 +613,16 @@ RSpec.describe "Issue #150: validation errors without a ruact_errors call", :aut
         .with(/\A\[ruact\] ServerAutomaticErrorsSpecSupport::AutoPost#coupon_code: .*NoMethodError/)
       expect(Rails.logger).to have_received(:warn)
         .with(/\A\[ruact\] ServerAutomaticErrorsSpecSupport::AutoPost#title: .*MissingInterpolationArgument/)
+    end
+  end
+
+  describe "a message that cannot be built, on a page" do
+    before { allow(Rails.logger).to receive(:warn) }
+
+    it "renders the fallback and warns", :aggregate_failures do
+      post "/auto/page/unbuildable", {}, "HTTP_ACCEPT" => "text/x-component"
+      expect(last_response.body).to include("Coupon code is invalid")
+      expect(Rails.logger).to have_received(:warn).with(/\A\[ruact\] .*#coupon_code: /)
     end
   end
 

@@ -96,7 +96,7 @@ READ IT instead of simulating the name generation. Regenerate after routes/queri
 4. **Validation errors need fall-through.** On a function call's failed save, let the action
    END: `redirect_to @post if @post.save` answers `errors: { attribute: [messages] }` from the
    `@post` (itself sent only if it has `ruact_props`); a local needs `ruact_errors(post)`; a
-   call sends only what it registered. An explicit `render`/`head`/`redirect_to` sends no `errors`.
+   call sends only what it registered. An explicit `render`/`head`/`redirect_to` answer has no `errors`.
    On a page form, `render :new, status: :unprocessable_entity` (view: `errors={ruact_errors}`
    reads the `@post`'s); `redirect_to` carries `ruact_errors(@post)` via flash. In React, use
    `<Form action={fn}>` (from `@/.ruact/server-functions`; children get `{ errors, processing }`).

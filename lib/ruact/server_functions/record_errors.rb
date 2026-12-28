@@ -28,7 +28,9 @@ module Ruact
     # cannot be built (an `errors.add(:coupon_code, :invalid)` on a model
     # without a `coupon_code` reader, a missing I18n interpolation) does not
     # fail the request: it is sent as "<Attribute> is invalid" and a warning
-    # names the record's class and the attribute.
+    # names the record's class, the attribute and the exception's class. Not
+    # its message, which can quote the values sent (an
+    # `I18n::MissingInterpolationArgument` does, a password included).
     #
     # Pure: no request, no `Ruact.config` read. The callers
     # ({Ruact::ValidationErrorsCollector}, {Ruact::Server#default_render})
@@ -163,7 +165,7 @@ module Ruact
           fallback = fallback_message(error)
           logger&.warn(
             "[ruact] #{record.class.name}##{error.attribute}: the validation message could not be built " \
-            "(#{e.class}: #{e.message}); sent #{fallback.inspect} instead"
+            "(#{e.class}); sent #{fallback.inspect} instead"
           )
           fallback
         end
@@ -172,6 +174,8 @@ module Ruact
         # English: the save failed, and the form says on which field.
         def fallback_message(error)
           invalid = ::I18n.t(:"errors.messages.invalid", default: "is invalid")
+          # A translation that needs a value of its own would show its placeholder.
+          invalid = "is invalid" if invalid.include?("%{")
           if error.attribute == :base
             "#{error.base.class.model_name.human} #{invalid}"
           else

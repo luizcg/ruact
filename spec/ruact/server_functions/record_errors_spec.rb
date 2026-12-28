@@ -76,6 +76,14 @@ RSpec.describe Ruact::ServerFunctions::RecordErrors do
       expect(described_class.with_errors([model])).to eq([])
     end
 
+    it "reads a model with an attribute named method, built errors or not", :aggregate_failures do
+      form_class.class_eval { attr_accessor :method }
+      record = invalid(method: "card")
+      untouched = form_class.new(method: "card")
+      expect(described_class.with_errors([record, untouched]).map(&:first)).to eq([record])
+      expect(untouched.instance_variable_get(:@errors)).to be_nil
+    end
+
     it "leaves a record that never built its errors as it was", :aggregate_failures do
       form = form_class.new
       expect(described_class.with_errors([form])).to eq([])
@@ -103,6 +111,18 @@ RSpec.describe Ruact::ServerFunctions::RecordErrors do
     end
   end
 
+  describe ".given_new_errors with records that are == to each other" do
+    it "tells them apart by identity" do
+      form_class.class_eval do
+        def ==(_other) = true
+        alias_method :eql?, :==
+        def hash = 1
+      end
+      found = described_class.with_errors([invalid, invalid])
+      expect(described_class.given_new_errors(found, described_class.error_objects(found))).to eq([])
+    end
+  end
+
   describe ".messages" do
     it "merges the records' messages by attribute, without duplicates" do
       found = described_class.with_errors([invalid, invalid])
@@ -121,6 +141,57 @@ RSpec.describe Ruact::ServerFunctions::RecordErrors do
       )
       expect(logger).to have_received(:warn).with(/\A\[ruact\] RecordErrorsSpecForm#coupon_code: /)
       expect(logger).to have_received(:warn).with(/\A\[ruact\] RecordErrorsSpecForm#base: /)
+    end
+
+    it "keeps the values sent out of the warning" do
+      record = invalid(title: "s3cret-value")
+      record.errors.add(:title, :greater_than)
+      warnings = []
+      logger = Object.new
+      logger.define_singleton_method(:warn) { |line| warnings << line }
+      described_class.messages(described_class.with_errors([record]), logger: logger)
+      expect(warnings.join).to include("MissingInterpolationArgument").and(satisfy { |w| !w.include?("s3cret-value") })
+    end
+
+    # I18n's own template syntax, as a locale file writes it.
+    # rubocop:disable Style/FormatStringToken
+    it "writes the fallback in the app's locale, attribute name included" do
+      I18n.backend.store_translations(
+        :fr, errors: { messages: { invalid: "est invalide" }, format: "%{attribute} %{message}" },
+             activemodel: { attributes: { record_errors_spec_form: { coupon_code: "Code promo" } } }
+      )
+      record = invalid
+      record.errors.clear
+      record.errors.add(:coupon_code, :invalid)
+      available = I18n.available_locales
+      I18n.available_locales = available | [:fr]
+      found = I18n.with_locale(:fr) { described_class.messages(described_class.with_errors([record])) }
+      expect(found).to eq("coupon_code" => ["Code promo est invalide"])
+    ensure
+      I18n.available_locales = available if available
+    end
+    # rubocop:enable Style/FormatStringToken
+
+    # I18n's own template syntax, as a locale file writes it.
+    # rubocop:disable Style/FormatStringToken
+    it "writes English when the locale's fallback needs a value of its own" do
+      I18n.backend.store_translations(:en, errors: { messages: { invalid: "must be a valid %{kind}" } })
+      record = invalid
+      record.errors.clear
+      record.errors.add(:coupon_code, :invalid)
+      expect(described_class.messages(described_class.with_errors([record])))
+        .to eq("coupon_code" => ["Coupon code is invalid"])
+    ensure
+      I18n.reload!
+    end
+    # rubocop:enable Style/FormatStringToken
+
+    it "falls back for a model that only includes ActiveModel::Validations" do
+      model = Class.new { include ActiveModel::Validations }.new
+      model.errors.add(:base, :greater_than)
+      model.errors.add(:coupon_code, :invalid)
+      expect(described_class.messages(described_class.with_errors([model])))
+        .to eq("base" => ["Base is invalid"], "coupon_code" => ["Coupon code is invalid"])
     end
   end
 end
