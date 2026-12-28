@@ -18,7 +18,7 @@ module Ruact
     #   end
     #
     # A validation request goes to the function's path plus
-    # `/__ruact_validate`, which {LiveValidationPath::Middleware} takes off
+    # `/__ruact/validate`, which {LiveValidationPath::Middleware} takes off
     # and marks in the Rack env: that mark, which no header or parameter can
     # set, is what makes it a validation. An older ruact routes that URL
     # nowhere and answers 404, so a page built with this one never saves
@@ -59,18 +59,24 @@ module Ruact
       #   post[author_attributes][name]                     → author.name
       #   post[author_attributes][address_attributes][city] → author.address.city
       #   post[comments_attributes][0][body]                → (none)
+      #   post[comments_attributes][][body]                 → (none)
       #
-      # A field of a collection (an index, or any key under `*_attributes`
-      # that is not one itself) gets none: Rails keys every row's messages
-      # the same (`comments.body`), so a row the user did not touch would mark
-      # the one they filled. Its messages show after a submit. `base` is the
-      # record as a whole, never a field's.
+      # A field of a collection (an index, empty brackets before the last
+      # segment, or any key under `*_attributes` that is not one itself) gets
+      # none: Rails keys every row's messages the same (`comments.body`), so a
+      # row the user did not touch would mark the one they filled. Its
+      # messages show after a submit. Empty brackets at the end are an array
+      # value (`tag_ids[]`), not a row. `base` is the record as a whole, never
+      # a field's.
       #
       # @param name [String] an input's `name`
       # @return [Array<String>]
       def self.attributes_for(name)
-        segments = name.to_s.scan(/[^\[\]]+/)
-        return [] if segments.empty? || segments.any? { |segment| segment.match?(/\A\d+\z/) }
+        # `[]` stands for empty brackets, so a row with no index is seen.
+        segments = name.to_s.scan(/[^\[\]]+|\[\]/)
+        segments.pop while segments.last == "[]"
+        return [] if segments.empty?
+        return [] if segments.any? { |segment| segment == "[]" || segment.match?(/\A\d+\z/) }
 
         attribute = segments.last
         nested = []
@@ -97,19 +103,22 @@ module Ruact
         names.flat_map { |name| attributes_for(name) }.uniq
       end
 
+      private
+
       # True when ruact answers this request in place of the action: a live
       # validation, or a request it refuses for carrying only part of one. The
-      # action never runs then. For the controller's own callbacks:
+      # action never runs then. For the controller's own callbacks, which call
+      # it as any private method of the controller:
       #
       #   after_action :verify_authorized, unless: :ruact_validation_request?
       #   rate_limit to: 10, within: 3.minutes, only: :create, unless: :ruact_validation_request?
+      #
+      # Private, as a public method of a controller is routable as an action.
       #
       # @return [Boolean]
       def ruact_validation_request?
         __ruact_live_validation_marks != :none
       end
-
-      private
 
       def send_action(...)
         marks = __ruact_live_validation_marks

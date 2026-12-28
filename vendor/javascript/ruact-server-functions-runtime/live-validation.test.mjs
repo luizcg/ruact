@@ -135,7 +135,7 @@ describe("Issue #149 — a committed field asks the model", () => {
     await settle();
 
     expect(calls).toHaveLength(1);
-    expect(calls[0].url).toBe("/posts/__ruact_validate");
+    expect(calls[0].url).toBe("/posts/__ruact/validate");
     expect(calls[0].init.method).toBe("POST");
     expect(calls[0].init.headers["Ruact-Live-Validation"]).toBe("1");
     expect(calls[0].init.headers.Accept).toBe("application/json");
@@ -149,7 +149,7 @@ describe("Issue #149 — a committed field asks the model", () => {
     expect(get("title-errors").textContent).toBe("Title is too short");
   });
 
-  it("goes to a URL an older server does not route: the function's path plus /__ruact_validate", async () => {
+  it("goes to a URL an older server does not route: the function's path plus /__ruact/validate", async () => {
     const calls = queueFetch(jsonResponse({ errors: {}, validated: ["title"] }), jsonResponse({ errors: {}, validated: ["title"] }));
     const root = _makeServerFunction({ method: "POST", path: "/" });
     const first = renderForm({ action: root });
@@ -161,7 +161,7 @@ describe("Issue #149 — a committed field asks the model", () => {
     await commit(second.get("title"), "Long enough");
     await settle();
 
-    expect(calls.map((call) => call.url)).toEqual(["/__ruact_validate", "/posts/__ruact_validate"]);
+    expect(calls.map((call) => call.url)).toEqual(["/__ruact/validate", "/posts/__ruact/validate"]);
   });
 
   it("carries the CSRF token, the defaultHeaders and redirect: error, as a save does", async () => {
@@ -345,7 +345,7 @@ describe("Issue #149 — an answer older than a later request is ignored", () =>
     await settle();
 
     expect(calls).toHaveLength(2);
-    expect(calls[1].url).toBe("/posts/__ruact_validate");
+    expect(calls[1].url).toBe("/posts/__ruact/validate");
     expect(calls[1].init.body.getAll("_ruact_live_validation[]")).toEqual(["post[title]"]);
     expect(calls[1].init.body.get("post[title]")).toBe("Long enough");
     expect(get("title-errors").textContent).toBe("");
@@ -383,6 +383,117 @@ describe("Issue #149 — an answer older than a later request is ignored", () =>
     await settle();
     expect(calls).toHaveLength(2);
     expect(calls[1].init.headers["Ruact-Live-Validation"]).toBeUndefined();
+  });
+
+  it("asks after the render that gives the form back: a field disabled while saving is sent", async () => {
+    // The record's id lives in a fieldset disabled while the save is in
+    // flight. Asked before React re-renders, the FormData would lack it and
+    // the edit's path could not be built.
+    const saved = deferred();
+    const calls = queueFetch(saved, jsonResponse({ errors: {}, validated: ["title"] }));
+    const update = _makeServerFunction({ method: "PATCH", path: "/posts/:id", segments: ["id"] });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { get, form } = renderForm({ action: update }, ({ errors, processing }) =>
+      h(
+        Fragment,
+        null,
+        h("input", { name: "post[title]", "data-testid": "title" }),
+        h("span", { "data-testid": "title-errors" }, (errors.title ?? []).join("|")),
+        h(
+          "fieldset",
+          { disabled: processing },
+          h("input", { type: "hidden", name: "id", value: "5" }),
+          h("button", { "data-testid": "save" }, "Save"),
+        ),
+      ),
+    );
+
+    await submit(form, get("save"));
+    await commit(get("title"), "Long enough");
+    await act(async () => saved.resolve(jsonResponse({ errors: { title: ["Title is too short"] } }, { status: 422 })));
+    await settle();
+
+    expect(warn).not.toHaveBeenCalled();
+    expect(calls).toHaveLength(2);
+    expect(calls[1].url).toBe("/posts/5/__ruact/validate");
+    expect(calls[1].init.body.get("id")).toBe("5");
+    expect(get("title-errors").textContent).toBe("");
+  });
+
+  it("asks about a field committed during a save that failed", async () => {
+    const saved = deferred();
+    const calls = queueFetch(saved, jsonResponse(titleTooShort));
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { get, form } = renderForm({ action: createPost() });
+
+    await submit(form, get("save"));
+    await commit(get("title"), "Hi");
+    await act(async () => saved.resolve(textResponse("boom", { status: 500, contentType: "text/plain" })));
+    await settle();
+
+    expect(get("failure").textContent).not.toBe("none");
+    expect(calls).toHaveLength(2);
+    expect(calls[1].url).toBe("/posts/__ruact/validate");
+    expect(calls[1].init.body.getAll("_ruact_live_validation[]")).toEqual(["post[title]"]);
+    expect(get("title-errors").textContent).toBe("Title is too short");
+  });
+
+  for (const [label, wrap] of [
+    ["withRefresh", (fn) => withRefresh(fn)],
+    ["autoRevalidate", (fn) => (configureRuactRuntime({ autoRevalidate: true }), fn)],
+  ]) {
+    it(`asks about it when the save answers with messages and the refresh then throws (${label})`, async () => {
+      globalThis.__ruact_revalidate = vi.fn().mockRejectedValue(new Error("refresh failed"));
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const saved = deferred();
+      const calls = queueFetch(saved, jsonResponse({ errors: {}, validated: ["title"] }));
+      const { get, form } = renderForm({ action: wrap(createPost()) });
+
+      await submit(form, get("save"));
+      await commit(get("title"), "Long enough");
+      await act(async () =>
+        saved.resolve(jsonResponse({ errors: { title: ["Title is too short"], body: ["can't be blank"] } })),
+      );
+      await settle();
+      await settle();
+
+      expect(globalThis.__ruact_revalidate).toHaveBeenCalledTimes(1);
+      expect(calls).toHaveLength(2);
+      expect(calls[1].url).toBe("/posts/__ruact/validate");
+      expect(calls[1].init.headers["Ruact-Live-Validation"]).toBe("1");
+      expect(get("title-errors").textContent).toBe("");
+      expect(get("body-errors").textContent).toBe("can't be blank");
+    });
+  }
+
+  it("asks nothing for a field committed while the page leaves for a redirect, nor once it is given back", async () => {
+    const saved = deferred();
+    const calls = queueFetch(saved);
+    const { get, form } = renderForm({ action: createPost() });
+
+    try {
+      await submit(form, get("save"));
+      await commit(get("title"), "Long enough");
+      // Without a router the runtime loads the target in full: the form stays
+      // busy while the page leaves.
+      await act(async () => saved.resolve(jsonResponse({ $redirect: "#saved" })));
+      await settle();
+      expect(get("processing").textContent).toBe("true");
+      await commit(get("body"), "Body");
+      await settle();
+      expect(calls).toHaveLength(1);
+
+      // Back from the back-forward cache: the form is given back, and asks
+      // on the next commit only.
+      await act(async () => {
+        window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+      });
+      await settle();
+      expect(get("processing").textContent).toBe("false");
+      expect(calls).toHaveLength(1);
+    } finally {
+      history.replaceState(null, "", window.location.pathname);
+    }
   });
 
   it("sends nothing while a save is in flight", async () => {
@@ -527,7 +638,7 @@ describe("Issue #149 — only the generated function's own request", () => {
     await commit(get("title"), "Long enough");
     await settle();
 
-    expect(calls[0].url).toBe("/posts/5/__ruact_validate");
+    expect(calls[0].url).toBe("/posts/5/__ruact/validate");
     expect(calls[0].init.method).toBe("PATCH");
   });
 

@@ -216,14 +216,14 @@ const LIVE_VALIDATOR = Symbol("ruactLiveValidator");
 // suffix off and answers in place of the action. The header and the field (the
 // changed names) go with it: the server refuses any one of the three without
 // the others with a 400.
-const LIVE_VALIDATION_SUFFIX = "/__ruact_validate";
+const LIVE_VALIDATION_SUFFIX = "/__ruact/validate";
 const LIVE_VALIDATION_HEADER = "Ruact-Live-Validation";
 const LIVE_VALIDATION_FIELD = "_ruact_live_validation[]";
 
 /**
  * Issue #149 — asks the function's route whether the fields are valid, in
  * place of the action. Sends the form's fields without any file to the
- * function's path plus `/__ruact_validate`, marked (the header and the changed
+ * function's path plus `/__ruact/validate`, marked (the header and the changed
  * field names), with the CSRF token and the `defaultHeaders` a save has.
  * Follows no redirect (an HTTP one fails the request) and refreshes nothing.
  * Resolves `{ errors, validated }` (the messages by attribute and the
@@ -787,8 +787,10 @@ export function Form({
   const element = useRef(null);
   const changed = useRef(new Set());
   const latest = useRef(0);
-  // A field committed while a save is in flight is asked about once that
-  // save comes back with messages (a save that succeeded starts over).
+  // A field committed while a save is in flight is asked about once that save
+  // comes back with messages or fails, after the render that gives the form
+  // back (a save that succeeded starts over; the page leaving for a redirect
+  // asks nothing).
   const changedInFlight = useRef(false);
   const validate = useRef(null);
   const validator = liveValidation && typeof action[LIVE_VALIDATOR] === "function" ? action[LIVE_VALIDATOR] : null;
@@ -851,13 +853,17 @@ export function Form({
     };
   }, [liveValidation, validator]);
 
-  // A save came back with messages: the fields committed while it was in
-  // flight are asked about now, against the values the form holds.
-  const validateChangedInFlight = () => {
-    if (!changedInFlight.current) return;
+  // The save is over and the form is given back: the fields committed while
+  // it was in flight are asked about now, against the values the form holds.
+  // After the render, not in the handler that ends the save: until React
+  // re-renders, a control disabled by `processing` (a fieldset, a hidden id
+  // inside it) is missing from the form's FormData. A save that succeeded
+  // cleared the flag, and a redirect keeps `processing` true.
+  useEffect(() => {
+    if (processing || !changedInFlight.current) return;
     changedInFlight.current = false;
     validate.current?.();
-  };
+  }, [processing]);
 
   const finish = () => {
     inFlight.current = false;
@@ -873,6 +879,9 @@ export function Form({
       clearTimeout(timer);
       window.removeEventListener("pageshow", onPageshow);
       if (leaving.current === release) leaving.current = null;
+      // What was committed while the page was leaving is asked about on the
+      // next commit.
+      changedInFlight.current = false;
       finish();
     };
     const onPageshow = (event) => {
@@ -910,7 +919,6 @@ export function Form({
         globalThis.console?.error?.(error);
         setErrors(answeredInvalid);
         finish();
-        validateChangedInFlight();
         return;
       }
       if (save && error === save.refreshError) {
@@ -924,7 +932,6 @@ export function Form({
         if (refused) {
           setErrors(refused);
           finish();
-          validateChangedInFlight();
         } else {
           fail(error);
         }
@@ -945,13 +952,11 @@ export function Form({
     if (invalid) {
       setErrors(invalid);
       finish();
-      validateChangedInFlight();
       return;
     }
 
     setErrors(NO_ERRORS);
     changed.current.clear();
-    changedInFlight.current = false;
     if (typeof onSuccess === "function") {
       try {
         await onSuccess(result);
@@ -962,6 +967,9 @@ export function Form({
         else globalThis.console?.error?.(error);
       }
     }
+    // The save succeeded: what was committed while it ran (onSuccess
+    // included) is asked about on the next commit, not now.
+    changedInFlight.current = false;
     // Its own call redirected with a full load. Unseen, any full-load redirect
     // during the save counts: staying busy is the side that never sends twice.
     if (save ? save.fullLoad : fullLoadRedirects !== loadsBefore) {

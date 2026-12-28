@@ -20,6 +20,15 @@ RSpec.describe Ruact::ServerFunctions::LiveValidation, :live_validation do
     "post[comments_attributes][1][author_id]" => [],
     "post[comments_attributes][new_1700000000][body]" => [],
     "post[items][0][name]" => [],
+    # Rows with no index (array-style nested attributes), at any depth.
+    "post[comments_attributes][][body]" => [],
+    "post[comments_attributes][][author_id]" => [],
+    "post[comments_attributes][][tag_ids][]" => [],
+    "post[author_attributes][addresses_attributes][][city]" => [],
+    "post[][title]" => [],
+    # Empty brackets at the end are an array value, not a row.
+    "post[tag_ids][][]" => %w[tag_ids tags],
+    "post[author_attributes][tag_ids][]" => %w[author.tag_ids author.tags],
     # Singular nested attributes, one level and two.
     "post[author_attributes][name]" => %w[author.name],
     "post[author_attributes][account_id]" => %w[author.account_id author.account],

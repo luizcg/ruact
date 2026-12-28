@@ -2,7 +2,7 @@
 
 # Issue #149 — live validation. A controller declares `ruact_live_validation`
 # and `<Form liveValidation>` asks it about the fields the user changed. A
-# validation request goes to the function's path plus `/__ruact_validate`
+# validation request goes to the function's path plus `/__ruact/validate`
 # (which the Railtie's middleware takes off and marks in the Rack env), with
 # the `Ruact-Live-Validation: 1` header and the `_ruact_live_validation[]`
 # body field. Pinned here, against a real database (in-memory SQLite) and the
@@ -91,11 +91,15 @@ module ServerLiveValidationSpecSupport
     end
     connection.create_table(:live_audits, force: true) { |t| t.string :note }
     connection.create_table(:live_validation_notes, force: true) { |t| t.string :text }
+    connection.create_table(:live_comments, force: true) do |t|
+      t.integer :live_post_id
+      t.string :body
+    end
   end
 
   def self.drop_tables!
     connection = ActiveRecord::Base.connection
-    %i[live_authors live_posts live_tags live_post_tags live_audits live_validation_notes].each do |table|
+    %i[live_authors live_posts live_tags live_post_tags live_audits live_validation_notes live_comments].each do |table|
       connection.drop_table(table, if_exists: true)
     end
   end
@@ -131,8 +135,16 @@ module ServerLiveValidationSpecSupport
     belongs_to :live_tag, class_name: "ServerLiveValidationSpecSupport::LiveTag"
   end
 
+  class LiveComment < ActiveRecord::Base
+    self.table_name = "live_comments"
+    belongs_to :live_post, class_name: "ServerLiveValidationSpecSupport::LivePost", optional: true
+    validates :body, presence: true
+  end
+
   class LivePost < ActiveRecord::Base
     self.table_name = "live_posts"
+    has_many :live_comments, class_name: "ServerLiveValidationSpecSupport::LiveComment", dependent: :delete_all
+    accepts_nested_attributes_for :live_comments
     belongs_to :live_author, class_name: "ServerLiveValidationSpecSupport::LiveAuthor", optional: false
     has_many :live_post_tags, class_name: "ServerLiveValidationSpecSupport::LivePostTag", dependent: :delete_all
     has_many :live_tags, through: :live_post_tags, class_name: "ServerLiveValidationSpecSupport::LiveTag"
@@ -208,7 +220,8 @@ module ServerLiveValidationSpecSupport
     end
 
     def live_post_params
-      params.require(:live_post).permit(:title, :body, :live_author_id, live_tag_ids: [])
+      params.require(:live_post)
+            .permit(:title, :body, :live_author_id, live_tag_ids: [], live_comments_attributes: [:body])
     end
   end
 
@@ -302,6 +315,12 @@ module ServerLiveValidationSpecSupport
       RAN << :authorized_create
       @authorized = true
       head :created
+    end
+
+    def destroy
+      RAN << :authorized_destroy
+      @authorized = true
+      head :no_content
     end
 
     private
@@ -411,10 +430,42 @@ module ServerLiveValidationSpecSupport
     end
   end
 
+  # The same guard on a controller that did not declare live validation.
+  class GuardedUndeclaredPostsController < ActionController::Base
+    include Ruact::Server
+
+    before_action { SEEN << [:before, ruact_validation_request?] }
+    after_action :verify_authorized, unless: :ruact_validation_request?
+
+    def create
+      RAN << :guarded_undeclared_create
+      @authorized = true
+      head :created
+    end
+
+    private
+
+    def verify_authorized
+      raise "#{self.class.name}##{action_name} authorized nothing" unless @authorized
+    end
+  end
+
   # A controller without Ruact::Server.
   class PlainPostsController < ActionController::Base
+    before_action { RAN << :plain_before }
+
     def create
       RAN << :plain_create
+      head :created
+    end
+  end
+
+  # An API controller without Ruact::Server.
+  class PlainApiPostsController < ActionController::API
+    before_action { RAN << :plain_api_before }
+
+    def create
+      RAN << :plain_api_create
       head :created
     end
   end
@@ -442,6 +493,8 @@ if defined?(ControllerRequestSpecSupport) &&
       patch  "/live/bare/:id",          to: "bare_posts#update"
       patch  "/live/wrapped/:id",       to: "wrapped_posts#update"
       post   "/live/authorized",        to: "authorized_posts#create"
+      delete "/live/authorized/:id",    to: "authorized_posts#destroy"
+      post   "/live/guarded_undeclared", to: "guarded_undeclared_posts#create"
       post   "/live/unguarded",         to: "unguarded_posts#create"
       post   "/live/limited",           to: "limited_posts#create"
       post   "/live/preset",            to: "preset/live_posts#create"
@@ -450,6 +503,7 @@ if defined?(ControllerRequestSpecSupport) &&
       get    "/live/protected/new",     to: "protected_posts#new"
       post   "/live/protected",         to: "protected_posts#create"
       post   "/live/plain",             to: "plain_posts#create"
+      post   "/live/plain_api",         to: "plain_api_posts#create"
     end
   end
 end
@@ -496,7 +550,7 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
   describe "a field the user changed" do
     it "answers its messages and runs no action" do
       before = rows
-      post "/live/posts/__ruact_validate",
+      post "/live/posts/__ruact/validate",
            { live_post: { title: "Hi", body: "" }, _ruact_live_validation: ["live_post[title]"] }, live
       expect(last_response.status).to eq(200)
       expect(body).to eq(
@@ -508,19 +562,19 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
     end
 
     it "answers no messages for it once it is valid" do
-      post "/live/posts/__ruact_validate",
+      post "/live/posts/__ruact/validate",
            { live_post: { title: "Long enough" }, _ruact_live_validation: ["live_post[title]"] }, live
       expect(body).to eq("errors" => {}, "validated" => ["title"])
     end
 
     it "leaves out the messages of a field the user did not change (the blank body)" do
-      post "/live/posts/__ruact_validate",
+      post "/live/posts/__ruact/validate",
            { live_post: { title: "Hi", body: "" }, _ruact_live_validation: ["live_post[title]"] }, live
       expect(body["errors"]).not_to have_key("body")
     end
 
     it "answers for every changed field it names" do
-      post "/live/posts/__ruact_validate",
+      post "/live/posts/__ruact/validate",
            { live_post: { title: "Hi", body: "" }, _ruact_live_validation: ["live_post[title]", "live_post[body]"] },
            live
       expect(body["errors"].keys).to contain_exactly("title", "body")
@@ -528,7 +582,7 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
     end
 
     it "accepts a single name sent as a plain field" do
-      post "/live/posts/__ruact_validate",
+      post "/live/posts/__ruact/validate",
            { live_post: { title: "Hi" }, _ruact_live_validation: "live_post[title]" }, live
       expect(body["validated"]).to eq(["title"])
     end
@@ -536,13 +590,13 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
 
   describe "input names" do
     it "maps a plain name to its attribute" do
-      post "/live/block/__ruact_validate",
+      post "/live/block/__ruact/validate",
            { title: "x", live_post: { title: "Hi" }, _ruact_live_validation: ["title"] }, live
       expect(body["errors"].keys).to eq(["title"])
     end
 
     it "shows the association's messages for its id field" do
-      post "/live/posts/__ruact_validate",
+      post "/live/posts/__ruact/validate",
            { live_post: { title: "Hello", live_author_id: "" }, _ruact_live_validation: ["live_post[live_author_id]"] },
            live
       expect(body["validated"]).to eq(%w[live_author_id live_author])
@@ -550,7 +604,7 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
     end
 
     it "shows the association's messages for an ids field" do
-      post "/live/posts/__ruact_validate",
+      post "/live/posts/__ruact/validate",
            { live_post: { title: "Hello", live_tag_ids: tags.map(&:id) },
              _ruact_live_validation: ["live_post[live_tag_ids][]"] },
            live
@@ -559,7 +613,7 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
     end
 
     it "never answers base messages" do
-      post "/live/posts/__ruact_validate",
+      post "/live/posts/__ruact/validate",
            { live_post: { title: "no base" }, _ruact_live_validation: ["live_post[title]", "base"] },
            live
       expect(body["errors"]).not_to have_key("base")
@@ -571,7 +625,7 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
     it "assigns the params to the record set_post set, and leaves the join rows as they were" do
       saved
       before = rows
-      patch "/live/posts/#{saved.id}/__ruact_validate",
+      patch "/live/posts/#{saved.id}/__ruact/validate",
             { live_post: { live_tag_ids: tags.map(&:id) }, _ruact_live_validation: ["live_post[live_tag_ids][]"] },
             live
       expect(last_response.status).to eq(200)
@@ -583,14 +637,14 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
 
     it "accepts the record's own value for a uniqueness validation" do
       saved
-      patch "/live/posts/#{saved.id}/__ruact_validate",
+      patch "/live/posts/#{saved.id}/__ruact/validate",
             { live_post: { title: "Saved title" }, _ruact_live_validation: ["live_post[title]"] }, live
       expect(body).to eq("errors" => {}, "validated" => ["title"])
     end
 
     it "rejects another record's value for a uniqueness validation" do
       saved
-      post "/live/posts/__ruact_validate",
+      post "/live/posts/__ruact/validate",
            { live_post: { title: "Saved title" }, _ruact_live_validation: ["live_post[title]"] }, live
       expect(body["errors"]).to eq("title" => ["Title has already been taken"])
     end
@@ -598,7 +652,7 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
     it "rolls back the join rows inside an app's own transaction too" do
       saved
       before = rows
-      patch "/live/wrapped/#{saved.id}/__ruact_validate",
+      patch "/live/wrapped/#{saved.id}/__ruact/validate",
             { live_post: { live_tag_ids: [tags[1].id] }, _ruact_live_validation: ["live_post[live_tag_ids][]"] }, live
       expect(body).to eq("errors" => {}, "validated" => %w[live_tag_ids live_tags])
       expect(rows).to eq(before)
@@ -609,7 +663,7 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
       saved
       allow(support::LivePost).to receive(:find).and_call_original
       expect do
-        patch "/live/bare/#{saved.id}/__ruact_validate",
+        patch "/live/bare/#{saved.id}/__ruact/validate",
               { live_post: { title: "Hi" }, _ruact_live_validation: ["live_post[title]"] },
               live
       end.to raise_error(Ruact::ConfigurationError, /no @bare_post.*before_action.*block/m)
@@ -620,14 +674,14 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
 
   describe "nothing is written" do
     it "rolls back a before_validation that writes" do
-      post "/live/posts/__ruact_validate",
+      post "/live/posts/__ruact/validate",
            { live_post: { title: "audit me" }, _ruact_live_validation: ["live_post[title]"] }, live
       expect(last_response.status).to eq(200)
       expect(support::LiveAudit.count).to eq(0)
     end
 
     it "rolls back a block that saves, and validates what it returned" do
-      post "/live/block/__ruact_validate",
+      post "/live/block/__ruact/validate",
            { mode: "save", live_post: { title: "Saved by the block", body: "b", live_author_id: author.id },
              _ruact_live_validation: ["live_post[title]"] },
            live
@@ -637,7 +691,7 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
     end
 
     it "validates a record that is not Active Record" do
-      post "/live/block/__ruact_validate", { mode: "signup", email: "nope", _ruact_live_validation: ["email"] }, live
+      post "/live/block/__ruact/validate", { mode: "signup", email: "nope", _ruact_live_validation: ["email"] }, live
       expect(body).to eq("errors" => { "email" => ["Email is invalid"] }, "validated" => ["email"])
     end
 
@@ -645,7 +699,7 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
       handler = ActiveRecord::Base.connection_handler
       allow(handler).to receive(:connection_pool_list).and_return([])
       allow(ActiveRecord::Base).to receive(:connection_pool).and_raise(ActiveRecord::ConnectionNotEstablished)
-      post "/live/block/__ruact_validate", { mode: "signup", email: "a@b", _ruact_live_validation: ["email"] }, live
+      post "/live/block/__ruact/validate", { mode: "signup", email: "a@b", _ruact_live_validation: ["email"] }, live
       expect(body).to eq("errors" => {}, "validated" => ["email"])
       # The tables are dropped through the real connection afterwards.
       allow(handler).to receive(:connection_pool_list).and_call_original
@@ -653,7 +707,7 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
     end
 
     it "takes the marker out of params before the block reads them" do
-      post "/live/block/__ruact_validate",
+      post "/live/block/__ruact/validate",
            { mode: "params", live_post: { title: "Hello" }, _ruact_live_validation: ["live_post[title]"] }, live
       expect(last_response.status).to eq(200)
       expect(body["validated"]).to eq(["title"])
@@ -664,7 +718,7 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
     it "answers 204 from a controller that did not declare live validation" do
       author
       before = rows
-      post "/live/undeclared/__ruact_validate",
+      post "/live/undeclared/__ruact/validate",
            { live_post: { title: "Hello" }, _ruact_live_validation: ["live_post[title]"] }, live
       expect(last_response.status).to eq(204)
       expect(support::RAN).to be_empty
@@ -674,9 +728,9 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
     it "answers 204 for an action the declaration does not cover (destroy, publish)" do
       saved
       before = rows
-      delete "/live/posts/#{saved.id}/__ruact_validate", { _ruact_live_validation: ["live_post[title]"] }, live
+      delete "/live/posts/#{saved.id}/__ruact/validate", { _ruact_live_validation: ["live_post[title]"] }, live
       expect(last_response.status).to eq(204)
-      post "/live/posts/#{saved.id}/publish/__ruact_validate", { _ruact_live_validation: ["live_post[title]"] }, live
+      post "/live/posts/#{saved.id}/publish/__ruact/validate", { _ruact_live_validation: ["live_post[title]"] }, live
       expect(last_response.status).to eq(204)
       expect(support::RAN).to be_empty
       expect(rows).to eq(before)
@@ -686,12 +740,24 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
       author
       before = rows
       fields = { live_post: { title: "Hello world", body: "b", live_author_id: author.id } }
-      post "/live/posts/__ruact_validate", fields, live
+      post "/live/posts/__ruact/validate", fields, live
       refused = [last_response.status, last_response.body[/\(\w+\)/]]
-      post "/live/posts/__ruact_validate", fields.merge(_ruact_live_validation: ["live_post[title]"]), json
+      post "/live/posts/__ruact/validate", fields.merge(_ruact_live_validation: ["live_post[title]"]), json
       expect(refused + [last_response.status, last_response.body[/\(\w+\)/]])
         .to eq([400, "(field_missing)", 400, "(header_missing)"])
       expect(support::RAN).to be_empty
+      expect(rows).to eq(before)
+    end
+
+    it "answers 400 to the validation URL with neither the header nor the field, and runs nothing" do
+      author
+      before = rows
+      post "/live/posts/__ruact/validate",
+           { live_post: { title: "Hello world", body: "b", live_author_id: author.id } }, json
+      expect(last_response.status).to eq(400)
+      expect(last_response.body).to include("(header_missing)")
+      expect(support::RAN).to be_empty
+      expect(support::AFTER).to eq(["create"])
       expect(rows).to eq(before)
     end
 
@@ -741,7 +807,7 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
       post "/live/posts", fields.merge(_ruact_live_validation: nil).to_json,
            json.merge("CONTENT_TYPE" => "application/json")
       expect(last_response.status).to eq(400)
-      post "/live/posts/__ruact_validate", fields.merge(_ruact_live_validation: nil).to_json,
+      post "/live/posts/__ruact/validate", fields.merge(_ruact_live_validation: nil).to_json,
            live.merge("CONTENT_TYPE" => "application/json")
       expect(last_response.status).to eq(400)
       expect(last_response.body).to include("malformed")
@@ -750,7 +816,7 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
     end
 
     it "is not a validation when the suffix is only in the query string" do
-      post "/live/posts?next=/__ruact_validate",
+      post "/live/posts?next=/__ruact/validate",
            { live_post: { title: "Hello world", body: "b", live_author_id: author.id } }, json
       expect(last_response.status).to eq(201)
       expect(support::RAN).to eq([:create])
@@ -758,18 +824,18 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
 
     it "answers 400 to the marker on a GET" do
       saved
-      get "/live/posts/#{saved.id}/publish/__ruact_validate", { _ruact_live_validation: ["live_post[title]"] }, live
+      get "/live/posts/#{saved.id}/publish/__ruact/validate", { _ruact_live_validation: ["live_post[title]"] }, live
       expect(last_response.status).to eq(400)
       expect(support::RAN).to be_empty
     end
 
     it "answers 400 to a header value other than 1 and to a malformed list" do
-      post "/live/posts/__ruact_validate", { _ruact_live_validation: ["live_post[title]"] },
+      post "/live/posts/__ruact/validate", { _ruact_live_validation: ["live_post[title]"] },
            json.merge("HTTP_RUACT_LIVE_VALIDATION" => "0")
       expect(last_response.status).to eq(400)
-      post "/live/posts/__ruact_validate", { _ruact_live_validation: { "a" => "b" } }, live
+      post "/live/posts/__ruact/validate", { _ruact_live_validation: { "a" => "b" } }, live
       expect(last_response.status).to eq(400)
-      post "/live/posts/__ruact_validate", { _ruact_live_validation: Array.new(1001) { |i| "f#{i}" } }, live
+      post "/live/posts/__ruact/validate", { _ruact_live_validation: Array.new(1001) { |i| "f#{i}" } }, live
       expect(last_response.status).to eq(400)
       expect(support::RAN).to be_empty
     end
@@ -779,7 +845,7 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
       expect(last_response.status).to eq(201)
       expect(support::RAN).to eq([:block_create])
       support::RAN.clear
-      post "/live/block/__ruact_validate", "{not json", live.merge("CONTENT_TYPE" => "application/json")
+      post "/live/block/__ruact/validate", "{not json", live.merge("CONTENT_TYPE" => "application/json")
       expect(last_response.status).to eq(400)
       expect(support::RAN).to be_empty
     end
@@ -793,14 +859,14 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
 
     it "does not fall through to the action when the params method is missing" do
       expect do
-        post "/live/bare/__ruact_validate",
+        post "/live/bare/__ruact/validate",
              { bare_post: { title: "Hi" }, _ruact_live_validation: ["bare_post[title]"] }, live
       end.to raise_error(Ruact::ConfigurationError, /bare_post_params/)
       expect(support::RAN).to be_empty
     end
 
     it "does not fall through to the action when the block raises" do
-      post "/live/block/__ruact_validate", { mode: "raise", _ruact_live_validation: ["title"] }, live
+      post "/live/block/__ruact/validate", { mode: "raise", _ruact_live_validation: ["title"] }, live
       expect(last_response.status).to eq(500)
       expect(body["_ruact_server_action_error"]).to be(true)
       expect(support::RAN).to be_empty
@@ -808,13 +874,13 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
 
     it "does not fall through to the action when the block returns no record" do
       expect do
-        post "/live/block/__ruact_validate", { mode: "nil", _ruact_live_validation: ["title"] }, live
+        post "/live/block/__ruact/validate", { mode: "nil", _ruact_live_validation: ["title"] }, live
       end.to raise_error(Ruact::ConfigurationError, /returned nil/)
       expect(support::RAN).to be_empty
     end
 
     it "does not fall through to the action on ParameterMissing" do
-      post "/live/posts/__ruact_validate", { title: "Hi", _ruact_live_validation: ["title"] }, live
+      post "/live/posts/__ruact/validate", { title: "Hi", _ruact_live_validation: ["title"] }, live
       expect(last_response.status).to be >= 400
       expect(support::RAN).to be_empty
       expect(support::LivePost.count).to eq(0)
@@ -824,7 +890,7 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
   describe "callbacks" do
     it "runs the before_action and after_action callbacks" do
       saved
-      patch "/live/posts/#{saved.id}/__ruact_validate",
+      patch "/live/posts/#{saved.id}/__ruact/validate",
             { live_post: { title: "Hi" }, _ruact_live_validation: ["live_post[title]"] },
             live
       expect(last_response.status).to eq(200)
@@ -833,7 +899,7 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
 
     it "stops at a before_action that redirects, with no record written" do
       before = rows
-      post "/live/posts/__ruact_validate",
+      post "/live/posts/__ruact/validate",
            { live_post: { title: "Hello world" }, _ruact_live_validation: ["live_post[title]"] },
            live.merge("HTTP_X_LOGIN" => "redirect")
       expect(body).to eq("$redirect" => "/login")
@@ -842,7 +908,7 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
     end
 
     it "stops at a before_action that halts" do
-      post "/live/posts/__ruact_validate",
+      post "/live/posts/__ruact/validate",
            { live_post: { title: "Hello world" }, _ruact_live_validation: ["live_post[title]"] },
            live.merge("HTTP_X_LOGIN" => "halt")
       expect(last_response.status).to eq(401)
@@ -853,12 +919,12 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
   describe "the validation URL" do
     def title = { live_post: { title: "Hi" }, _ruact_live_validation: ["live_post[title]"] }
 
-    it "is the function's path plus /__ruact_validate, under a relative URL root or a mount prefix too" do
-      post "/live/posts/__ruact_validate", title, live.merge("SCRIPT_NAME" => "/app")
+    it "is the function's path plus /__ruact/validate, under a relative URL root or a mount prefix too" do
+      post "/live/posts/__ruact/validate", title, live.merge("SCRIPT_NAME" => "/app")
       expect(last_response.status).to eq(200)
       expect(body["validated"]).to eq(["title"])
       saved
-      patch "/live/posts/#{saved.id}/__ruact_validate", title, live.merge("SCRIPT_NAME" => "/mounted/blog")
+      patch "/live/posts/#{saved.id}/__ruact/validate", title, live.merge("SCRIPT_NAME" => "/mounted/blog")
       expect(last_response.status).to eq(200)
       expect(support::AFTER).to eq(%w[create update])
       expect(support::RAN).to be_empty
@@ -876,13 +942,13 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
       router = live.merge("HTTP_RUACT_REQUEST" => "1")
       post "/live/posts", title.except(:_ruact_live_validation), router
       own = [last_response.status, last_response.headers["ruact-boundary"]]
-      post "/live/posts/__ruact_validate", title, router
+      post "/live/posts/__ruact/validate", title, router
       expect([last_response.status, last_response.headers["ruact-boundary"]]).to eq(own)
       expect(support::RAN).to be_empty if own.last == "native"
     end
 
     it "keeps a format suffix of the function's path" do
-      post "/live/posts.json/__ruact_validate", title, live
+      post "/live/posts.json/__ruact/validate", title, live
       expect(last_response.status).to eq(200)
       expect(body["validated"]).to eq(["title"])
       expect(support::RAN).to be_empty
@@ -891,18 +957,27 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
     it "shows in the request log as the browser sent it" do
       io = StringIO.new
       Rails.logger = ActiveSupport::Logger.new(io)
-      post "/live/posts/__ruact_validate", title, live
-      expect(io.string).to include('Started POST "/live/posts/__ruact_validate"')
+      post "/live/posts/__ruact/validate", title, live
+      expect(io.string).to include('Started POST "/live/posts/__ruact/validate"')
     end
 
-    it "answers 404 when it leads to a controller without Ruact::Server, and runs nothing" do
+    it "answers 404 when it leads to a controller without Ruact::Server, before any of its callbacks" do
       before = rows
-      post "/live/plain/__ruact_validate", title, live
+      post "/live/plain/__ruact/validate", title, live
       expect(last_response.status).to eq(404)
       expect(support::RAN).to be_empty
       expect(rows).to eq(before)
       post "/live/plain", {}, json
-      expect(support::RAN).to eq([:plain_create])
+      expect(support::RAN).to eq(%i[plain_before plain_create])
+    end
+
+    it "answers 404 from an ActionController::API controller without Ruact::Server too" do
+      post "/live/plain_api/__ruact/validate", title, live
+      expect(last_response.status).to eq(404)
+      expect(support::RAN).to be_empty
+      post "/live/plain_api", {}, json
+      expect(last_response.status).to eq(201)
+      expect(support::RAN).to eq(%i[plain_api_before plain_api_create])
     end
 
     it "is checked against the CSRF token, as a save is" do
@@ -911,10 +986,10 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
       controller.allow_forgery_protection = true
       get "/live/protected/new"
       token = last_response.body
-      post "/live/protected/__ruact_validate", title, live.merge("HTTP_X_CSRF_TOKEN" => token)
+      post "/live/protected/__ruact/validate", title, live.merge("HTTP_X_CSRF_TOKEN" => token)
       expect(last_response.status).to eq(200)
       expect(body["errors"]).to eq("title" => ["Title is too short (minimum is 5 characters)"])
-      post "/live/protected/__ruact_validate", title, live
+      post "/live/protected/__ruact/validate", title, live
       expect(last_response.status).to eq(403)
       expect(body.fetch("error_class")).to eq("ActionController::InvalidAuthenticityToken")
       expect(support::RAN).to be_empty
@@ -927,7 +1002,7 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
     def title = { live_post: { title: "Hello world" }, _ruact_live_validation: ["live_post[title]"] }
 
     it "is true in the before_action and after_action callbacks of a validation, false for a save" do
-      post "/live/posts/__ruact_validate", title, live
+      post "/live/posts/__ruact/validate", title, live
       expect(support::SEEN).to eq([[:before, true], [:after, true]])
       support::SEEN.clear
       post "/live/posts", { live_post: { title: "Hello world", body: "b", live_author_id: author.id } }, json
@@ -940,8 +1015,35 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
       expect(support::SEEN).to eq([[:before, true], [:after, true]])
     end
 
+    it "is true for a refused request that has the field but no header" do
+      post "/live/posts/__ruact/validate", title, json
+      expect(last_response.status).to eq(400)
+      expect(last_response.body).to include("(header_missing)")
+      expect(support::SEEN).to eq([[:before, true], [:after, true]])
+      expect(support::RAN).to be_empty
+    end
+
+    it "is true on a controller that did not declare live validation: its guard skips the 204" do
+      before = rows
+      post "/live/guarded_undeclared/__ruact/validate", title, live
+      expect([last_response.status, support::SEEN, support::RAN]).to eq([204, [[:before, true]], []])
+      expect(rows).to eq(before)
+      post "/live/guarded_undeclared", title.except(:_ruact_live_validation), json
+      expect(last_response.status).to eq(201)
+      expect(support::RAN).to eq([:guarded_undeclared_create])
+    end
+
+    it "is true for an action the declaration does not cover: its guard skips the 204" do
+      saved
+      before = rows
+      delete "/live/authorized/#{saved.id}/__ruact/validate", title, live
+      expect(last_response.status).to eq(204)
+      expect(support::RAN).to be_empty
+      expect(rows).to eq(before)
+    end
+
     it "lets an after_action guard that raises (Pundit's verify_authorized) skip a validation" do
-      post "/live/authorized/__ruact_validate", title, live
+      post "/live/authorized/__ruact/validate", title, live
       expect(last_response.status).to eq(200)
       expect(body).to eq("errors" => {}, "validated" => ["title"])
       post "/live/authorized", title.except(:_ruact_live_validation), json
@@ -953,7 +1055,7 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
       # The guard raises after the validation answered; what reaches the
       # request is an error either way, never the answer.
       expect do
-        post "/live/unguarded/__ruact_validate", title, live
+        post "/live/unguarded/__ruact/validate", title, live
       end.to raise_error(StandardError)
       expect(support::RAN).to be_empty
     end
@@ -961,7 +1063,7 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
     it "keeps validations out of a rate_limit on create" do
       support::LimitedPostsController::STORE.clear
       3.times do
-        post "/live/limited/__ruact_validate", title, live
+        post "/live/limited/__ruact/validate", title, live
         expect(last_response.status).to eq(200)
       end
       post "/live/limited", title.except(:_ruact_live_validation), json
@@ -977,7 +1079,7 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
 
     it "rolls back a write to a second database the process has not connected to yet" do
       expect(support::SecondaryRecord.connection_pool.connected?).to be(false)
-      post "/live/posts/__ruact_validate", title, live
+      post "/live/posts/__ruact/validate", title, live
       expect(last_response.status).to eq(200)
       expect(support.secondary_audits).to eq(0)
     end
@@ -987,7 +1089,7 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
         support::UnreachableRecord.establish_connection(adapter: "sqlite3", database: directory)
         expect { support::UnreachableRecord.connection.execute("SELECT 1") }.to raise_error(StandardError)
         support::UnreachableRecord.connection_pool.disconnect!
-        post "/live/posts/__ruact_validate",
+        post "/live/posts/__ruact/validate",
              { live_post: { title: "Hi" }, _ruact_live_validation: ["live_post[title]"] },
              live
         expect(last_response.status).to eq(200)
@@ -1004,7 +1106,7 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
       allow(LiveValidationNote).to receive(:find).and_call_original
       allow(LiveValidationNote).to receive(:find_by).and_call_original
       expect do
-        patch "/live/notes/#{note.id}/__ruact_validate",
+        patch "/live/notes/#{note.id}/__ruact/validate",
               { live_validation_note: { text: "x" }, _ruact_live_validation: ["live_validation_note[text]"] }, live
       end.to raise_error(Ruact::ConfigurationError, /no @live_validation_note/)
       expect(LiveValidationNote).not_to have_received(:find)
@@ -1013,7 +1115,7 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
     end
 
     it "validates the record a before_action built on create, not a new one over it" do
-      post "/live/preset/__ruact_validate",
+      post "/live/preset/__ruact/validate",
            { live_post: { title: "Hello world" }, _ruact_live_validation: ["live_post[title]", "live_post[body]"] },
            live
       expect(last_response.status).to eq(200)
@@ -1022,7 +1124,7 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
     end
 
     it "falls back from a namespaced controller to a top-level model" do
-      post "/live/admin/notes/__ruact_validate",
+      post "/live/admin/notes/__ruact/validate",
            { live_validation_note: { text: "x" }, _ruact_live_validation: ["live_validation_note[text]"] }, live
       expect(last_response.status).to eq(200)
       expect(body).to eq("errors" => { "text" => ["Text is too short (minimum is 3 characters)"] },
@@ -1033,8 +1135,34 @@ RSpec.describe "Issue #149: live validation on Ruact::Server", :live_validation 
   end
 
   describe "a field of a collection" do
+    it "gets no live messages in array-style rows: a blank row does not mark the filled one" do
+      author
+      before = rows
+      post "/live/posts/__ruact/validate",
+           "live_post[title]=Hello+world&live_post[body]=b&live_post[live_author_id]=#{author.id}" \
+           "&live_post[live_comments_attributes][][body]=Filled" \
+           "&live_post[live_comments_attributes][][body]=" \
+           "&_ruact_live_validation[]=live_post%5Blive_comments_attributes%5D%5B%5D%5Bbody%5D",
+           live.merge("CONTENT_TYPE" => "application/x-www-form-urlencoded")
+      expect(last_response.status).to eq(200)
+      expect(body).to eq("errors" => {}, "validated" => [])
+      expect(support::RAN).to be_empty
+      expect(rows).to eq(before)
+      expect(support::LiveComment.count).to eq(0)
+    end
+
+    it "still answers an array value of the record itself (tag_ids[])" do
+      post "/live/posts/__ruact/validate",
+           { live_post: { title: "Hello world", live_tag_ids: tags.map(&:id) },
+             _ruact_live_validation: ["live_post[live_tag_ids][]"] },
+           live
+      expect(last_response.status).to eq(200)
+      expect(body).to eq("errors" => { "live_tags" => ["Live tags are too many"] },
+                         "validated" => %w[live_tag_ids live_tags])
+    end
+
     it "gets no live messages: its rows share one key" do
-      post "/live/posts/__ruact_validate",
+      post "/live/posts/__ruact/validate",
            { live_post: { title: "Hi" },
              _ruact_live_validation: ["live_post[live_post_tags_attributes][1][live_tag_id]"] },
            live
