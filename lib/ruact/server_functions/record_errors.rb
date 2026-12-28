@@ -155,7 +155,8 @@ module Ruact
         # `ValidationErrors.normalize` of one record, a message at a time.
         def messages_of(record, errors, logger)
           errors.group_by_attribute.each_with_object({}) do |(attribute, attribute_errors), acc|
-            acc[attribute.to_s] = attribute_errors.map { |error| full_message(record, error, logger) }
+            # `to_s`: a `base` error added as an object would otherwise reach the JSON as one.
+            acc[attribute.to_s] = attribute_errors.map { |error| full_message(record, error, logger).to_s }
           end
         end
 
@@ -175,7 +176,7 @@ module Ruact
         def fallback_message(error)
           invalid = ::I18n.t(:"errors.messages.invalid", default: "is invalid")
           # A translation that needs a value of its own would show its placeholder.
-          invalid = "is invalid" if invalid.include?("%{")
+          invalid = "is invalid" if invalid.match?(/%[{<]/)
           if error.attribute == :base
             "#{error.base.class.model_name.human} #{invalid}"
           else

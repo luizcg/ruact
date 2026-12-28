@@ -112,13 +112,14 @@ RSpec.describe Ruact::ServerFunctions::RecordErrors do
   end
 
   describe ".given_new_errors with records that are == to each other" do
-    it "tells them apart by identity" do
+    it "tells them apart by identity", :aggregate_failures do
       form_class.class_eval do
         def ==(_other) = true
         alias_method :eql?, :==
         def hash = 1
       end
       found = described_class.with_errors([invalid, invalid])
+      expect(found.size).to eq(2)
       expect(described_class.given_new_errors(found, described_class.error_objects(found))).to eq([])
     end
   end
@@ -169,6 +170,7 @@ RSpec.describe Ruact::ServerFunctions::RecordErrors do
       expect(found).to eq("coupon_code" => ["Code promo est invalide"])
     ensure
       I18n.available_locales = available if available
+      I18n.reload!
     end
     # rubocop:enable Style/FormatStringToken
 
@@ -185,6 +187,27 @@ RSpec.describe Ruact::ServerFunctions::RecordErrors do
       I18n.reload!
     end
     # rubocop:enable Style/FormatStringToken
+
+    it "writes English for a fallback with a formatted placeholder too" do
+      I18n.backend.store_translations(:en, errors: { messages: { invalid: "must be a valid %<kind>s" } })
+      record = invalid
+      record.errors.clear
+      record.errors.add(:coupon_code, :invalid)
+      expect(described_class.messages(described_class.with_errors([record])))
+        .to eq("coupon_code" => ["Coupon code is invalid"])
+    ensure
+      I18n.reload!
+    end
+
+    it "sends a base error added as an object as its text, not as the object" do
+      failure = Object.new
+      def failure.to_s = "The service refused it"
+      record = invalid
+      record.errors.clear
+      record.errors.add(:base, failure)
+      expect(described_class.messages(described_class.with_errors([record])))
+        .to eq("base" => ["The service refused it"])
+    end
 
     it "falls back for a model that only includes ActiveModel::Validations" do
       model = Class.new { include ActiveModel::Validations }.new
