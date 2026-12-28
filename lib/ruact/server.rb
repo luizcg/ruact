@@ -254,7 +254,11 @@ module Ruact
       # dev `@errors`) are dropped from the serialized assigns; Rails' own
       # `view_assigns` only filters a fixed set of `@_` ivars, not every `@__`
       # one (see {Ruact::ValidationErrorsCollector::RESERVED_ASSIGN_KEYS}).
-      assigns = __ruact_action_assigns(view_assigns.except(*ValidationErrorsCollector::RESERVED_ASSIGN_KEYS))
+      visible = __ruact_visible_assigns
+      # Issue #150 — the records the ivars hold with errors, each asked once.
+      invalid = __ruact_records_with_errors(visible)
+      assigns = __ruact_without_invalid_records(__ruact_action_assigns(visible), invalid)
+      errors = __ruact_function_call_errors(visible, invalid)
 
       # Story 15.0 (F6) — reaching this branch means ruact itself is producing
       # the function-call response (fall-through: injection, plain JSON, or
@@ -262,22 +266,23 @@ module Ruact
       # is captured above so the flag ivar never leaks into the serialized body.
       @__ruact_function_response_owned = true
 
-      # Story 13.3 (FR98, AC3) — when the host opted into the validation-error
-      # round-trip (`ruact_errors(@record)` was called this request), inject the
-      # collected errors under the reserved JSON key `"errors"` alongside the
-      # serialized ivars, even on an otherwise-empty assigns set: an opted-in
-      # success must still surface `{"errors": {}}` so the client's `await`
-      # result carries `result.errors` on a single code path.
-      if __ruact_errors_touched?
+      # Story 13.3 (FR98, AC3) — when the host registered errors
+      # (`ruact_errors(@record)` was called this request), inject the collected
+      # errors under the reserved JSON key `"errors"` alongside the serialized
+      # ivars, even on an otherwise-empty assigns set: a registered success
+      # must still surface `{"errors": {}}` so the client's `await` result
+      # carries `result.errors` on a single code path. Issue #150 — without a
+      # call, the errors of the records the action left invalid go there too.
+      if errors
         payload = ServerFunctions::BucketTwoPayload.build(
           assigns, strict: Ruact.config.strict_serialization
         )
-        payload["errors"] = __ruact_errors
+        payload["errors"] = errors
         return render(json: payload)
       end
 
-      # An UNTOUCHED collector changes nothing — the 9.2 `204 No Content`
-      # empty-Bucket-2 contract is preserved.
+      # No call and no record with errors change nothing — the 9.2
+      # `204 No Content` empty-Bucket-2 contract is preserved.
       return head(:no_content) if assigns.empty?
 
       render json: ServerFunctions::BucketTwoPayload.build(
@@ -465,6 +470,10 @@ module Ruact
       return "live validation" if @__ruact_live_validation_answered
       return "function-call $redirect" if @__ruact_function_redirect
       return "function-call JSON (204, no ivars)" if response.status == 204
+      # Issue #150 — errors no `ruact_errors` call registered.
+      if @__ruact_automatic_errors
+        return "function-call JSON (errors of #{@__ruact_automatic_errors.map { |name| "@#{name}" }.join(', ')})"
+      end
 
       "function-call JSON"
     end

@@ -2,16 +2,16 @@
 
 require "active_support/concern"
 require_relative "server_functions/validation_errors"
+require_relative "server_functions/record_errors"
 
 module Ruact
   # Story 13.3 (FR98) — the per-request validation-error collector, shared by
   # {Ruact::Server} (Bucket-2 JSON-body injection + redirect flash stash) and
   # {Ruact::Controller} (page-render `errors` prop + redirect-back flash read).
   #
-  # This is the **opt-in** half of the Inertia-style `errors` round-trip
-  # (design (B), the explicit-allowlist grain that 13.1/13.2 reinforced — NO
-  # auto-injection, NO globally reserved prop on every response). A host action
-  # opts in with a single call after its save attempt:
+  # This is the **explicit** half of the Inertia-style `errors` round-trip (no
+  # globally reserved prop on every response). A host action registers what to
+  # send with a single call after its save attempt:
   #
   #   def create
   #     @post = Post.new(post_params)
@@ -33,6 +33,14 @@ module Ruact
   # a form component on the page render:
   #
   #   <PostForm post={@post} errors={ruact_errors} />
+  #
+  # Issue #150 — without a call, the errors of the records in the instance
+  # variables are sent: a function call that ends without rendering answers
+  # them (see {Ruact::Server#default_render}), and the reader gives them to a
+  # page. Only records (`ActiveModel::Validations`, `errors` an
+  # `ActiveModel::Errors`), never one in an ivar starting with `_` or named in
+  # `server_function_hidden_ivars`. A call, with any argument, replaces them:
+  # what was registered is what is sent.
   module ValidationErrorsCollector
     extend ActiveSupport::Concern
 
@@ -46,7 +54,7 @@ module Ruact
     # the reserved `errors` output key itself (a stray dev ivar literally named
     # `@errors` is dropped so it can neither clobber the round-trip key nor trip
     # strict serialization — the collector is the source of truth).
-    RESERVED_ASSIGN_KEYS = %w[__ruact_errors __ruact_errors_touched errors].freeze
+    RESERVED_ASSIGN_KEYS = ServerFunctions::RecordErrors::RESERVED_NAMES
 
     # Sentinel distinguishing the COLLECT call (`ruact_errors(record)`, argument
     # given) from the READ call (`ruact_errors`, no argument). `nil` is a valid
@@ -78,9 +86,11 @@ module Ruact
     #   @param record [#errors, ActiveModel::Errors, Hash, nil] the failed record
     #   @return [Hash{String=>Array<String>}] the normalized errors for +record+
     # @overload ruact_errors
-    #   @return [Hash{String=>Array<String>}] the always-present collector
+    #   @return [Hash{String=>Array<String>}] the always-present collector, or,
+    #     when nothing was registered, the messages of the records the instance
+    #     variables hold (issue #150)
     def ruact_errors(record = NOT_GIVEN)
-      return __ruact_errors if record.equal?(NOT_GIVEN)
+      return __ruact_errors_to_read if record.equal?(NOT_GIVEN)
 
       normalized = ServerFunctions::ValidationErrors.normalize(record)
       @__ruact_errors_touched = true
@@ -96,6 +106,54 @@ module Ruact
     # never collides with the dev's own assigns during Bucket-2 serialization.
     def __ruact_errors
       @__ruact_errors ||= {}
+    end
+
+    # Issue #150 — what the reader gives: what was registered, or, when nothing
+    # was, the messages of the records in the instance variables (a page's
+    # `errors={ruact_errors}` after a plain `render :new`).
+    def __ruact_errors_to_read
+      return __ruact_errors if __ruact_errors_touched?
+
+      found = __ruact_action_records_with_errors(__ruact_records_with_errors(__ruact_visible_assigns))
+      found.empty? ? __ruact_errors : ServerFunctions::RecordErrors.messages(found, logger: __ruact_errors_logger)
+    end
+
+    # Where a message ruact could not build is reported: `Rails.logger`, as
+    # ruact's other request warnings.
+    def __ruact_errors_logger
+      ::Rails.logger if defined?(::Rails) && ::Rails.respond_to?(:logger)
+    end
+
+    # The instance variables a view would see, minus the collector's own. Empty
+    # on a host without views (not a controller).
+    def __ruact_visible_assigns
+      return {} unless respond_to?(:view_assigns, true)
+
+      view_assigns.except(*RESERVED_ASSIGN_KEYS)
+    end
+
+    # The records among +assigns+ with errors now, each once, minus the
+    # instance variables ruact never reports (see
+    # {ServerFunctions::RecordErrors.reportable}).
+    #
+    # @return [Array<Array(Object, ActiveModel::Errors)>]
+    def __ruact_records_with_errors(assigns)
+      reportable = ServerFunctions::RecordErrors.reportable(
+        assigns, hidden: Ruact.config.server_function_hidden_ivars
+      )
+      ServerFunctions::RecordErrors.with_errors(reportable.values)
+    end
+
+    # +found+ minus the records a callback left with errors before a function
+    # call's action ran and whose errors the action did not touch (no error
+    # object they did not hold then; see {ServerFunctions::ActionAssigns}):
+    # those errors are not the action's. Outside a function call there is no
+    # such snapshot.
+    def __ruact_action_records_with_errors(found)
+      before = @__ruact_records_with_errors_before
+      return found unless before
+
+      ServerFunctions::RecordErrors.given_new_errors(found, before)
     end
 
     # Whether `ruact_errors` was called in a writing form this request (or the
