@@ -4,10 +4,13 @@
 // Issue #161 — React matches the new tree to the old one by position and type,
 // so the edit page of another record kept the fields and client component
 // state of the one before, under the new record's form. The page is keyed by
-// the path in the address bar: a page on another path starts from its own
-// values, as after a full load (Turbo resets it too); a page on the same path
-// (a redirect back, revalidate(), a query string, a 422 answered in place)
-// keeps what is on screen.
+// the path of the URL its tree came from (the router's `{ path }`), not by the
+// address bar when it arrives, which may not have moved (revalidate(), a
+// redirect) or may have moved meanwhile (Back, then Forward): a page on another
+// path starts from its own values, as after a full load (Turbo resets it too);
+// a page on the same path (a redirect back, revalidate(), a query string)
+// keeps what is on screen, and so does a tree without a path (a 422 answered
+// in place: the page the form was on).
 //
 // The key is on what the root error boundary holds, not on the boundary: it
 // stays mounted, so an error a client component of the page being left throws

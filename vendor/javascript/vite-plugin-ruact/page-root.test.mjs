@@ -153,6 +153,17 @@ function deferred() {
   return { promise, resolve };
 }
 
+// A `fetch` that answers when told, or fails as an aborted fetch does.
+function pendingFetch() {
+  const pending = {};
+  pending.impl = (_url, { signal }) => new Promise((resolve, reject) => {
+    pending.signal = signal;
+    pending.answer = resolve;
+    signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+  });
+  return pending;
+}
+
 // Back or Forward, once the browser has moved.
 async function traverse(step) {
   await act(async () => {
@@ -289,6 +300,109 @@ describe("Back, then Forward before the page arrives (Issue #161)", () => {
     expect(form().getAttribute("action")).toBe("/posts/1");
     expect(title().value).toBe("Post 1");
   });
+
+  // The page is keyed by where its tree came from, not by the address when it
+  // arrives: post 1's tree shows as post 1's page, never in post 2's fields.
+  it("shows a revalidate() started meanwhile as the page it fetched, not in the fields on screen", async () => {
+    await mount("/posts/1/edit", editPage(1, "Post 1"));
+    fetch.mockResolvedValueOnce(respond(editPage(2, "Post 2"), { url: "/posts/2/edit" }));
+    await follow('a[href="/posts/2/edit"]');
+    type(title(), "typed on post 2");
+    type(draft(), "draft of post 2");
+
+    const back = pendingFetch();
+    fetch.mockImplementationOnce(back.impl);
+    await traverse(() => history.back());
+    const refresh = deferred();
+    fetch.mockReturnValueOnce(refresh.promise);
+    let revalidated;
+    act(() => { revalidated = globalThis.__ruact_revalidate(); });
+    expect(fetch.mock.calls[2][0]).toBe("/posts/1/edit");
+    await traverse(() => history.forward());
+    expect(location.pathname).toBe("/posts/2/edit");
+
+    refresh.resolve(respond(editPage(1, "Post 1"), { url: "/posts/1/edit" }));
+    await act(async () => { await revalidated; });
+    await settle();
+
+    expect(form().getAttribute("action")).toBe("/posts/1");
+    expect(title().value).toBe("Post 1");
+    expect(draft().value).toBe("Post 1");
+
+    // That page is post 1's: Back to its address has nothing to fetch.
+    await traverse(() => history.back());
+    await settle();
+    expect(location.pathname).toBe("/posts/1/edit");
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(title().value).toBe("Post 1");
+  });
+
+  // The form on screen is post 2's: its 422 is post 2's page again, whatever
+  // the address says by then.
+  it("keeps the page on screen when its form is answered 422 in place while Back is pending", async () => {
+    await mount("/posts/1/edit", editPage(1, "Post 1"));
+    fetch.mockResolvedValueOnce(respond(editPage(2, "Post 2"), { url: "/posts/2/edit" }));
+    await follow('a[href="/posts/2/edit"]');
+    type(title(), "typed on post 2");
+    type(draft(), "draft of post 2");
+    const field = title();
+
+    const back = pendingFetch();
+    fetch.mockImplementationOnce(back.impl);
+    await traverse(() => history.back());
+    fetch.mockResolvedValueOnce(respond(editPage(2, "Post 2"), { url: "/posts/2", status: 422 }));
+    await save();
+
+    expect(back.signal.aborted).toBe(true);
+    expect(form().getAttribute("action")).toBe("/posts/2");
+    expect(title()).toBe(field);
+    expect(title().value).toBe("typed on post 2");
+    expect(draft().value).toBe("draft of post 2");
+
+    // Forward to post 2's address: that page is on screen already.
+    await traverse(() => history.forward());
+    await settle();
+    expect(location.pathname).toBe("/posts/2/edit");
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(title()).toBe(field);
+    expect(title().value).toBe("typed on post 2");
+    expect(draft().value).toBe("draft of post 2");
+  });
+});
+
+// The address stays, the page is another one: it starts from its own values.
+describe("a page of another path shown under the same address (Issue #161)", () => {
+  it("starts afresh when revalidate() is answered by a redirect to another path", async () => {
+    await mount("/posts/1/edit", editPage(1, "Post 1"));
+    type(title(), "typed on post 1");
+    type(draft(), "draft of post 1");
+
+    fetch.mockResolvedValueOnce(respond(editPage(2, "Post 2"), { url: "/posts/2/edit", redirected: true }));
+    await act(async () => {
+      await globalThis.__ruact_revalidate();
+    });
+
+    expect(location.pathname).toBe("/posts/1/edit");
+    expect(form().getAttribute("action")).toBe("/posts/2");
+    expect(title().value).toBe("Post 2");
+    expect(draft().value).toBe("Post 2");
+  });
+
+  it("starts afresh when a save is answered with a redirect instruction of type replace", async () => {
+    await mount("/posts/1/edit", editPage(1, "Post 1"));
+    type(title(), "typed on post 1");
+    type(draft(), "draft of post 1");
+
+    fetch
+      .mockResolvedValueOnce(respond('0:{"redirectUrl":"/posts/2/edit","redirectType":"replace"}\n'))
+      .mockResolvedValueOnce(respond(editPage(2, "Post 2"), { url: "/posts/2/edit" }));
+    await save();
+
+    expect(form().getAttribute("action")).toBe("/posts/2");
+    expect(title().value).toBe("Post 2");
+    expect(draft().value).toBe("Post 2");
+    expect(form().hasAttribute("aria-busy")).toBe(false);
+  });
 });
 
 describe("a render error on the same path (Issue #161)", () => {
@@ -413,9 +527,11 @@ describe("the busy state of the form being saved (Issue #146)", () => {
 
 describe("a page that streams, on another path (Issue #161)", () => {
   // The edit page of post 2 with a <Suspense> whose content comes later.
-  function streamingPage() {
+  function streamingPage({ signal = null } = {}) {
     let controller;
     const stream = new ReadableStream({ start(c) { controller = c; } });
+    // As a fetch's body: aborting the fetch cuts it.
+    signal?.addEventListener("abort", () => controller.error(new DOMException("aborted", "AbortError")));
     const rows = editPage(2, "Post 2", { extra: [
       ["$", "$4", "late", { fallback: ["$", "p", null, { children: "loading" }], children:
         ["$", "$L3", null, { fallback: ["$", "p", null, { children: "loading" }], children: "$L5" }] }],
@@ -470,6 +586,31 @@ describe("a page that streams, on another path (Issue #161)", () => {
     expect(title().value).toBe("Post 2");
   });
 
+  // Back cuts the stream of the page on screen; Forward before Back's page
+  // arrives cancels Back, and the page is fetched again to fill its boundary.
+  it("fills the content Back cut off when Forward cancels Back", async () => {
+    await mount("/posts/1/edit", editPage(1, "Post 1"));
+    fetch.mockImplementationOnce((_url, { signal }) => Promise.resolve(streamingPage({ signal }).response));
+    await follow('a[href="/posts/2/edit"]');
+    type(title(), "typed on post 2");
+    expect(container.textContent).toContain("loading");
+
+    const back = pendingFetch();
+    const again = streamingPage();
+    fetch.mockImplementationOnce(back.impl).mockResolvedValueOnce(again.response);
+    await traverse(() => history.back());
+    await traverse(() => history.forward());
+    await settle();
+    await act(async () => again.finish());
+    await settle();
+
+    expect(back.signal.aborted).toBe(true);
+    expect(fetch.mock.calls.map((call) => call[0])).toEqual(["/posts/2/edit", "/posts/1/edit", "/posts/2/edit"]);
+    expect(container.textContent).toContain("history of post 2");
+    expect(container.textContent).not.toContain("loading");
+    expect(title().value).toBe("typed on post 2");
+  });
+
   it("shows only the newer page when a second navigation supersedes one in flight", async () => {
     await mount("/posts/1/edit", editPage(1, "Post 1"));
     let answerFirst;
@@ -508,12 +649,12 @@ describe("a page on the same path, as before (Issue #161)", () => {
     expect(document.activeElement).toBe(field);
   });
 
-  it("goes by the address bar: revalidate() on an address with a trailing slash keeps the page", async () => {
+  it("keeps the page through revalidate() on an address with a trailing slash", async () => {
     await mount("/posts/1/edit/", editPage(1, "Post 1"));
     type(title(), "typed");
 
-    // Whatever URL the answer came from, revalidate() does not move the address.
-    fetch.mockResolvedValueOnce(respond(editPage(1, "Post 1"), { url: "/posts/1/edit" }));
+    // Not redirected, a fetch answers from the URL it asked for.
+    fetch.mockResolvedValueOnce(respond(editPage(1, "Post 1"), { url: "/posts/1/edit/" }));
     await act(async () => {
       await globalThis.__ruact_revalidate();
     });
