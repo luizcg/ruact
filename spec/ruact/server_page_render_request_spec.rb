@@ -24,8 +24,9 @@
 #     take as a success.
 #
 # Everything Rails can render stays Rails': a template for the negotiated
-# format, another renderer, another folder's template, a template that exists
-# in no format, a page or Flight request, a GET. Pinned on a controller with
+# format, a render with its own `formats:`, another renderer, another
+# folder's template, a template that exists in no format, a page or Flight
+# request, a GET. Pinned on a controller with
 # `Ruact::Server` only and with `Ruact::Controller` too, in both orders.
 
 require "action_controller/railtie"
@@ -94,6 +95,8 @@ module ServerPageRenderSpecSupport
     included do
       before_action :set_checked_post, only: :create_checked
       before_action :deny, only: :create_denied
+      before_action :set_saved_post, only: :update
+      before_action(only: %i[create_typed create_typed_empty]) { self.content_type = "text/html" }
       after_action { response.headers["X-After-Action"] = "ran" }
 
       rescue_from ActiveRecord::RecordInvalid do |error|
@@ -113,6 +116,15 @@ module ServerPageRenderSpecSupport
       end
     end
 
+    # The scaffold's update: the record a before_action loaded fails to save.
+    def update
+      if @post.update(post_params)
+        redirect_to "/page-render/#{controller_name}/#{@post.id}"
+      else
+        render :edit, status: UNPROCESSABLE
+      end
+    end
+
     def create_bang
       @post = Post.create!(post_params)
       redirect_to "/page-render/#{controller_name}/#{@post.id}"
@@ -122,6 +134,10 @@ module ServerPageRenderSpecSupport
     def create_hash = invalid_then { render action: :new, status: 422 }
     def create_template = invalid_then { render template: "#{controller_path}/new", status: 422 }
     def create_layout = invalid_then { render :new, status: 422, layout: "no_such_layout" }
+    def create_rooted_template = invalid_then { render template: "/#{controller_path}/new", status: 422 }
+    def create_rooted_string = invalid_then { render "/#{controller_path}/new", status: 422 }
+    def create_typed = invalid_then { render :new, status: 422 }
+    def create_typed_empty = render(:new, status: 422)
     def create_ok = invalid_then { render :new }
     def create_localized = invalid_then { render :localized, status: 422 }
 
@@ -137,6 +153,13 @@ module ServerPageRenderSpecSupport
     def create_registered
       invalid_then do
         ruact_errors(Signup.new.tap(&:valid?))
+        render :new, status: 422
+      end
+    end
+
+    def create_registered_post
+      invalid_then do
+        ruact_errors(@post)
         render :new, status: 422
       end
     end
@@ -176,6 +199,28 @@ module ServerPageRenderSpecSupport
     # Its only template is a variant the request did not ask for.
     def create_other_variant = invalid_then { render :phoned, status: 422 }
     def create_html_format = invalid_then { render :new, formats: :html, status: 422 }
+    def create_js_format = invalid_then { render :new, formats: [:js], status: 422 }
+    def create_xml_format = invalid_then { render :new, formats: :xml, status: 422 }
+    def create_json_template_layout = invalid_then { render :show, layout: "no_such_layout", status: 422 }
+
+    # Variants, as Rails picks them: `variants:` wins over the request's
+    # variant, which wins over `variant:`.
+    def create_variants_over_request
+      request.variant = :phone
+      invalid_then { render :tabbed, variants: [:tablet], status: 422 }
+    end
+
+    def create_variants_json
+      request.variant = :phone
+      invalid_then { render :paged, variants: [:tablet], status: 422 }
+    end
+
+    def create_request_over_variant
+      request.variant = :phone
+      invalid_then { render :tabbed, variant: :tablet, status: 422 }
+    end
+
+    def create_variant_option = invalid_then { render :phoned, variant: :phone, status: 422 }
 
     def create_scaffold
       invalid_then do
@@ -195,6 +240,10 @@ module ServerPageRenderSpecSupport
 
     def post_params
       params.require(:post).permit(:title, :body)
+    end
+
+    def set_saved_post
+      @post = Post.create!(title: "Saved")
     end
 
     def set_checked_post
@@ -231,6 +280,13 @@ module ServerPageRenderSpecSupport
     ruact_live_validation { Post.new(post_params) }
   end
 
+  # Issue #157 — an API controller: no views, as before.
+  class ApiPostsController < ActionController::API
+    include Ruact::Server
+
+    def create_created = render(status: :created)
+  end
+
   CONTROLLERS = {
     "server_only_posts" => ServerOnlyPostsController,
     "page_posts" => PagePostsController,
@@ -249,10 +305,15 @@ ServerPageRenderSpecSupport::CONTROLLERS.each_key do |name|
          end
   ControllerRequestSpecSupport.write_view(folder, "new", page)
   ControllerRequestSpecSupport.write_view(folder, "show", %(<p>show</p>\n))
+  ControllerRequestSpecSupport.write_view(folder, "edit", page)
   views = ControllerRequestSpecSupport.app_root.join("app/views", folder)
   File.write(views.join("show.json.erb"), %({"json":"show"}))
   File.write(views.join("localized.en.html.erb"), %(<p>localized</p>\n))
   File.write(views.join("phoned.html+phone.erb"), %(<p>phoned</p>\n))
+  File.write(views.join("tabbed.json+phone.erb"), %({"json":"phone"}))
+  File.write(views.join("tabbed.html+tablet.erb"), %(<p>tabbed</p>\n))
+  File.write(views.join("paged.json+tablet.erb"), %({"json":"tablet"}))
+  File.write(views.join("paged.html+phone.erb"), %(<p>paged</p>\n))
 end
 ControllerRequestSpecSupport.write_view("server_page_render_spec_support/elsewhere", "new", %(<p>elsewhere</p>\n))
 
@@ -267,7 +328,9 @@ if defined?(ControllerRequestSpecSupport) &&
           post "/page-render/#{name}/#{action}", to: "#{name}##{action}"
         end
         post "/page-render/#{name}", to: "#{name}#create"
+        patch "/page-render/#{name}/update", to: "#{name}#update"
       end
+      post "/page-render/api_posts/create_created", to: "api_posts#create_created"
     end
   end
 end
@@ -324,7 +387,8 @@ RSpec.describe "Issue #157: a function call that renders the page again" do
         end
 
         it "answers them for every way of naming the page", :aggregate_failures do
-          %w[create_string create_hash create_template create_layout create_format_json].each do |action|
+          %w[create_string create_hash create_template create_rooted_template create_rooted_string create_layout
+             create_format_json].each do |action|
             call(action)
             expect([action, last_response.status, body]).to eq([action, 422, { "errors" => blank }])
           end
@@ -332,6 +396,28 @@ RSpec.describe "Issue #157: a function call that renders the page again" do
 
         it "answers them for a page that exists as a locale or variant template", :aggregate_failures do
           %w[create_localized create_variant].each do |action|
+            call(action)
+            expect([action, last_response.status, body]).to eq([action, 422, { "errors" => blank }])
+          end
+        end
+
+        it "answers them for the page of an update whose save failed", :aggregate_failures do
+          patch "#{base}/update", { post: { title: "" } }, json
+          expect([last_response.status, body]).to eq([422, { "errors" => blank }])
+          expect(support::Post.pluck(:title)).to eq(["Saved"])
+        end
+
+        it "answers them as JSON when the content type was set before", :aggregate_failures do
+          call(:create_typed)
+          expect([last_response.status, last_response.media_type, body])
+            .to eq([422, "application/json", { "errors" => blank }])
+          call(:create_typed_empty)
+          expect([last_response.status, last_response.media_type, last_response.body])
+            .to eq([422, "application/json", ""])
+        end
+
+        it "picks the variant as Rails does", :aggregate_failures do
+          %w[create_variants_over_request create_variant_option].each do |action|
             call(action)
             expect([action, last_response.status, body]).to eq([action, 422, { "errors" => blank }])
           end
@@ -417,6 +503,39 @@ RSpec.describe "Issue #157: a function call that renders the page again" do
           expect([last_response.status, last_response.body]).to eq([422, "nope"])
         end
 
+        it "renders a template of the variant Rails picks", :aggregate_failures do
+          call(:create_variants_json)
+          expect([last_response.status, last_response.body]).to eq([422, %({"json":"tablet"})])
+          call(:create_request_over_variant)
+          expect([last_response.status, last_response.body]).to eq([422, %({"json":"phone"})])
+        end
+
+        # Rails adds :html to a lone `formats: [:js]`: it renders the HTML
+        # template, which on a ruact page raises as any page Rails renders.
+        # Rails appends it to the render's own array, which its lookup cache
+        # also keeps as a key, so a later such render in the same process can
+        # miss the template: the cache is cleared for a first render.
+        it "leaves a render with formats: to Rails", :aggregate_failures do
+          call(:create_html_format)
+          expect([last_response.status, last_response.media_type]).to eq([422, "text/html"])
+          ActionView::LookupContext::DetailsKey.clear
+          call(:create_js_format)
+          if name == "server_only_posts"
+            expect([last_response.status, last_response.media_type, last_response.body])
+              .to eq([422, "text/html", "<p>the form</p>\n"])
+          else
+            expect(last_response.status).to eq(500)
+            expect(body.fetch("message")).to include("is being rendered by Rails, outside ruact")
+          end
+          call(:create_xml_format)
+          expect([last_response.status, body.fetch("error_class")]).to eq([500, "ActionView::MissingTemplate"])
+        end
+
+        it "still fails on a layout that does not exist" do
+          call(:create_json_template_layout)
+          expect([last_response.status, body.fetch("error_class")]).to eq([500, "ActionView::MissingTemplate"])
+        end
+
         it "renders the respond_to format.json branch" do
           call(:create_scaffold)
           expect([last_response.status, body]).to eq([422, { "title" => ["can't be blank"] }])
@@ -483,7 +602,28 @@ RSpec.describe "Issue #157: a function call that renders the page again" do
     end
   end
 
+  describe "an API controller" do
+    it "answers a render of a status alone as before", :aggregate_failures do
+      post "/page-render/api_posts/create_created", {}, json
+      expect([last_response.status, last_response.body]).to eq([201, " "])
+    end
+  end
+
   describe "the development log" do
+    it "names the template of an answer after ruact_errors, and does not warn", :aggregate_failures do
+      allow(Rails.logger).to receive(:info)
+      allow(Rails.logger).to receive(:warn)
+      allow(Rails).to receive(:env).and_return(ActiveSupport::StringInquirer.new("development"))
+      post "/page-render/server_only_posts/create_registered_post", {}, json
+      expect([last_response.status, body]).to eq([422, { "errors" => blank }])
+      expect(Rails.logger).not_to have_received(:warn)
+      expect(Rails.logger).to have_received(:info).with(
+        "[ruact] ServerPageRenderSpecSupport::ServerOnlyPostsController#create_registered_post — " \
+        "Accept: application/json + POST " \
+        "→ function-call JSON (no JSON template for server_page_render_spec_support/server_only_posts/new)"
+      )
+    end
+
     it "names the render the errors answered" do
       allow(Rails.logger).to receive(:info)
       allow(Rails).to receive(:env).and_return(ActiveSupport::StringInquirer.new("development"))

@@ -32,21 +32,26 @@ module Ruact
     #
     # The render is a plain template render of this controller's template
     # (`render :new`, `render "new"`, `render action:`, `render template:
-    # "<controller_path>/new"`, `render status: 422`), which Rails would not
-    # find for the format and details of this render, and would find as HTML.
+    # "<controller_path>/new"` with or without a leading slash, `render
+    # status: 422`), which Rails would not find for the format and details of
+    # this render, and would find as HTML. The answer is JSON whatever content
+    # type was set before it.
     # Everything else is Rails', as before: a template for the negotiated
-    # format (`new.json.jbuilder`, a `format.json` branch), every other
-    # renderer, another folder's template, a template that exists in no format
-    # (still `MissingTemplate`), and every request that is not a function call.
+    # format (`new.json.jbuilder`, a `format.json` branch), a render that
+    # names its own `formats:` (Rails adds them to the request's, and `:html`
+    # to a lone `:js`), every other renderer, another folder's template, a
+    # template that exists in no format (still `MissingTemplate`), and every
+    # request that is not a function call.
     #
     # `render` is PUBLIC, as Rails has it: Rails excludes its own public methods
     # from `action_methods`, so it is not routable.
     module PageRenderAnswer
       # The options of a plain template render (Ruact::Controller::PageRendering
-      # takes the same ones). Any other key is another renderer or something
-      # ruact does not know: the render is Rails'.
+      # takes the same ones, and `formats:`). Any other key is another renderer,
+      # a render with its own formats, or something ruact does not know: the
+      # render is Rails'.
       TEMPLATE_RENDER_OPTIONS = %i[action template locals status location layout content_type
-                                   formats variants variant handlers locale assigns].freeze
+                                   variants variant handlers locale assigns].freeze
       private_constant :TEMPLATE_RENDER_OPTIONS
 
       def render(*args, &block)
@@ -81,13 +86,14 @@ module Ruact
       end
 
       # The name and prefixes Rails looks the template up with, when it is one
-      # of this controller's: `template: "<controller_path>/new"`, or an action
-      # (`:new`, `action: :new`, none at all: the current action) looked up in
-      # the controller's `_prefixes`, as Rails does.
+      # of this controller's: `template: "<controller_path>/new"` (a leading
+      # slash is the same template to Rails), or an action (`:new`, `action:
+      # :new`, none at all: the current action) looked up in the controller's
+      # `_prefixes`, as Rails does.
       def __ruact_render_lookup(options)
         if options.key?(:template)
           directory, name = File.split(options[:template].to_s)
-          [name, [controller_path]] if directory == controller_path
+          [name, [controller_path]] if directory.delete_prefix("/") == controller_path
         else
           name = (options[:action] || action_name).to_s
           [name, _prefixes] unless name.include?("/")
@@ -95,11 +101,12 @@ module Ruact
       end
 
       # The lookup details of this render, as Rails' render sets them: its own
-      # `formats:` / `locale:` / `handlers:`, and its variants (`variants:`,
-      # else the request's variant, else `variant:`). Left out, the lookup
-      # context's own: the negotiated format, the current locale.
+      # `locale:` / `handlers:`, and its variants (`variants:`, else the
+      # request's variant, else `variant:`: Rails' `_process_variant` puts the
+      # request's over `variant:`). Left out, the lookup context's own: the
+      # negotiated format, the current locale.
       def __ruact_render_lookup_details(options)
-        details = options.slice(:formats, :locale, :handlers)
+        details = options.slice(:locale, :handlers)
         variants = options[:variants] || request.variant.presence || options[:variant]
         details[:variants] = variants if variants
         details.compact.transform_values { |value| Array(value) }
@@ -114,6 +121,9 @@ module Ruact
         # the development log says which page it stands for.
         @__ruact_function_response_owned = true
         @__ruact_page_render_answered = page
+        # `render json:` and `head` keep a content type set before them (a
+        # before_action's `self.content_type =`): the answer is JSON.
+        self.content_type = Mime[:json]
 
         if errors&.any? || (errors && (200..299).cover?(status))
           render json: { "errors" => errors }, status: status, location: options[:location]
