@@ -1134,6 +1134,55 @@ describe("the address returning to the page on screen while a navigation is pend
     expect(onNavigate).toHaveBeenLastCalledWith("again", { path: "/products/2" });
   });
 
+  // The page fetched again arrives while the address is still Back's: it is the
+  // page that was on screen, still shown under its own address, so Forward to
+  // that address has nothing to fetch.
+  it("keeps the page's own address when the page fetched again arrives under Back's", async () => {
+    fetch
+      .mockImplementationOnce(streamingPage("/products/2"))
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValue(respond({ body: '0:"again"\n', url: `${ORIGIN}/products/2` }));
+    click(dom.listeners, "/products/2");
+    await settle();
+
+    popstate("/products/1");
+    await settle();
+    await settle();
+    expect(fetch.mock.calls.map((call) => call[0])).toEqual(["/products/2", "/products/1", "/products/2"]);
+    expect(onNavigate).toHaveBeenLastCalledWith("again", { path: "/products/2" });
+    expect(onNavigate).toHaveBeenCalledTimes(2);
+
+    popstate("/products/2");
+    await settle();
+
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(onNavigate).toHaveBeenCalledTimes(2);
+  });
+
+  it("fetches the page on screen again when a later navigation fails after it was fetched again", async () => {
+    fetch
+      .mockImplementationOnce(streamingPage("/products/2"))
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockImplementationOnce(streamingPage("/products/2"))
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValue(respond({ body: '0:"again"\n', url: `${ORIGIN}/products/2` }));
+    click(dom.listeners, "/products/2");
+    await settle();
+
+    popstate("/products/1");
+    await settle();
+    await settle();
+
+    click(dom.listeners, "/products/3");
+    await settle();
+    await settle();
+
+    expect(fetch.mock.calls.map((call) => call[0])).toEqual([
+      "/products/2", "/products/1", "/products/2", "/products/3", "/products/2",
+    ]);
+    expect(onNavigate).toHaveBeenLastCalledWith("again", { path: "/products/2" });
+  });
+
   it("does not fetch the page again after a failed link when its stream was all in", async () => {
     fetch
       .mockResolvedValueOnce(respond({ body: '0:"two"\n', url: `${ORIGIN}/products/2` }))

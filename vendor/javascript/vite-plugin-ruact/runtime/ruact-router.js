@@ -742,8 +742,8 @@ function _recoverStoppedPage(controller) {
   // Issue #161 — the page on screen, under the address it was shown under, not
   // the address now: after a Back that failed (or a form that failed while Back
   // was pending) that is Back's, and fetching it would retry Back where Forward
-  // can no longer cancel it.
-  navigate(_renderedPath, { push: false, scroll: false, leave: false });
+  // can no longer cancel it. Shown, it keeps that address (_processFlightResponse).
+  navigate(_renderedPath, { push: false, scroll: false, leave: false, recovery: true });
 }
 
 /**
@@ -757,7 +757,7 @@ function _recoverStoppedPage(controller) {
  */
 async function navigate(url, {
   push = true, scroll = true, throwOnError = false, replace = false, leave = true, busy = null,
-  traversal = false,
+  traversal = false, recovery = false,
 } = {}) {
   if (leave) _leaveStreamingPage();
   // Abort any in-flight fetch so we don't apply a stale response
@@ -789,6 +789,7 @@ async function navigate(url, {
       signal: controller.signal,
       busy,
       traversal,
+      recovery,
     });
   } catch (err) {
     if (err.name === "AbortError") {
@@ -817,7 +818,7 @@ async function navigate(url, {
 // page's last streamed row is in, and lasts while the page leaves for a full load.
 async function _processFlightResponse(response, {
   push, targetUrl, scroll = true, throwOnError = false, replace = false, method = "GET", signal = null,
-  busy = null, traversal = false,
+  busy = null, traversal = false, recovery = false,
 }) {
   // Story 17.0f — a response that is not Flight escaped the server's boundary
   // classifier. Feeding it to the line parser was the old dead click: every HTML
@@ -921,8 +922,9 @@ async function _processFlightResponse(response, {
   // screen is told by the address it is shown under, which revalidate() does
   // not move whatever URL answered it, so a later `#anchor` stays this page's.
   // A 422 answered in place is the page the form was on: it keeps the key, and
-  // the address, of the page on screen.
-  if (!inPlace) _renderedPath = location.pathname + location.search;
+  // the address, of the page on screen; so does the page on screen fetched
+  // again (_recoverStoppedPage), which the address may have left for Back's.
+  if (!inPlace && !recovery) _renderedPath = location.pathname + location.search;
   _onNavigate(root, inPlace ? {} : { path: source.pathname });
   busy?.shown();
   if (scroll) window.scrollTo(0, 0);
