@@ -776,6 +776,147 @@ describe("leaving a document that is still loading", () => {
   });
 });
 
+// Issue #161 — Back starts a navigation; the address coming back to the page on
+// screen before it is answered (Forward, or an `#anchor` of this page) makes it
+// unwanted: shown, the other page would sit under this page's address.
+describe("the address returning to the page on screen while a navigation is pending", () => {
+  let dom;
+  let onNavigate;
+
+  // A fetch that answers when told, or fails as an aborted fetch does.
+  function pendingFetch() {
+    const pending = {};
+    pending.impl = (_url, { signal }) => new Promise((resolve, reject) => {
+      pending.signal = signal;
+      pending.answer = resolve;
+      signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+    });
+    return pending;
+  }
+
+  function popstate(path) {
+    location._set(path);
+    dom.listeners.window.popstate.forEach((fn) => fn({}));
+  }
+
+  beforeEach(() => {
+    dom = installDom();
+    onNavigate = vi.fn();
+    globalThis.fetch = vi.fn();
+    globalThis.window.stop = vi.fn();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    setupRouter({ onNavigate, moduleRegistry: {}, onError: vi.fn() });
+  });
+
+  afterEach(() => {
+    teardownRouter();
+    delete globalThis.__FLIGHT_DATA;
+    delete globalThis.document.readyState;
+    vi.restoreAllMocks();
+  });
+
+  it("cancels the navigation Back started when Forward comes back to the page", async () => {
+    const back = pendingFetch();
+    fetch.mockImplementationOnce(back.impl);
+    popstate("/products/0");
+    await settle();
+    popstate("/products/1");
+    await settle();
+
+    expect(back.signal.aborted).toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(onNavigate).not.toHaveBeenCalled();
+  });
+
+  it("cancels it when the address comes back to the page with an #anchor", async () => {
+    const back = pendingFetch();
+    fetch.mockImplementationOnce(back.impl);
+    popstate("/products/0");
+    await settle();
+    popstate("/products/1#reviews");
+    await settle();
+
+    expect(back.signal.aborted).toBe(true);
+    expect(onNavigate).not.toHaveBeenCalled();
+  });
+
+  // A fragment navigation does not cancel a page load in a browser either.
+  it("leaves a link's navigation going when an #anchor of the page is clicked meanwhile", async () => {
+    const link = pendingFetch();
+    fetch.mockImplementationOnce(link.impl);
+    click(dom.listeners, "/products/2");
+    await settle();
+    popstate("/products/1#reviews");
+    await settle();
+    expect(link.signal.aborted).toBe(false);
+
+    link.answer(respond({ body: '0:"two"\n', url: `${ORIGIN}/products/2` }));
+    await settle();
+    expect(history.pushState).toHaveBeenCalledWith(null, "", "/products/2");
+    expect(onNavigate).toHaveBeenCalledWith("two", { path: "/products/2" });
+  });
+
+  // The server may already have run it, and the form is busy until it answers.
+  it("leaves a form submission going when an #anchor of the page is clicked meanwhile", async () => {
+    const post = pendingFetch();
+    fetch.mockImplementationOnce(post.impl);
+    const form = new dom.FakeForm({ action: "/people", method: "post" });
+    submit(dom.listeners, form);
+    await settle();
+    popstate("/products/1#reviews");
+    await settle();
+    expect(post.signal.aborted).toBe(false);
+    expect(form.getAttribute("aria-busy")).toBe("true");
+
+    post.answer(respond({ body: '0:"created"\n', url: `${ORIGIN}/people/9` }));
+    await settle();
+    expect(onNavigate).toHaveBeenCalledWith("created", { path: "/people/9" });
+    expect(form.hasAttribute("aria-busy")).toBe(false);
+  });
+
+  it("does not cancel a page Back brought that is on screen and still streaming", async () => {
+    let rows;
+    fetch.mockResolvedValueOnce({
+      ...respond({ url: `${ORIGIN}/products/0` }),
+      body: new ReadableStream({ start(controller) { rows = controller; } }),
+    });
+    const signal = () => fetch.mock.calls[0][1].signal;
+    popstate("/products/0");
+    rows.enqueue(new TextEncoder().encode('0:"zero"\n'));
+    await settle();
+    expect(onNavigate).toHaveBeenCalledWith("zero", { path: "/products/0" });
+
+    popstate("/products/0#reviews");
+    await settle();
+    expect(signal().aborted).toBe(false);
+    rows.close();
+    await settle();
+  });
+
+  // Story 19-2 — the Back stopped a document still streaming: the page on
+  // screen, whose boundaries would keep their fallback, is fetched again.
+  it("fetches the page again when the navigation it cancels had stopped it", async () => {
+    globalThis.document.readyState = "loading";
+    globalThis.__FLIGHT_DATA = Object.assign([], { streaming: true });
+    window.stop.mockImplementation(() => { globalThis.document.readyState = "complete"; });
+    const back = pendingFetch();
+    fetch.mockImplementationOnce(back.impl).mockResolvedValue(respond({ body: '0:"again"\n', url: `${ORIGIN}/products/1` }));
+
+    popstate("/products/0");
+    await settle();
+    expect(window.stop).toHaveBeenCalledTimes(1);
+    popstate("/products/1");
+    await settle();
+    await settle();
+
+    expect(back.signal.aborted).toBe(true);
+    expect(fetch.mock.calls.map((call) => call[0])).toEqual(["/products/0", "/products/1"]);
+    expect(window.stop).toHaveBeenCalledTimes(1);
+    expect(onNavigate).toHaveBeenCalledWith("again", { path: "/products/1" });
+    expect(history.pushState).not.toHaveBeenCalled();
+  });
+});
+
 // Issue #146 — a ruact page does not load Turbo, so the router reads Turbo's own
 // form attributes: `data-turbo-confirm` asks before anything is sent, and a form
 // is sent once at a time, its submitter disabled (and relabelled with

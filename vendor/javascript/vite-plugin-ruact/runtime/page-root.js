@@ -8,7 +8,12 @@
 // values, as after a full load (Turbo resets it too); a page on the same path
 // (a redirect back, revalidate(), a query string, a 422 answered in place)
 // keeps what is on screen.
-import { createElement, useEffect, useState } from "react";
+//
+// The key is on what the root error boundary holds, not on the boundary: it
+// stays mounted, so an error a client component of the page being left throws
+// on its way out (an effect's cleanup, componentWillUnmount) is caught there,
+// as a render error is, instead of taking the React root and the router down.
+import { createElement, Fragment, useEffect, useState } from "react";
 import { RootBoundary } from "./root-boundary.js";
 import { setupRouter, teardownRouter } from "./ruact-router.js";
 
@@ -22,6 +27,7 @@ export function PageRoot({ tree, onBoundaryError = null }) {
     return () => teardownRouter();
   }, []);
 
-  // A render error shows in place of the page instead of removing it.
-  return createElement(RootBoundary, { key: page.path, tree: page.tree }, page.tree);
+  // A render error shows in place of the page instead of removing it; a new
+  // tree clears it.
+  return createElement(RootBoundary, { tree: page.tree }, createElement(Fragment, { key: page.path }, page.tree));
 }

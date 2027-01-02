@@ -7,10 +7,11 @@
 // same path (a redirect back, revalidate(), a query string, a 422 answered in
 // place) keeps what is on screen, as before.
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { act, createElement as h, useState } from "react";
+import { act, Component, createElement as h, useEffect, useLayoutEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { setModuleRegistry } from "./runtime/flight-modules.js";
 import { PageRoot } from "./runtime/page-root.js";
+import { onCaughtError } from "./runtime/root-boundary.js";
 import { openPage } from "./runtime/page-stream.js";
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -26,7 +27,27 @@ function Boom() {
   throw new Error("boom");
 }
 
-setModuleRegistry({ "/Draft.jsx": { Draft }, "/Boom.jsx": { Boom } });
+// Client components whose cleanup throws when the page they are on is left.
+function EffectCleanupThrows() {
+  useEffect(() => () => { throw new Error("cleanup failed"); }, []);
+  return h("p", null, "effect");
+}
+
+function LayoutCleanupThrows() {
+  useLayoutEffect(() => () => { throw new Error("cleanup failed"); }, []);
+  return h("p", null, "layout effect");
+}
+
+class UnmountThrows extends Component {
+  componentWillUnmount() { throw new Error("cleanup failed"); }
+  render() { return h("p", null, "class"); }
+}
+
+setModuleRegistry({
+  "/Draft.jsx": { Draft },
+  "/Boom.jsx": { Boom },
+  "/Cleanup.jsx": { EffectCleanupThrows, LayoutCleanupThrows, UnmountThrows },
+});
 
 // The edit page of a record, as the server writes it for an ERB `form_with`
 // (the field's `value` becomes `defaultValue`) and a client component.
@@ -72,15 +93,18 @@ const redirectTo = (to) => respond(`0:{"redirectUrl":"${to}","redirectType":"pus
 
 let container;
 let root;
+let onUncaughtError;
 
-async function mount(path, text) {
+// As the bootstrap mounts it; an error no boundary caught is recorded.
+async function mount(path, text, { onBoundaryError = null } = {}) {
   history.replaceState(null, "", path);
   const tree = await openPage(body(text)).root;
   container = document.createElement("div");
   document.body.appendChild(container);
-  root = createRoot(container);
+  onUncaughtError = vi.fn();
+  root = createRoot(container, { onCaughtError, onUncaughtError });
   await act(async () => {
-    root.render(h(PageRoot, { tree }));
+    root.render(h(PageRoot, { tree, onBoundaryError }));
   });
 }
 
@@ -111,11 +135,31 @@ async function follow(selector, scope = container) {
   await settle();
 }
 
+const form = () => container.querySelector("form");
+const button = () => form().querySelector('button[type="submit"]');
+
+// A click on the form's submit button.
 async function save() {
   await act(async () => {
-    container.querySelector("form").requestSubmit();
+    form().requestSubmit(button());
   });
   await settle();
+}
+
+// A promise for `fetch` to return, answered later.
+function deferred() {
+  let resolve;
+  const promise = new Promise((r) => { resolve = r; });
+  return { promise, resolve };
+}
+
+// Back or Forward, once the browser has moved.
+async function traverse(step) {
+  await act(async () => {
+    const moved = new Promise((resolve) => window.addEventListener("popstate", resolve, { once: true }));
+    step();
+    await moved;
+  });
 }
 
 beforeEach(() => {
@@ -212,6 +256,161 @@ describe("a page on another path (Issue #161)", () => {
   });
 });
 
+describe("Back, then Forward before the page arrives (Issue #161)", () => {
+  // The address goes back to the page on screen: the page Back asked for is no
+  // longer wanted, and must not show under this page's address (saving would
+  // write what was typed here into the other record).
+  it("keeps the page on screen, under its own address, and the page Back asked for never shows", async () => {
+    await mount("/posts/1/edit", editPage(1, "Post 1"));
+    fetch.mockResolvedValueOnce(respond(editPage(2, "Post 2"), { url: "/posts/2/edit" }));
+    await follow('a[href="/posts/2/edit"]');
+    type(title(), "typed on post 2");
+
+    const back = deferred();
+    fetch.mockReturnValueOnce(back.promise);
+    await traverse(() => history.back());
+    expect(location.pathname).toBe("/posts/1/edit");
+    await traverse(() => history.forward());
+    expect(location.pathname).toBe("/posts/2/edit");
+
+    back.resolve(respond(editPage(1, "Post 1"), { url: "/posts/1/edit" }));
+    await settle();
+
+    expect(fetch.mock.calls[1][1].signal.aborted).toBe(true);
+    expect(form().getAttribute("action")).toBe("/posts/2");
+    expect(title().value).toBe("typed on post 2");
+    expect(draft().value).toBe("Post 2");
+
+    // Back still leads to the page before.
+    fetch.mockResolvedValueOnce(respond(editPage(1, "Post 1"), { url: "/posts/1/edit" }));
+    await traverse(() => history.back());
+    await settle();
+    expect(location.pathname).toBe("/posts/1/edit");
+    expect(form().getAttribute("action")).toBe("/posts/1");
+    expect(title().value).toBe("Post 1");
+  });
+});
+
+describe("a render error on the same path (Issue #161)", () => {
+  it("is cleared when revalidate() brings the page again", async () => {
+    await mount("/posts/1/edit", editPage(1, "Post 1", { extra: [["$", "$L9", "boom", {}]] }).replace(
+      "0:", '9:I["/Boom.jsx",[],"Boom"]\n0:',
+    ));
+    expect(container.querySelector("[data-ruact-error]")).not.toBeNull();
+
+    fetch.mockResolvedValueOnce(respond(editPage(1, "Post 1"), { url: "/posts/1/edit" }));
+    await act(async () => {
+      await globalThis.__ruact_revalidate();
+    });
+
+    expect(location.pathname).toBe("/posts/1/edit");
+    expect(container.querySelector("[data-ruact-error]")).toBeNull();
+    expect(title().value).toBe("Post 1");
+  });
+});
+
+// The page being left is removed under the root's error boundary: an error its
+// client components throw on the way out (an effect's cleanup,
+// componentWillUnmount) is caught there, as any render error, and does not
+// take the React root (and the router with it) down.
+describe("a client component whose cleanup throws, on the page being left (Issue #161)", () => {
+  function pageWith(name) {
+    return editPage(1, "Post 1", { extra: [["$", "$L9", "cleanup", {}]] }).replace(
+      "0:", `9:I["/Cleanup.jsx",[],"${name}"]\n0:`,
+    );
+  }
+
+  it.each(["EffectCleanupThrows", "LayoutCleanupThrows", "UnmountThrows"])(
+    "%s: the root stays, and the next navigation shows a whole page",
+    async (name) => {
+      await mount("/posts/1/edit", pageWith(name));
+      fetch.mockResolvedValueOnce(respond(editPage(2, "Post 2"), { url: "/posts/2/edit" }));
+      await follow('a[href="/posts/2/edit"]');
+
+      expect(onUncaughtError).not.toHaveBeenCalled();
+      expect(container.querySelector("[data-ruact-error]")?.textContent).toContain("cleanup failed");
+
+      // A link of the layout, outside the page: the router is still there.
+      const nav = document.createElement("nav");
+      nav.innerHTML = '<a href="/posts/1/edit">post 1</a>';
+      document.body.appendChild(nav);
+      fetch.mockResolvedValueOnce(respond(editPage(1, "Post 1"), { url: "/posts/1/edit" }));
+      await follow('a[href="/posts/1/edit"]', nav);
+      nav.remove();
+
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(location.pathname).toBe("/posts/1/edit");
+      expect(container.querySelector("[data-ruact-error]")).toBeNull();
+      expect(title().value).toBe("Post 1");
+      expect(onUncaughtError).not.toHaveBeenCalled();
+    },
+  );
+});
+
+// Issue #146 — the form sent shows it is busy until its answer is on screen.
+describe("the busy state of the form being saved (Issue #146)", () => {
+  async function expectBusyWhileInFlight() {
+    expect(form().getAttribute("aria-busy")).toBe("true");
+    expect(button().disabled).toBe(true);
+    expect(button().textContent).toBe("Saving...");
+    // A second click, or Enter in a field: nothing more is sent.
+    await act(async () => {
+      form().requestSubmit(button());
+      form().requestSubmit();
+    });
+    await settle();
+    expect(fetch).toHaveBeenCalledTimes(1);
+  }
+
+  function expectIdle() {
+    expect(form().hasAttribute("aria-busy")).toBe(false);
+    expect(button().disabled).toBe(false);
+    expect(button().textContent).toBe("Save");
+  }
+
+  it("holds while the request runs, and ends on the page a redirect leads to", async () => {
+    await mount("/posts/1/edit", editPage(1, "Post 1"));
+    const sent = button();
+    const answer = deferred();
+    fetch
+      .mockReturnValueOnce(answer.promise)
+      .mockResolvedValueOnce(respond(editPage(2, "Post 2"), { url: "/posts/2/edit" }));
+    await save();
+    await expectBusyWhileInFlight();
+
+    answer.resolve(redirectTo("/posts/2/edit"));
+    await settle();
+
+    expect(location.pathname).toBe("/posts/2/edit");
+    expect(form().getAttribute("action")).toBe("/posts/2");
+    expectIdle();
+    expect(sent.disabled).toBe(false);
+    // The new page's form is sent as any other.
+    fetch.mockResolvedValueOnce(respond(editPage(2, "Post 2"), { url: "/posts/2", status: 422 }));
+    await save();
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it("holds while the request runs, and ends when a 422 answers in place", async () => {
+    await mount("/posts/1/edit", editPage(1, "Post 1"));
+    const sent = button();
+    const answer = deferred();
+    fetch.mockReturnValueOnce(answer.promise);
+    await save();
+    await expectBusyWhileInFlight();
+
+    answer.resolve(respond(editPage(1, "Post 1"), { url: "/posts/1", status: 422 }));
+    await settle();
+
+    expect(location.pathname).toBe("/posts/1/edit");
+    expect(button()).toBe(sent);
+    expectIdle();
+    fetch.mockResolvedValueOnce(respond(editPage(1, "Post 1"), { url: "/posts/1", status: 422 }));
+    await save();
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe("a page that streams, on another path (Issue #161)", () => {
   // The edit page of post 2 with a <Suspense> whose content comes later.
   function streamingPage() {
@@ -226,6 +425,12 @@ describe("a page that streams, on another path (Issue #161)", () => {
       response: { ...respond("", { url: "/posts/2/edit" }), body: stream },
       finish() {
         controller.enqueue(new TextEncoder().encode('5:["$","p",null,{"children":"history of post 2"}]\n'));
+        controller.close();
+      },
+      fail() {
+        controller.enqueue(new TextEncoder().encode(
+          '5:E{"digest":"ruact:suspense-timeout","name":"Error","message":"Suspense timeout exceeded","stack":[],"env":"Server"}\n',
+        ));
         controller.close();
       },
     };
@@ -245,6 +450,23 @@ describe("a page that streams, on another path (Issue #161)", () => {
     await settle();
     expect(container.textContent).toContain("history of post 2");
     expect(container.textContent).not.toContain("loading");
+    expect(title().value).toBe("Post 2");
+  });
+
+  // Story 19-1 — the bootstrap hands PageRoot the development overlay.
+  it("hands a <Suspense> that failed to the onBoundaryError it was given", async () => {
+    const onBoundaryError = vi.fn();
+    await mount("/posts/1/edit", editPage(1, "Post 1"), { onBoundaryError });
+    const page = streamingPage();
+    fetch.mockResolvedValueOnce(page.response);
+    await follow('a[href="/posts/2/edit"]');
+
+    await act(async () => page.fail());
+    await settle();
+
+    expect(onBoundaryError).toHaveBeenCalledTimes(1);
+    expect(onBoundaryError.mock.calls[0][0].message).toContain("Suspense timeout exceeded");
+    expect(container.textContent).toContain("loading");
     expect(title().value).toBe("Post 2");
   });
 

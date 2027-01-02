@@ -27,6 +27,10 @@ let _currentAbort   = null;
 let _pageStopped    = false;
 let _renderedPath   = null;
 
+// Issue #161 — the navigation Back or Forward started, until its page is on
+// screen: the address coming back to the page on screen first cancels it.
+let _traversal      = null;
+
 // Issue #146 — the forms with a submission in flight, each with what puts its
 // submitter and its `aria-busy` back as they were.
 const _submissions  = new Map();
@@ -99,6 +103,7 @@ export function teardownRouter() {
   _onNavigate     = null;
   _onError        = null;
   _currentAbort   = null;
+  _traversal      = null;
   setBoundaryErrorHandler(null);
   // Story 8.2 — tear down the revalidate handle so a subsequent
   // setupRouter()-less code path (e.g., SSR) fails LOUDLY at the first
@@ -644,12 +649,39 @@ function _reportSubmissionError(err) {
 // ---------------------------------------------------------------------------
 
 function handlePopstate() {
-  // Story 17.0f — `replace`: if this entry turns out not to be a ruact page, the
-  // full load must not push a NEW entry into the history being walked.
   // Story 19-2 — only the hash changed (a `#anchor`, Back over one): the page
   // on screen is this one, and the browser scrolls.
-  if (location.pathname + location.search === _renderedPath) return;
-  navigate(location.pathname + location.search + location.hash, { push: false, scroll: false, replace: true });
+  if (location.pathname + location.search === _renderedPath) {
+    _cancelTraversal();
+    return;
+  }
+  // Story 17.0f — `replace`: if this entry turns out not to be a ruact page, the
+  // full load must not push a NEW entry into the history being walked.
+  navigate(location.pathname + location.search + location.hash, {
+    push: false, scroll: false, replace: true, traversal: true,
+  });
+}
+
+// Issue #161 — Back, then Forward (or an `#anchor` of this page) before Back's
+// page arrived: the address is the page on screen's again, and Back's page,
+// shown now, would sit under it (what was typed here would be saved into the
+// other record). Only a navigation Back or Forward started is cancelled: a
+// fragment navigation does not cancel a link's page load in a browser either,
+// and a form's request may already have run on the server, its form busy until
+// the answer is on screen.
+function _cancelTraversal() {
+  const traversal = _traversal;
+  if (traversal === null || traversal !== _currentAbort) return;
+  _traversal = null;
+  _currentAbort = null;
+  traversal.abort();
+  // Story 19-2 — the Back stopped this page's document while it streamed: its
+  // boundaries would keep their fallback. Fetched again, as when a navigation
+  // that stopped it fails (_recoverStoppedPage, which skips an aborted one).
+  if (_pageStopped) {
+    _pageStopped = false;
+    navigate(location.pathname + location.search, { push: false, scroll: false, leave: false });
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -699,11 +731,13 @@ function _recoverStoppedPage(controller) {
  */
 async function navigate(url, {
   push = true, scroll = true, throwOnError = false, replace = false, leave = true, busy = null,
+  traversal = false,
 } = {}) {
   // Abort any in-flight fetch so we don't apply a stale response
   _currentAbort?.abort();
   if (leave) _leaveOpenDocument();
   const controller = (_currentAbort = new AbortController());
+  _traversal = traversal ? controller : null;
 
   try {
     const response = await fetch(url, {
@@ -741,6 +775,7 @@ async function navigate(url, {
     _onError?.(err);
     if (throwOnError) throw err;
   } finally {
+    if (_traversal === controller) _traversal = null;
     _recoverStoppedPage(controller);
   }
 }
@@ -840,6 +875,8 @@ async function _processFlightResponse(response, {
   }
 
   if (pushEntry) history.pushState(null, "", finalPath);
+  // Issue #161 — on screen now: an `#anchor` of it no longer cancels anything.
+  if (_traversal?.signal === signal) _traversal = null;
   _pageStopped = false;
   _renderedPath = location.pathname + location.search;
   // Issue #161 — the path in the address bar, now the page's: another path
