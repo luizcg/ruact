@@ -93,8 +93,10 @@ module ServerPageRenderSpecSupport
     extend ActiveSupport::Concern
 
     included do
-      before_action :set_checked_post, only: :create_checked
+      before_action :set_checked_post, only: %i[create_checked create_json_denied create_json_denied_registered]
       before_action :deny, only: :create_denied
+      before_action(only: :create_json_denied_registered) { ruact_errors(Signup.new.tap(&:valid?)) }
+      before_action :deny_json, only: %i[create_json_denied create_json_denied_registered]
       before_action :set_saved_post, only: :update
       before_action(only: %i[create_typed create_typed_empty]) { self.content_type = "text/html" }
       after_action { response.headers["X-After-Action"] = "ran" }
@@ -189,6 +191,29 @@ module ServerPageRenderSpecSupport
     def create_created = render(:new, status: :created, location: "/page-render/posts/1")
     def create_checked = render(:new, status: 422)
     def create_denied; end
+    def create_json_denied; end
+    def create_json_denied_registered; end
+
+    def create_registered_nil_title
+      ruact_errors(title: nil)
+      render :new, status: 422
+    end
+
+    def create_registered_empty_title
+      ruact_errors(title: [])
+      render :new, status: 422
+    end
+
+    def create_no_content = invalid_then { render :new, status: params[:status].to_i }
+
+    def create_no_content_registered
+      ruact_errors(nil)
+      render :new, status: params[:status].to_i
+    end
+
+    def create_status_only = invalid_then { render status: 422 }
+    def create_location = invalid_then { render :new, status: 422, location: "/page-render/posts/new" }
+    def create_locals = invalid_then { render :new, locals: { hint: "Required" }, status: 422 }
 
     # Rails' own, as before.
     def create_json_template = invalid_then { render :show, status: 422 }
@@ -202,6 +227,13 @@ module ServerPageRenderSpecSupport
     def create_js_format = invalid_then { render :new, formats: [:js], status: 422 }
     def create_xml_format = invalid_then { render :new, formats: :xml, status: 422 }
     def create_json_template_layout = invalid_then { render :show, layout: "no_such_layout", status: 422 }
+    def create_trailing_slash = invalid_then { render template: "#{controller_path}/new/", status: 422 }
+    def create_folder_only = invalid_then { render template: "#{controller_path}/", status: 422 }
+
+    def create_plain_then_page
+      render plain: "first"
+      invalid_then { render :new, status: 422 }
+    end
 
     # Variants, as Rails picks them: `variants:` wins over the request's
     # variant, which wins over `variant:`.
@@ -254,6 +286,11 @@ module ServerPageRenderSpecSupport
       @post = Post.new(title: "").tap(&:valid?)
       render :new, status: :forbidden
     end
+
+    # A callback that negotiates the format, then renders the page.
+    def deny_json
+      respond_to { |format| format.json { render :new, status: :forbidden } }
+    end
   end
 
   class ServerOnlyPostsController < ActionController::Base
@@ -280,11 +317,31 @@ module ServerPageRenderSpecSupport
     ruact_live_validation { Post.new(post_params) }
   end
 
-  # Issue #157 — an API controller: no views, as before.
+  # Issue #157 — an API controller: no views, as before, even where a
+  # template with the action's name exists.
   class ApiPostsController < ActionController::API
     include Ruact::Server
 
     def create_created = render(status: :created)
+    def create_with_view = render(status: 422)
+  end
+
+  # Its pages are its parent's: no template in its own folder.
+  class InheritedPostsController < ServerOnlyPostsController; end
+
+  # A ruact page for index only: `new` is a plain Rails template.
+  class IndexPagePostsController < ActionController::Base
+    include Ruact::Controller
+    include Ruact::Server
+
+    ruact_pages only: %i[index]
+
+    def index; end
+
+    def create
+      @post = Post.new(title: "").tap(&:valid?)
+      render :new, status: UNPROCESSABLE
+    end
   end
 
   CONTROLLERS = {
@@ -314,8 +371,13 @@ ServerPageRenderSpecSupport::CONTROLLERS.each_key do |name|
   File.write(views.join("tabbed.html+tablet.erb"), %(<p>tabbed</p>\n))
   File.write(views.join("paged.json+tablet.erb"), %({"json":"tablet"}))
   File.write(views.join("paged.html+phone.erb"), %(<p>paged</p>\n))
+  File.write(views.join("create_status_only.html.erb"), page)
 end
 ControllerRequestSpecSupport.write_view("server_page_render_spec_support/elsewhere", "new", %(<p>elsewhere</p>\n))
+ControllerRequestSpecSupport.write_view("server_page_render_spec_support/api_posts", "create_with_view",
+                                        %(<p>api</p>\n))
+ControllerRequestSpecSupport.write_view("server_page_render_spec_support/index_page_posts", "new",
+                                        %(<p>plain form</p>\n))
 
 if defined?(ControllerRequestSpecSupport) &&
    !ControllerRequestSpecSupport.instance_variable_get(:@__ruact_page_render_routes_appended)
@@ -331,6 +393,9 @@ if defined?(ControllerRequestSpecSupport) &&
         patch "/page-render/#{name}/update", to: "#{name}#update"
       end
       post "/page-render/api_posts/create_created", to: "api_posts#create_created"
+      post "/page-render/api_posts/create_with_view", to: "api_posts#create_with_view"
+      post "/page-render/inherited_posts", to: "inherited_posts#create"
+      post "/page-render/index_page_posts", to: "index_page_posts#create"
     end
   end
 end
@@ -423,6 +488,16 @@ RSpec.describe "Issue #157: a function call that renders the page again" do
           end
         end
 
+        it "answers them for a render of a status alone, a location and locals", :aggregate_failures do
+          call(:create_status_only)
+          expect([last_response.status, body]).to eq([422, { "errors" => blank }])
+          call(:create_location)
+          expect([last_response.status, last_response.headers["Location"], body])
+            .to eq([422, "/page-render/posts/new", { "errors" => blank }])
+          call(:create_locals)
+          expect([last_response.status, body]).to eq([422, { "errors" => blank }])
+        end
+
         it "keeps a success status" do
           call(:create_ok)
           expect([last_response.status, body]).to eq([200, { "errors" => blank }])
@@ -451,6 +526,14 @@ RSpec.describe "Issue #157: a function call that renders the page again" do
           expect(body).to eq("errors" => { "coupon_code" => ["Coupon code is invalid"] })
         end
 
+        # The action never ran: only what the app registered is its answer.
+        it "sends none of a callback's records from a callback that negotiated JSON", :aggregate_failures do
+          call(:create_json_denied)
+          expect([last_response.status, last_response.body]).to eq([403, ""])
+          call(:create_json_denied_registered)
+          expect([last_response.status, body]).to eq([403, { "errors" => { "email" => ["Email can't be blank"] } }])
+        end
+
         it "leaves out a callback's record whose errors the action did not touch", :aggregate_failures do
           call(:create_checked)
           expect(last_response.status).to eq(422)
@@ -469,6 +552,21 @@ RSpec.describe "Issue #157: a function call that renders the page again" do
           call(:create_registered_nil_failed)
           expect(last_response.status).to eq(422)
           expect(last_response.body).to be_empty
+        end
+
+        it "keeps a failing status with no errors map after ruact_errors with no message", :aggregate_failures do
+          %w[create_registered_nil_title create_registered_empty_title].each do |action|
+            call(action)
+            expect([action, last_response.status, last_response.body]).to eq([action, 422, ""])
+          end
+        end
+
+        it "sends no body and no content type with a status that forbids a body", :aggregate_failures do
+          %w[create_no_content create_no_content_registered].product([204, 205, 304]).each do |action, status|
+            call(action, status: status)
+            expect([action, last_response.status, last_response.body, last_response.headers["Content-Type"]])
+              .to eq([action, status, "", nil])
+          end
         end
 
         it "answers a success as a success", :aggregate_failures do
@@ -529,6 +627,18 @@ RSpec.describe "Issue #157: a function call that renders the page again" do
           end
           call(:create_xml_format)
           expect([last_response.status, body.fetch("error_class")]).to eq([500, "ActionView::MissingTemplate"])
+        end
+
+        it "still fails on a template name with a trailing slash", :aggregate_failures do
+          %w[create_trailing_slash create_folder_only].each do |action|
+            call(action)
+            expect([action, last_response.status, body.fetch("error_class")])
+              .to eq([action, 500, "ActionView::MissingTemplate"])
+          end
+        end
+
+        it "still raises DoubleRenderError on a render after another" do
+          expect { call(:create_plain_then_page) }.to raise_error(AbstractController::DoubleRenderError)
         end
 
         it "still fails on a layout that does not exist" do
@@ -606,6 +716,29 @@ RSpec.describe "Issue #157: a function call that renders the page again" do
     it "answers a render of a status alone as before", :aggregate_failures do
       post "/page-render/api_posts/create_created", {}, json
       expect([last_response.status, last_response.body]).to eq([201, " "])
+    end
+
+    it "answers a render of a status alone as before where an HTML template has the action's name",
+       :aggregate_failures do
+      post "/page-render/api_posts/create_with_view", {}, json
+      expect([last_response.status, last_response.body]).to eq([422, " "])
+    end
+  end
+
+  describe "a controller whose page is its parent's" do
+    it "answers the errors", :aggregate_failures do
+      post "/page-render/inherited_posts", { post: { title: "" } }, json
+      expect([last_response.status, body]).to eq([422, { "errors" => blank }])
+    end
+  end
+
+  describe "a controller with ruact_pages for another action" do
+    it "answers the errors to a function call, and Rails' HTML to a page request", :aggregate_failures do
+      post "/page-render/index_page_posts", {}, json
+      expect([last_response.status, body]).to eq([422, { "errors" => blank }])
+      post "/page-render/index_page_posts", {}, "HTTP_ACCEPT" => "text/html"
+      expect([last_response.status, last_response.media_type, last_response.body])
+        .to eq([422, "text/html", "<p>plain form</p>\n"])
     end
   end
 

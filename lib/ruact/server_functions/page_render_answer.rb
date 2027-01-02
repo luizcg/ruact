@@ -24,8 +24,10 @@ module Ruact
     #   - `{"errors": {attribute: [full messages]}}`, nothing else: what
     #     `ruact_errors` registered, otherwise the records the action holds,
     #     with the same exclusions. Never the view's instance variables: they
-    #     are view data.
-    #   - no messages and a failing status: that status, an empty body.
+    #     are view data. Rendered from a callback that negotiated JSON (the
+    #     action never ran), only what `ruact_errors` registered.
+    #   - no messages (`ruact_errors(title: [])` has none) and a failing
+    #     status: that status, an empty body.
     #   - no messages and a success: that status, an empty body, or
     #     `{"errors": {}}` after a `ruact_errors` call (`ruact_errors(nil)`),
     #     as the fall-through sends it.
@@ -33,14 +35,16 @@ module Ruact
     # The render is a plain template render of this controller's template
     # (`render :new`, `render "new"`, `render action:`, `render template:
     # "<controller_path>/new"` with or without a leading slash, `render
-    # status: 422`), which Rails would not find for the format and details of
-    # this render, and would find as HTML. The answer is JSON whatever content
-    # type was set before it.
+    # status: 422`; a parent controller's folder counts, as in Rails), which
+    # Rails would not find for the format and details of this render, and
+    # would find as HTML, on a controller that renders templates. The answer
+    # is JSON whatever content type was set before it.
     # Everything else is Rails', as before: a template for the negotiated
     # format (`new.json.jbuilder`, a `format.json` branch), a render that
     # names its own `formats:` (Rails adds them to the request's, and `:html`
     # to a lone `:js`), every other renderer, another folder's template, a
-    # template that exists in no format (still `MissingTemplate`), and every
+    # template that exists in no format (still `MissingTemplate`), a
+    # controller without ActionView (ActionController::API), and every
     # request that is not a function call.
     #
     # `render` is PUBLIC, as Rails has it: Rails excludes its own public methods
@@ -71,6 +75,10 @@ module Ruact
       # `_normalize_args` reads the arguments, on a copy: it hands a Hash
       # argument back as itself.
       def __ruact_page_without_template(args)
+        # A controller that renders no templates (ActionController::API) is
+        # Rails', whatever views exist.
+        return unless is_a?(ActionView::Rendering)
+
         options = _normalize_args(*args.map { |arg| arg.is_a?(Hash) ? arg.dup : arg })
         return unless (options.keys - TEMPLATE_RENDER_OPTIONS).empty?
 
@@ -87,12 +95,13 @@ module Ruact
 
       # The name and prefixes Rails looks the template up with, when it is one
       # of this controller's: `template: "<controller_path>/new"` (a leading
-      # slash is the same template to Rails), or an action (`:new`, `action:
-      # :new`, none at all: the current action) looked up in the controller's
-      # `_prefixes`, as Rails does.
+      # slash is the same template to Rails; a trailing one leaves no name, as
+      # Rails splits it), or an action (`:new`, `action: :new`, none at all:
+      # the current action) looked up in the controller's `_prefixes`, as Rails
+      # does.
       def __ruact_render_lookup(options)
         if options.key?(:template)
-          directory, name = File.split(options[:template].to_s)
+          directory, _, name = options[:template].to_s.rpartition("/")
           [name, [controller_path]] if directory.delete_prefix("/") == controller_path
         else
           name = (options[:action] || action_name).to_s
@@ -114,7 +123,10 @@ module Ruact
 
       def __ruact_answer_page_render(page, options)
         visible = __ruact_visible_assigns
-        errors = __ruact_function_call_errors(visible, __ruact_records_with_errors(visible))
+        # Rendered from a callback (the action never ran): only what
+        # `ruact_errors` registered is the answer's, no record's.
+        invalid = defined?(@__ruact_callback_ivars) ? __ruact_records_with_errors(visible) : []
+        errors = __ruact_function_call_errors(visible, invalid)
         status = options[:status] ? ActionDispatch::Response.rack_status_code(options[:status]) : response.status
 
         # A ruact-owned answer: the errors are in it (no opt-out warning), and
@@ -125,7 +137,7 @@ module Ruact
         # before_action's `self.content_type =`): the answer is JSON.
         self.content_type = Mime[:json]
 
-        if errors&.any? || (errors && (200..299).cover?(status))
+        if errors&.any? { |_attribute, messages| messages.any? } || (errors && (200..299).cover?(status))
           render json: { "errors" => errors }, status: status, location: options[:location]
         else
           head status, location: options[:location]
