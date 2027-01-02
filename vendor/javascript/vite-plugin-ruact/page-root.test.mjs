@@ -329,12 +329,18 @@ describe("Back, then Forward before the page arrives (Issue #161)", () => {
     expect(title().value).toBe("Post 1");
     expect(draft().value).toBe("Post 1");
 
-    // That page is post 1's: Back to its address has nothing to fetch.
+    // It was shown under post 2's address: Back to post 1's fetches that page,
+    // which is post 1's again and keeps what is on screen.
+    type(title(), "typed on post 1");
+    const field = title();
+    fetch.mockResolvedValueOnce(respond(editPage(1, "Post 1"), { url: "/posts/1/edit" }));
     await traverse(() => history.back());
     await settle();
     expect(location.pathname).toBe("/posts/1/edit");
-    expect(fetch).toHaveBeenCalledTimes(3);
-    expect(title().value).toBe("Post 1");
+    expect(fetch).toHaveBeenCalledTimes(4);
+    expect(fetch.mock.calls[3][0]).toBe("/posts/1/edit");
+    expect(title()).toBe(field);
+    expect(title().value).toBe("typed on post 1");
   });
 
   // The form on screen is post 2's: its 422 is post 2's page again, whatever

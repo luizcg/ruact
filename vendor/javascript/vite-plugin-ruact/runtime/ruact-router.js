@@ -24,8 +24,8 @@ let _currentAbort   = null;
 // Story 19-2 — whether the page on screen is a document the router stopped
 // and has not replaced yet (a new tree, a full load, a native submit), or a
 // page it showed whose rows' stream a later navigation cut (Issue #161); and
-// the path of the page on screen (of the URL it came from), which a `#anchor`
-// does not leave.
+// the address (path and query string) the page on screen was shown under,
+// which a `#anchor` does not leave.
 let _pageStopped    = false;
 let _renderedPath   = null;
 
@@ -739,7 +739,11 @@ function _leaveStreamingPage() {
 function _recoverStoppedPage(controller) {
   if (!_pageStopped || controller.signal.aborted) return;
   _pageStopped = false;
-  navigate(location.pathname + location.search, { push: false, scroll: false, leave: false });
+  // Issue #161 — the page on screen, under the address it was shown under, not
+  // the address now: after a Back that failed (or a form that failed while Back
+  // was pending) that is Back's, and fetching it would retry Back where Forward
+  // can no longer cancel it.
+  navigate(_renderedPath, { push: false, scroll: false, leave: false });
 }
 
 /**
@@ -913,9 +917,12 @@ async function _processFlightResponse(response, {
   _pageStopped = false;
   _streaming = signal;
   // Issue #161 — another path is another page, whose state starts afresh
-  // (./page-root.js). A 422 answered in place is the page the form was on: it
-  // keeps the key, and the path, of the page on screen.
-  if (!inPlace) _renderedPath = source.pathname + source.search;
+  // (./page-root.js): the key is the path the tree came from. The page on
+  // screen is told by the address it is shown under, which revalidate() does
+  // not move whatever URL answered it, so a later `#anchor` stays this page's.
+  // A 422 answered in place is the page the form was on: it keeps the key, and
+  // the address, of the page on screen.
+  if (!inPlace) _renderedPath = location.pathname + location.search;
   _onNavigate(root, inPlace ? {} : { path: source.pathname });
   busy?.shown();
   if (scroll) window.scrollTo(0, 0);
