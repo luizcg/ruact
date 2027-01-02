@@ -14,7 +14,7 @@ module Ruact
     #     end
     #   end
     #
-    # called as a server function (`<Form action={createPost}>`), asks for
+    # called as a server function (the action of a `<Form>`), asks for
     # JSON: Rails looks for `new.json`, finds none and raises
     # `ActionView::MissingTemplate`. Where that render would raise, and only
     # there, ruact answers in its place what the fall-through answer
