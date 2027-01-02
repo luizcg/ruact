@@ -368,6 +368,18 @@ describe("ruact-router — the navigation boundary (Story 17.0f)", () => {
       expect(onError).not.toHaveBeenCalled();
     });
 
+    // Issue #161 — only a form's 422 is answered in place: a GET asked for
+    // that page, which is another one.
+    it("pushes a GET navigation's 422 and gives its path", async () => {
+      fetch.mockResolvedValue(respond({ status: 422, body: tree, url: `${ORIGIN}/posts/new` }));
+
+      click(dom.listeners, "/posts/new");
+      await settle();
+
+      expect(history.pushState).toHaveBeenCalledWith(null, "", "/posts/new");
+      expect(onNavigate.mock.calls[0][1]).toEqual({ path: "/posts/new" });
+    });
+
     it("resolves revalidate() — a 422 is content, not a failure", async () => {
       fetch.mockResolvedValue(respond({ status: 422, body: tree }));
 
@@ -422,6 +434,60 @@ describe("ruact-router — the navigation boundary (Story 17.0f)", () => {
   });
 
   describe("a Flight answer", () => {
+    // Issue #161 — the page root keys the page by the path of the URL its tree
+    // came from.
+    it("gives the path of the URL the tree came from", async () => {
+      fetch.mockResolvedValue(respond({ body: '0:["$","h1",null,{"children":"hi"}]\n', url: `${ORIGIN}/products/2?tab=a#top` }));
+
+      click(dom.listeners, "/products/2?tab=a#top");
+      await settle();
+
+      expect(onNavigate.mock.calls[0][1]).toEqual({ path: "/products/2" });
+    });
+
+    it("gives that path, not the address, when the address does not move", async () => {
+      fetch.mockResolvedValue(respond({ body: '0:["$","h1",null,{"children":"all"}]\n', url: `${ORIGIN}/products?page=2` }));
+
+      await globalThis.__ruact_revalidate();
+
+      expect(location.pathname).toBe("/products/1");
+      expect(onNavigate.mock.calls[0][1]).toEqual({ path: "/products" });
+    });
+
+    it("gives the path of the URL asked for when the answer has none", async () => {
+      fetch.mockResolvedValue(respond({ body: '0:["$","h1",null,{"children":"hi"}]\n' }));
+
+      await globalThis.__ruact_revalidate("/products/3?tab=a");
+
+      expect(onNavigate.mock.calls[0][1]).toEqual({ path: "/products/3" });
+    });
+
+    // The page the form was on: it keeps the key of the page on screen.
+    it("gives no path for a 422 answered in place", async () => {
+      const form = new dom.FakeForm({ action: "/products", method: "post" });
+      fetch.mockResolvedValue(respond({ status: 422, body: '0:["$","p",null,{"children":"no"}]\n', url: `${ORIGIN}/products` }));
+      globalThis.location._set("/products/new");
+
+      submit(dom.listeners, form);
+      await settle();
+
+      expect(onNavigate.mock.calls[0][1]).toEqual({});
+    });
+
+    it("gives the path of the page a 422 came from after a redirect", async () => {
+      const form = new dom.FakeForm({ action: "/products", method: "post" });
+      fetch.mockResolvedValue({
+        ...respond({ status: 422, body: '0:["$","p",null,{"children":"no"}]\n', url: `${ORIGIN}/products/7/edit` }),
+        redirected: true,
+      });
+      globalThis.location._set("/products/new");
+
+      submit(dom.listeners, form);
+      await settle();
+
+      expect(onNavigate.mock.calls[0][1]).toEqual({ path: "/products/7/edit" });
+    });
+
     it("still renders in place, as before", async () => {
       fetch.mockResolvedValue(respond({ body: '0:["$","h1",null,{"children":"hi"}]\n', url: `${ORIGIN}/products/2` }));
 
@@ -752,6 +818,397 @@ describe("leaving a document that is still loading", () => {
     await settle();
     expect(told).toEqual([[LEAVE_EVENT, 0]]);
     expect(window.stop).toHaveBeenCalledTimes(1);
+  });
+});
+
+// Issue #161 — Back starts a navigation; the address coming back to the page on
+// screen before it is answered (Forward, or an `#anchor` of this page) makes it
+// unwanted: shown, the other page would sit under this page's address.
+describe("the address returning to the page on screen while a navigation is pending", () => {
+  let dom;
+  let onNavigate;
+
+  // A fetch that answers when told, or fails as an aborted fetch does.
+  function pendingFetch() {
+    const pending = {};
+    pending.impl = (_url, { signal }) => new Promise((resolve, reject) => {
+      pending.signal = signal;
+      pending.answer = resolve;
+      signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+    });
+    return pending;
+  }
+
+  function popstate(path) {
+    location._set(path);
+    dom.listeners.window.popstate.forEach((fn) => fn({}));
+  }
+
+  beforeEach(() => {
+    dom = installDom();
+    onNavigate = vi.fn();
+    globalThis.fetch = vi.fn();
+    globalThis.window.stop = vi.fn();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    setupRouter({ onNavigate, moduleRegistry: {}, onError: vi.fn() });
+  });
+
+  afterEach(() => {
+    teardownRouter();
+    delete globalThis.__FLIGHT_DATA;
+    delete globalThis.document.readyState;
+    vi.restoreAllMocks();
+  });
+
+  it("cancels the navigation Back started when Forward comes back to the page", async () => {
+    const back = pendingFetch();
+    fetch.mockImplementationOnce(back.impl);
+    popstate("/products/0");
+    await settle();
+    popstate("/products/1");
+    await settle();
+
+    expect(back.signal.aborted).toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(onNavigate).not.toHaveBeenCalled();
+  });
+
+  it("cancels it when the address comes back to the page with an #anchor", async () => {
+    const back = pendingFetch();
+    fetch.mockImplementationOnce(back.impl);
+    popstate("/products/0");
+    await settle();
+    popstate("/products/1#reviews");
+    await settle();
+
+    expect(back.signal.aborted).toBe(true);
+    expect(onNavigate).not.toHaveBeenCalled();
+  });
+
+  // A fragment navigation does not cancel a page load in a browser either.
+  it("leaves a link's navigation going when an #anchor of the page is clicked meanwhile", async () => {
+    const link = pendingFetch();
+    fetch.mockImplementationOnce(link.impl);
+    click(dom.listeners, "/products/2");
+    await settle();
+    popstate("/products/1#reviews");
+    await settle();
+    expect(link.signal.aborted).toBe(false);
+
+    link.answer(respond({ body: '0:"two"\n', url: `${ORIGIN}/products/2` }));
+    await settle();
+    expect(history.pushState).toHaveBeenCalledWith(null, "", "/products/2");
+    expect(onNavigate).toHaveBeenCalledWith("two", { path: "/products/2" });
+  });
+
+  // The server may already have run it, and the form is busy until it answers.
+  it("leaves a form submission going when an #anchor of the page is clicked meanwhile", async () => {
+    const post = pendingFetch();
+    fetch.mockImplementationOnce(post.impl);
+    const form = new dom.FakeForm({ action: "/people", method: "post" });
+    submit(dom.listeners, form);
+    await settle();
+    popstate("/products/1#reviews");
+    await settle();
+    expect(post.signal.aborted).toBe(false);
+    expect(form.getAttribute("aria-busy")).toBe("true");
+
+    post.answer(respond({ body: '0:"created"\n', url: `${ORIGIN}/people/9` }));
+    await settle();
+    expect(onNavigate).toHaveBeenCalledWith("created", { path: "/people/9" });
+    expect(form.hasAttribute("aria-busy")).toBe(false);
+  });
+
+  it("does not cancel a page Back brought that is on screen and still streaming", async () => {
+    let rows;
+    fetch.mockResolvedValueOnce({
+      ...respond({ url: `${ORIGIN}/products/0` }),
+      body: new ReadableStream({ start(controller) { rows = controller; } }),
+    });
+    const signal = () => fetch.mock.calls[0][1].signal;
+    popstate("/products/0");
+    rows.enqueue(new TextEncoder().encode('0:"zero"\n'));
+    await settle();
+    expect(onNavigate).toHaveBeenCalledWith("zero", { path: "/products/0" });
+
+    popstate("/products/0#reviews");
+    await settle();
+    expect(signal().aborted).toBe(false);
+    rows.close();
+    await settle();
+  });
+
+  // The page on screen is told by the address it is shown under: revalidate()
+  // does not move the address, whatever URL its answer came from, so a later
+  // `#anchor` is still this page's and the form in flight is left going.
+  it("leaves an #anchor to the browser after a revalidate() answered by a redirect", async () => {
+    fetch.mockResolvedValueOnce({
+      ...respond({ body: '0:"nine"\n', url: `${ORIGIN}/products/9` }),
+      redirected: true,
+    });
+    await globalThis.__ruact_revalidate();
+    expect(onNavigate).toHaveBeenLastCalledWith("nine", { path: "/products/9" });
+
+    const post = pendingFetch();
+    fetch.mockImplementationOnce(post.impl);
+    const form = new dom.FakeForm({ action: "/people", method: "post" });
+    submit(dom.listeners, form);
+    await settle();
+    popstate("/products/1#reviews");
+    await settle();
+
+    expect(fetch.mock.calls.map((call) => call[0])).toEqual(["/products/1", "/people"]);
+    expect(post.signal.aborted).toBe(false);
+    expect(form.getAttribute("aria-busy")).toBe("true");
+    post.answer(respond({ body: '0:"created"\n', url: `${ORIGIN}/people/9` }));
+    await settle();
+  });
+
+  it("leaves an #anchor to the browser after a revalidate() of another query string", async () => {
+    fetch.mockResolvedValueOnce(respond({ body: '0:"page two"\n', url: `${ORIGIN}/products/1?page=2` }));
+    await globalThis.__ruact_revalidate("/products/1?page=2");
+
+    popstate("/products/1#reviews");
+    await settle();
+
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(onNavigate).toHaveBeenCalledTimes(1);
+  });
+
+  // Story 19-2 — the Back stopped a document still streaming: the page on
+  // screen, whose boundaries would keep their fallback, is fetched again.
+  it("fetches the page again when the navigation it cancels had stopped it", async () => {
+    globalThis.document.readyState = "loading";
+    globalThis.__FLIGHT_DATA = Object.assign([], { streaming: true });
+    window.stop.mockImplementation(() => { globalThis.document.readyState = "complete"; });
+    const back = pendingFetch();
+    fetch.mockImplementationOnce(back.impl).mockResolvedValue(respond({ body: '0:"again"\n', url: `${ORIGIN}/products/1` }));
+
+    popstate("/products/0");
+    await settle();
+    expect(window.stop).toHaveBeenCalledTimes(1);
+    popstate("/products/1");
+    await settle();
+    await settle();
+
+    expect(back.signal.aborted).toBe(true);
+    expect(fetch.mock.calls.map((call) => call[0])).toEqual(["/products/0", "/products/1"]);
+    expect(window.stop).toHaveBeenCalledTimes(1);
+    expect(onNavigate).toHaveBeenCalledWith("again", { path: "/products/1" });
+    expect(history.pushState).not.toHaveBeenCalled();
+  });
+
+  // The server answered Back with a redirect instruction: the navigation to
+  // where it leads is still Back's, and Forward cancels it too.
+  it("cancels the page a redirect answering Back leads to when Forward comes back to the page", async () => {
+    const redirected = pendingFetch();
+    fetch
+      .mockResolvedValueOnce(respond({ body: '0:{"redirectUrl":"/products/5","redirectType":"push"}\n', url: `${ORIGIN}/products/0` }))
+      .mockImplementationOnce(redirected.impl);
+    popstate("/products/0");
+    await settle();
+    expect(fetch.mock.calls.map((call) => call[0])).toEqual(["/products/0", "/products/5"]);
+
+    popstate("/products/1");
+    await settle();
+
+    expect(redirected.signal.aborted).toBe(true);
+    expect(onNavigate).not.toHaveBeenCalled();
+    expect(history.pushState).not.toHaveBeenCalled();
+  });
+
+  // A page the router showed whose rows are still streaming: Back cuts its
+  // stream (its fetch is aborted), so its boundaries would keep their fallback.
+  function streamingPage(path) {
+    return (_url, { signal }) => Promise.resolve({
+      ...respond({ url: `${ORIGIN}${path}` }),
+      body: new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('0:"streaming"\n'));
+          signal.addEventListener("abort", () => controller.error(new DOMException("aborted", "AbortError")));
+        },
+      }),
+    });
+  }
+
+  it("fetches the page again when Back cut its stream and Forward cancelled Back", async () => {
+    const back = pendingFetch();
+    fetch
+      .mockImplementationOnce(streamingPage("/products/2"))
+      .mockImplementationOnce(back.impl)
+      .mockResolvedValue(respond({ body: '0:"again"\n', url: `${ORIGIN}/products/2` }));
+    click(dom.listeners, "/products/2");
+    await settle();
+    expect(onNavigate).toHaveBeenCalledWith("streaming", { path: "/products/2" });
+
+    popstate("/products/1");
+    await settle();
+    popstate("/products/2");
+    await settle();
+    await settle();
+
+    expect(back.signal.aborted).toBe(true);
+    expect(fetch.mock.calls.map((call) => call[0])).toEqual(["/products/2", "/products/1", "/products/2"]);
+    expect(onNavigate).toHaveBeenLastCalledWith("again", { path: "/products/2" });
+    expect(history.pushState).toHaveBeenCalledTimes(1);
+    expect(window.stop).not.toHaveBeenCalled();
+  });
+
+  it("fetches the page again when a link that cut its stream fails", async () => {
+    fetch
+      .mockImplementationOnce(streamingPage("/products/2"))
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValue(respond({ body: '0:"again"\n', url: `${ORIGIN}/products/2` }));
+    click(dom.listeners, "/products/2");
+    await settle();
+
+    click(dom.listeners, "/products/3");
+    await settle();
+    await settle();
+
+    expect(fetch.mock.calls.map((call) => call[0])).toEqual(["/products/2", "/products/3", "/products/2"]);
+    expect(onNavigate).toHaveBeenLastCalledWith("again", { path: "/products/2" });
+  });
+
+  it("fetches the page again when a form that cut its stream fails", async () => {
+    fetch
+      .mockImplementationOnce(streamingPage("/products/2"))
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValue(respond({ body: '0:"again"\n', url: `${ORIGIN}/products/2` }));
+    click(dom.listeners, "/products/2");
+    await settle();
+
+    submit(dom.listeners, new dom.FakeForm({ action: "/people", method: "post" }));
+    await settle();
+    await settle();
+
+    expect(fetch.mock.calls.map((call) => call[0])).toEqual(["/products/2", "/people", "/products/2"]);
+    expect(onNavigate).toHaveBeenLastCalledWith("again", { path: "/products/2" });
+  });
+
+  // The address is Back's, the page on screen is still the one Back left: that
+  // page is what is fetched again, not a retry of Back, which Forward could no
+  // longer cancel.
+  it("fetches the page on screen, not Back's address, when a Back that cut its stream fails", async () => {
+    const again = pendingFetch();
+    fetch
+      .mockImplementationOnce(streamingPage("/products/2"))
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockImplementationOnce(again.impl);
+    click(dom.listeners, "/products/2");
+    await settle();
+
+    popstate("/products/1");
+    await settle();
+    await settle();
+    expect(fetch.mock.calls.map((call) => call[0])).toEqual(["/products/2", "/products/1", "/products/2"]);
+
+    popstate("/products/2");
+    await settle();
+    again.answer(respond({ body: '0:"again"\n', url: `${ORIGIN}/products/2` }));
+    await settle();
+
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(onNavigate).toHaveBeenLastCalledWith("again", { path: "/products/2" });
+    expect(history.pushState).toHaveBeenCalledTimes(1);
+  });
+
+  it("fetches the page on screen when a form submitted while Back is pending fails", async () => {
+    const back = pendingFetch();
+    fetch
+      .mockImplementationOnce(streamingPage("/products/2"))
+      .mockImplementationOnce(back.impl)
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValue(respond({ body: '0:"again"\n', url: `${ORIGIN}/products/2` }));
+    click(dom.listeners, "/products/2");
+    await settle();
+
+    popstate("/products/1");
+    await settle();
+    submit(dom.listeners, new dom.FakeForm({ action: "/people", method: "post" }));
+    await settle();
+    await settle();
+
+    expect(back.signal.aborted).toBe(true);
+    expect(fetch.mock.calls.map((call) => call[0])).toEqual(["/products/2", "/products/1", "/people", "/products/2"]);
+    expect(onNavigate).toHaveBeenLastCalledWith("again", { path: "/products/2" });
+  });
+
+  // The page fetched again arrives while the address is still Back's: it is the
+  // page that was on screen, still shown under its own address, so Forward to
+  // that address has nothing to fetch.
+  it("keeps the page's own address when the page fetched again arrives under Back's", async () => {
+    fetch
+      .mockImplementationOnce(streamingPage("/products/2"))
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValue(respond({ body: '0:"again"\n', url: `${ORIGIN}/products/2` }));
+    click(dom.listeners, "/products/2");
+    await settle();
+
+    popstate("/products/1");
+    await settle();
+    await settle();
+    expect(fetch.mock.calls.map((call) => call[0])).toEqual(["/products/2", "/products/1", "/products/2"]);
+    expect(onNavigate).toHaveBeenLastCalledWith("again", { path: "/products/2" });
+    expect(onNavigate).toHaveBeenCalledTimes(2);
+
+    popstate("/products/2");
+    await settle();
+
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(onNavigate).toHaveBeenCalledTimes(2);
+  });
+
+  it("fetches the page on screen again when a later navigation fails after it was fetched again", async () => {
+    fetch
+      .mockImplementationOnce(streamingPage("/products/2"))
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockImplementationOnce(streamingPage("/products/2"))
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValue(respond({ body: '0:"again"\n', url: `${ORIGIN}/products/2` }));
+    click(dom.listeners, "/products/2");
+    await settle();
+
+    popstate("/products/1");
+    await settle();
+    await settle();
+
+    click(dom.listeners, "/products/3");
+    await settle();
+    await settle();
+
+    expect(fetch.mock.calls.map((call) => call[0])).toEqual([
+      "/products/2", "/products/1", "/products/2", "/products/3", "/products/2",
+    ]);
+    expect(onNavigate).toHaveBeenLastCalledWith("again", { path: "/products/2" });
+  });
+
+  it("does not fetch the page again after a failed link when its stream was all in", async () => {
+    fetch
+      .mockResolvedValueOnce(respond({ body: '0:"two"\n', url: `${ORIGIN}/products/2` }))
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    click(dom.listeners, "/products/2");
+    await settle();
+
+    click(dom.listeners, "/products/3");
+    await settle();
+    await settle();
+
+    expect(fetch.mock.calls.map((call) => call[0])).toEqual(["/products/2", "/products/3"]);
+  });
+
+  // revalidate() stays on the page, and its caller learns it failed.
+  it("does not fetch the page again when a revalidate() that cut its stream fails", async () => {
+    fetch
+      .mockImplementationOnce(streamingPage("/products/2"))
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    click(dom.listeners, "/products/2");
+    await settle();
+
+    await expect(globalThis.__ruact_revalidate()).rejects.toThrow("Failed to fetch");
+    await settle();
+
+    expect(fetch.mock.calls.map((call) => call[0])).toEqual(["/products/2", "/products/2"]);
   });
 });
 

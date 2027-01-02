@@ -57,13 +57,14 @@ describe("virtual:ruact/bootstrap — load (Story 14.2)", () => {
   it("imports the runtime modules via ABSOLUTE fs specifiers, not relative", () => {
     expect(src).toMatch(/from '\/.*\/runtime\/flight-modules\.js'/);
     expect(src).toMatch(/from '\/.*\/runtime\/suspense-boundary\.js'/);
-    expect(src).toMatch(/from '\/.*\/runtime\/ruact-router\.js'/);
+    // The router is set up by the page root (Issue #161).
+    expect(src).toMatch(/from '\/.*\/runtime\/page-root\.js'/);
     // The page is opened through page-stream.js, which reads React's Flight
     // client through the plugin's virtual id (Story 18-1).
     expect(src).toMatch(/from '\/.*\/runtime\/page-stream\.js'/);
     // No `\0virtual:`-unresolvable relative import survives.
     expect(src).not.toMatch(/(from|import)\s+['"]\.\/[\w.-]+\.js['"]/);
-    expect(src).not.toMatch(/from\s+['"]\.\/ruact-router\.js['"]/);
+    expect(src).not.toMatch(/from\s+['"]\.\/page-root\.js['"]/);
   });
 
   // Story 19-1 — the boundary handler is in place before the first render: a
@@ -75,12 +76,12 @@ describe("virtual:ruact/bootstrap — load (Story 14.2)", () => {
     expect(src.indexOf("setBoundaryErrorHandler((error)")).toBeLessThan(src.indexOf("createRoot(container"));
     expect(src).toContain("Promise.all([initialTree, whenRoot()])");
     expect(src).toContain("openPage(documentRows(flightData))");
-    expect(src).toContain("setupRouter({ onNavigate: setCurrent, onBoundaryError })");
+    expect(src).toContain("createElement(PageRoot, { tree, onBoundaryError })");
   });
 
   it("contains no JSX syntax (loads via the default loader like the registry)", () => {
-    expect(src).not.toContain("<App");
-    expect(src).toContain("createElement(App)");
+    expect(src).not.toContain("<PageRoot");
+    expect(src).toContain("createElement(PageRoot");
   });
 
   it("returns null for the registry id via the same load hook (no cross-wiring)", () => {

@@ -22,10 +22,20 @@ let _onError        = null;
 let _currentAbort   = null;
 
 // Story 19-2 — whether the page on screen is a document the router stopped
-// and has not replaced yet (a new tree, a full load, a native submit); and the
-// path of the page on screen, which a `#anchor` does not leave.
+// and has not replaced yet (a new tree, a full load, a native submit), or a
+// page it showed whose rows' stream a later navigation cut (Issue #161); and
+// the address (path and query string) the page on screen was shown under,
+// which a `#anchor` does not leave.
 let _pageStopped    = false;
 let _renderedPath   = null;
+
+// Issue #161 — the signal of the navigation whose page is on screen while its
+// rows still stream: aborting it cuts them.
+let _streaming      = null;
+
+// Issue #161 — the navigation Back or Forward started, until its page is on
+// screen: the address coming back to the page on screen first cancels it.
+let _traversal      = null;
 
 // Issue #146 — the forms with a submission in flight, each with what puts its
 // submitter and its `aria-busy` back as they were.
@@ -38,7 +48,10 @@ const _HANDED_OFF_MS = 10_000;
 
 /**
  * @param {object}   opts
- * @param {function} opts.onNavigate     - called with the new React element tree
+ * @param {function} opts.onNavigate     - called with the new React element tree and
+ *                                         `{ path }`, the path of the URL the tree came
+ *                                         from; `{}` for a 422 answered in place, the
+ *                                         page the form was on (Issue #161)
  * @param {function} [opts.onError]      - called with an Error when navigation fails,
  *                                         or when a Suspense child's row is an error
  * @param {function} [opts.onBoundaryError] - called, too, when a Suspense child's
@@ -49,6 +62,7 @@ export function setupRouter({ onNavigate, onError = null, onBoundaryError = null
   _onNavigate     = onNavigate;
   _onError        = onError;
   _pageStopped    = false;
+  _streaming      = null;
   _renderedPath   = typeof location === "undefined" ? null : location.pathname + location.search;
   setBoundaryErrorHandler((error) => {
     console.error(error.message);
@@ -97,6 +111,8 @@ export function teardownRouter() {
   _onNavigate     = null;
   _onError        = null;
   _currentAbort   = null;
+  _traversal      = null;
+  _streaming      = null;
   setBoundaryErrorHandler(null);
   // Story 8.2 — tear down the revalidate handle so a subsequent
   // setupRouter()-less code path (e.g., SSR) fails LOUDLY at the first
@@ -585,6 +601,7 @@ async function _submitForm(form, submitter = null) {
   // POST/PUT/PATCH/DELETE: always send as POST.
   // Rails _method hidden field is included in FormData automatically;
   // Rack::MethodOverride reads it and routes to the correct action.
+  _leaveStreamingPage();
   _currentAbort?.abort();
   _leaveOpenDocument();
   const controller = (_currentAbort = new AbortController());
@@ -642,12 +659,39 @@ function _reportSubmissionError(err) {
 // ---------------------------------------------------------------------------
 
 function handlePopstate() {
-  // Story 17.0f — `replace`: if this entry turns out not to be a ruact page, the
-  // full load must not push a NEW entry into the history being walked.
   // Story 19-2 — only the hash changed (a `#anchor`, Back over one): the page
   // on screen is this one, and the browser scrolls.
-  if (location.pathname + location.search === _renderedPath) return;
-  navigate(location.pathname + location.search + location.hash, { push: false, scroll: false, replace: true });
+  if (location.pathname + location.search === _renderedPath) {
+    _cancelTraversal();
+    return;
+  }
+  // Story 17.0f — `replace`: if this entry turns out not to be a ruact page, the
+  // full load must not push a NEW entry into the history being walked.
+  navigate(location.pathname + location.search + location.hash, {
+    push: false, scroll: false, replace: true, traversal: true,
+  });
+}
+
+// Issue #161 — Back, then Forward (or an `#anchor` of this page) before Back's
+// page arrived: the address is the page on screen's again, and Back's page,
+// shown now, would sit under it (what was typed here would be saved into the
+// other record). Only a navigation Back or Forward started is cancelled: a
+// fragment navigation does not cancel a link's page load in a browser either,
+// and a form's request may already have run on the server, its form busy until
+// the answer is on screen.
+function _cancelTraversal() {
+  const traversal = _traversal;
+  if (traversal === null || traversal !== _currentAbort) return;
+  _traversal = null;
+  _currentAbort = null;
+  traversal.abort();
+  // Story 19-2 — the Back stopped this page's document while it streamed: its
+  // boundaries would keep their fallback. Fetched again, as when a navigation
+  // that stopped it fails (_recoverStoppedPage, which skips an aborted one).
+  if (_pageStopped) {
+    _pageStopped = false;
+    navigate(location.pathname + location.search, { push: false, scroll: false, leave: false });
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -674,6 +718,18 @@ function _leaveOpenDocument() {
 }
 
 /**
+ * Issue #161 — the page being left may be one the router showed whose
+ * <Suspense> rows are still streaming: aborting its navigation, as the next
+ * one does, cuts them. Marked as a stopped document is, so the page is fetched
+ * again if the user stays on it (the next navigation fails, or Forward cancels
+ * the Back that cut it). Not for revalidate(), which stays on the page, and
+ * whose caller learns it failed.
+ */
+function _leaveStreamingPage() {
+  if (_streaming !== null && _currentAbort?.signal === _streaming) _pageStopped = true;
+}
+
+/**
  * Story 19-2 — a navigation ended without replacing a page the router had
  * stopped (a failed fetch, a 403 or a 500 to a form — this navigation's, or a
  * later one's that superseded the one that stopped it): the user is still on
@@ -683,7 +739,11 @@ function _leaveOpenDocument() {
 function _recoverStoppedPage(controller) {
   if (!_pageStopped || controller.signal.aborted) return;
   _pageStopped = false;
-  navigate(location.pathname + location.search, { push: false, scroll: false, leave: false });
+  // Issue #161 — the page on screen, under the address it was shown under, not
+  // the address now: after a Back that failed (or a form that failed while Back
+  // was pending) that is Back's, and fetching it would retry Back where Forward
+  // can no longer cancel it. Shown, it keeps that address (_processFlightResponse).
+  navigate(_renderedPath, { push: false, scroll: false, leave: false, recovery: true });
 }
 
 /**
@@ -697,11 +757,14 @@ function _recoverStoppedPage(controller) {
  */
 async function navigate(url, {
   push = true, scroll = true, throwOnError = false, replace = false, leave = true, busy = null,
+  traversal = false, recovery = false,
 } = {}) {
+  if (leave) _leaveStreamingPage();
   // Abort any in-flight fetch so we don't apply a stale response
   _currentAbort?.abort();
   if (leave) _leaveOpenDocument();
   const controller = (_currentAbort = new AbortController());
+  _traversal = traversal ? controller : null;
 
   try {
     const response = await fetch(url, {
@@ -725,6 +788,8 @@ async function navigate(url, {
       replace,
       signal: controller.signal,
       busy,
+      traversal,
+      recovery,
     });
   } catch (err) {
     if (err.name === "AbortError") {
@@ -739,6 +804,7 @@ async function navigate(url, {
     _onError?.(err);
     if (throwOnError) throw err;
   } finally {
+    if (_traversal === controller) _traversal = null;
     _recoverStoppedPage(controller);
   }
 }
@@ -752,7 +818,7 @@ async function navigate(url, {
 // page's last streamed row is in, and lasts while the page leaves for a full load.
 async function _processFlightResponse(response, {
   push, targetUrl, scroll = true, throwOnError = false, replace = false, method = "GET", signal = null,
-  busy = null,
+  busy = null, traversal = false, recovery = false,
 }) {
   // Story 17.0f — a response that is not Flight escaped the server's boundary
   // classifier. Feeding it to the line parser was the old dead click: every HTML
@@ -791,6 +857,9 @@ async function _processFlightResponse(response, {
   // errors are the content, not a transport failure. Every other non-2xx stays
   // a failure — an HTML 422 (Rails' own error page) included.
   const unprocessable = response.status === 422 && _isFlight(response);
+  // Issue #161 — the page the form was on, whatever the address says by now
+  // (Back, then the form of the page still on screen).
+  const inPlace = unprocessable && method !== "GET" && !response.redirected;
   if (!response.ok && !unprocessable) {
     const msg = `[ruact] Request failed: ${response.status} ${response.statusText}`;
     console.error(msg);
@@ -806,12 +875,16 @@ async function _processFlightResponse(response, {
   // not one a reload or Back can ask for again (a reload of `/posts` would be
   // the index). Unless the fetch followed a redirect: it then ended on a GET,
   // and that URL is the page being shown.
-  const pushEntry = push && !(unprocessable && method !== "GET" && !response.redirected);
+  const pushEntry = push && !inPlace;
 
   // Use final URL after any redirects (response.url is the resolved URL).
   const finalPath = response.url
     ? (() => { const u = new URL(response.url); return u.pathname + u.search + u.hash; })()
     : targetUrl;
+  // Issue #161 — the URL the tree came from: the page it is, whatever the
+  // address bar says when it arrives (it may not move: revalidate(), Back, a
+  // redirect of type replace; or may have moved meanwhile: Back, then Forward).
+  const source = new URL(response.url || targetUrl, location.href);
 
   // Resolves when row 0 arrives; deferred Suspense rows keep streaming into it.
   // `page.end` settles when the last row is in — `revalidate()` resolves then,
@@ -829,7 +902,9 @@ async function _processFlightResponse(response, {
       const rurl = new URL(root.redirectUrl, location.href);
       if (rurl.origin !== location.origin) return;
     } catch { return; }
-    const redirected = navigate(root.redirectUrl, { push: root.redirectType !== "replace", busy });
+    // Issue #161 — a redirect answering Back or Forward is still that
+    // navigation: the address coming back to the page on screen cancels it too.
+    const redirected = navigate(root.redirectUrl, { push: root.redirectType !== "replace", busy, traversal });
     // Issue #146 — a form stays busy until the page it was redirected to is on
     // screen, however many redirects lead there: a click in between would send
     // it a second time. A link or revalidate() does not wait, as before.
@@ -838,9 +913,19 @@ async function _processFlightResponse(response, {
   }
 
   if (pushEntry) history.pushState(null, "", finalPath);
+  // Issue #161 — on screen now: an `#anchor` of it no longer cancels anything.
+  if (_traversal?.signal === signal) _traversal = null;
   _pageStopped = false;
-  _renderedPath = location.pathname + location.search;
-  _onNavigate(root);
+  _streaming = signal;
+  // Issue #161 — another path is another page, whose state starts afresh
+  // (./page-root.js): the key is the path the tree came from. The page on
+  // screen is told by the address it is shown under, which revalidate() does
+  // not move whatever URL answered it, so a later `#anchor` stays this page's.
+  // A 422 answered in place is the page the form was on: it keeps the key, and
+  // the address, of the page on screen; so does the page on screen fetched
+  // again (_recoverStoppedPage), which the address may have left for Back's.
+  if (!inPlace && !recovery) _renderedPath = location.pathname + location.search;
+  _onNavigate(root, inPlace ? {} : { path: source.pathname });
   busy?.shown();
   if (scroll) window.scrollTo(0, 0);
 
@@ -851,5 +936,7 @@ async function _processFlightResponse(response, {
     // Suspense boundary; a revalidate() caller still learns it failed.
     if (err?.name !== "AbortError") _alreadyReported.add(err);
     throw err;
+  } finally {
+    if (_streaming === signal) _streaming = null;
   }
 }
