@@ -12,21 +12,21 @@
 //   • Bare specifiers (`react`, `react-dom/client`) and the `virtual:` id DO
 //     resolve — Vite resolves them from the APP ROOT, so React/react-dom come
 //     from the USER's node_modules (a single React instance — non-negotiable).
-//   • No JSX syntax is used here (the inner App is built with `createElement`)
+//   • No JSX syntax is used here (the page root is built with `createElement`)
 //     so the virtual module loads through Vite's default loader exactly like
 //     `virtual:ruact/registry`, with no dependency on @vitejs/plugin-react
 //     transforming a `\0virtual:` id.
 import { createRoot } from 'react-dom/client';
-import { createElement, useState, useEffect } from 'react';
+import { createElement } from 'react';
 import { setModuleRegistry } from './flight-modules.js';
 // Registers the boundary the server wraps each Suspense child in.
 import { setBoundaryErrorHandler } from './suspense-boundary.js';
-import { RootBoundary, onCaughtError } from './root-boundary.js';
+import { onCaughtError } from './root-boundary.js';
 // The page, opened from its Flight bytes with React's own Flight client (the
 // copy vendored in the gem, or the app's `react-server-dom-webpack` when it
 // declares one: the plugin decides).
 import { documentRows, openPage, whenRoot } from './page-stream.js';
-import { setupRouter, teardownRouter } from './ruact-router.js';
+import { PageRoot } from './page-root.js';
 import { showDevOverlay } from './dev-overlay.js';
 
 // MODULE_REGISTRY maps react-client-manifest "id" values to component exports.
@@ -81,19 +81,7 @@ if (!flightData || flightData.length === 0) {
 
   Promise.all([initialTree, whenRoot()]).then(
     ([tree, container]) => {
-      function App() {
-        const [current, setCurrent] = useState(() => tree);
-
-        useEffect(() => {
-          setupRouter({ onNavigate: setCurrent, onBoundaryError });
-          return () => teardownRouter();
-        }, []);
-
-        // A render error shows in place of the page instead of removing it.
-        return createElement(RootBoundary, { tree: current }, current);
-      }
-
-      createRoot(container, { onCaughtError }).render(createElement(App));
+      createRoot(container, { onCaughtError }).render(createElement(PageRoot, { tree, onBoundaryError }));
     },
     (err) => {
       showBootError(err);

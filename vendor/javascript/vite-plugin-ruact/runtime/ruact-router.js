@@ -38,7 +38,9 @@ const _HANDED_OFF_MS = 10_000;
 
 /**
  * @param {object}   opts
- * @param {function} opts.onNavigate     - called with the new React element tree
+ * @param {function} opts.onNavigate     - called with the new React element tree and
+ *                                         `{ path }`, the path in the address bar once
+ *                                         the page is shown (Issue #161)
  * @param {function} [opts.onError]      - called with an Error when navigation fails,
  *                                         or when a Suspense child's row is an error
  * @param {function} [opts.onBoundaryError] - called, too, when a Suspense child's
@@ -840,7 +842,9 @@ async function _processFlightResponse(response, {
   if (pushEntry) history.pushState(null, "", finalPath);
   _pageStopped = false;
   _renderedPath = location.pathname + location.search;
-  _onNavigate(root);
+  // Issue #161 — the path in the address bar, now the page's: another path
+  // is another page, whose state starts afresh (./page-root.js).
+  _onNavigate(root, { path: location.pathname });
   busy?.shown();
   if (scroll) window.scrollTo(0, 0);
 

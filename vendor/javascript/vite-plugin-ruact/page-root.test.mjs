@@ -1,0 +1,359 @@
+// @vitest-environment jsdom
+//
+// Issue #161 — the page on screen, across navigations. The page root and the
+// real router run in jsdom; only `fetch` is stubbed. A page reached on another
+// path starts from its own values, as after a full load (the native fields
+// and client component state of the page it replaced are gone); a page of the
+// same path (a redirect back, revalidate(), a query string, a 422 answered in
+// place) keeps what is on screen, as before.
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { act, createElement as h, useState } from "react";
+import { createRoot } from "react-dom/client";
+import { setModuleRegistry } from "./runtime/flight-modules.js";
+import { PageRoot } from "./runtime/page-root.js";
+import { openPage } from "./runtime/page-stream.js";
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+// A client component that keeps the record it was given in state, as a form
+// built in React does.
+function Draft({ title }) {
+  const [draft, setDraft] = useState(title);
+  return h("input", { "data-draft": "", value: draft, onChange: (event) => setDraft(event.target.value) });
+}
+
+function Boom() {
+  throw new Error("boom");
+}
+
+setModuleRegistry({ "/Draft.jsx": { Draft }, "/Boom.jsx": { Boom } });
+
+// The edit page of a record, as the server writes it for an ERB `form_with`
+// (the field's `value` becomes `defaultValue`) and a client component.
+function editPage(id, title, { extra = [] } = {}) {
+  const rows = [
+    '1:I["/Draft.jsx",[],"Draft"]',
+    `0:${JSON.stringify(["$", "main", null, { children: [
+      ["$", "a", "next", { href: `/posts/${id === 1 ? 2 : 1}/edit`, children: "other post" }],
+      ["$", "a", "search", { href: `/posts/${id}/edit?tab=history`, children: "history" }],
+      ["$", "form", "form", { action: `/posts/${id}`, method: "post", children: [
+        ["$", "input", "title", { name: "post[title]", defaultValue: title }],
+        ["$", "button", "save", { type: "submit", "data-turbo-submits-with": "Saving...", children: "Save" }],
+      ] }],
+      ["$", "$L1", "draft", { title }],
+      ...extra,
+    ] }])}`,
+  ];
+  return `${rows.join("\n")}\n`;
+}
+
+function body(text) {
+  return new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(text));
+      controller.close();
+    },
+  });
+}
+
+function respond(text, { url, status = 200, redirected = false } = {}) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    statusText: String(status),
+    url: url ? new URL(url, location.origin).href : "",
+    redirected,
+    headers: new Headers({ "content-type": "text/x-component" }),
+    body: body(text),
+  };
+}
+
+const redirectTo = (to) => respond(`0:{"redirectUrl":"${to}","redirectType":"push"}\n`);
+
+let container;
+let root;
+
+async function mount(path, text) {
+  history.replaceState(null, "", path);
+  const tree = await openPage(body(text)).root;
+  container = document.createElement("div");
+  document.body.appendChild(container);
+  root = createRoot(container);
+  await act(async () => {
+    root.render(h(PageRoot, { tree }));
+  });
+}
+
+async function settle() {
+  for (let i = 0; i < 10; i += 1) {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  }
+}
+
+const title = () => container.querySelector('input[name="post[title]"]');
+const draft = () => container.querySelector("input[data-draft]");
+
+// What a user does to a field: the value changes, then React hears of it.
+function type(input, value) {
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+  act(() => {
+    setter.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
+async function follow(selector, scope = container) {
+  await act(async () => {
+    scope.querySelector(selector).dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+  });
+  await settle();
+}
+
+async function save() {
+  await act(async () => {
+    container.querySelector("form").requestSubmit();
+  });
+  await settle();
+}
+
+beforeEach(() => {
+  globalThis.fetch = vi.fn();
+  vi.spyOn(window, "scrollTo").mockImplementation(() => {});
+  vi.spyOn(console, "error").mockImplementation(() => {});
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+  vi.restoreAllMocks();
+});
+
+describe("a page on another path (Issue #161)", () => {
+  it("shows the fields and component state of the record it links to", async () => {
+    await mount("/posts/1/edit", editPage(1, "Post 1"));
+    expect(title().value).toBe("Post 1");
+    expect(draft().value).toBe("Post 1");
+
+    fetch.mockResolvedValueOnce(respond(editPage(2, "Post 2"), { url: "/posts/2/edit" }));
+    await follow('a[href="/posts/2/edit"]');
+
+    expect(location.pathname).toBe("/posts/2/edit");
+    expect(container.querySelector("form").getAttribute("action")).toBe("/posts/2");
+    expect(title().value).toBe("Post 2");
+    expect(draft().value).toBe("Post 2");
+  });
+
+  it("drops what was typed on the page it leaves", async () => {
+    await mount("/posts/1/edit", editPage(1, "Post 1"));
+    type(title(), "typed on post 1");
+    type(draft(), "draft of post 1");
+
+    fetch.mockResolvedValueOnce(respond(editPage(2, "Post 2"), { url: "/posts/2/edit" }));
+    await follow('a[href="/posts/2/edit"]');
+
+    expect(title().value).toBe("Post 2");
+    expect(draft().value).toBe("Post 2");
+  });
+
+  it("starts the page a form redirects to from that page's values", async () => {
+    await mount("/posts/1/edit", editPage(1, "Post 1"));
+    type(title(), "Post 1, saved");
+
+    fetch
+      .mockResolvedValueOnce(redirectTo("/posts/2/edit"))
+      .mockResolvedValueOnce(respond(editPage(2, "Post 2"), { url: "/posts/2/edit" }));
+    await save();
+
+    expect(location.pathname).toBe("/posts/2/edit");
+    expect(title().value).toBe("Post 2");
+    expect(draft().value).toBe("Post 2");
+    // Issue #146 — the busy state of the form that was sent is not carried over.
+    expect(container.querySelector("form").hasAttribute("aria-busy")).toBe(false);
+    expect(container.querySelector("button").disabled).toBe(false);
+    expect(container.querySelector("button").textContent).toBe("Save");
+  });
+
+  it("starts a page reached with Back from that page's values", async () => {
+    await mount("/posts/1/edit", editPage(1, "Post 1"));
+    fetch.mockResolvedValueOnce(respond(editPage(2, "Post 2"), { url: "/posts/2/edit" }));
+    await follow('a[href="/posts/2/edit"]');
+    type(title(), "typed on post 2");
+
+    fetch.mockResolvedValueOnce(respond(editPage(1, "Post 1"), { url: "/posts/1/edit" }));
+    await act(async () => {
+      history.back();
+      await new Promise((resolve) => window.addEventListener("popstate", resolve, { once: true }));
+    });
+    await settle();
+
+    expect(location.pathname).toBe("/posts/1/edit");
+    expect(title().value).toBe("Post 1");
+    expect(draft().value).toBe("Post 1");
+  });
+
+  it("shows the page after one whose render failed", async () => {
+    await mount("/posts/1/edit", editPage(1, "Post 1", { extra: [["$", "$L9", "boom", {}]] }).replace(
+      "0:", '9:I["/Boom.jsx",[],"Boom"]\n0:',
+    ));
+    expect(container.querySelector("[data-ruact-error]")).not.toBeNull();
+
+    // A link of the layout, outside the page.
+    const nav = document.createElement("nav");
+    nav.innerHTML = '<a href="/posts/2/edit">post 2</a>';
+    document.body.appendChild(nav);
+    fetch.mockResolvedValueOnce(respond(editPage(2, "Post 2"), { url: "/posts/2/edit" }));
+    await follow('a[href="/posts/2/edit"]', nav);
+    nav.remove();
+
+    expect(container.querySelector("[data-ruact-error]")).toBeNull();
+    expect(title().value).toBe("Post 2");
+  });
+});
+
+describe("a page that streams, on another path (Issue #161)", () => {
+  // The edit page of post 2 with a <Suspense> whose content comes later.
+  function streamingPage() {
+    let controller;
+    const stream = new ReadableStream({ start(c) { controller = c; } });
+    const rows = editPage(2, "Post 2", { extra: [
+      ["$", "$4", "late", { fallback: ["$", "p", null, { children: "loading" }], children:
+        ["$", "$L3", null, { fallback: ["$", "p", null, { children: "loading" }], children: "$L5" }] }],
+    ] }).replace("0:", '3:I["ruact:boundary",[],"SuspenseBoundary"]\n4:"$Sreact.suspense"\n0:');
+    controller.enqueue(new TextEncoder().encode(rows));
+    return {
+      response: { ...respond("", { url: "/posts/2/edit" }), body: stream },
+      finish() {
+        controller.enqueue(new TextEncoder().encode('5:["$","p",null,{"children":"history of post 2"}]\n'));
+        controller.close();
+      },
+    };
+  }
+
+  it("fills in the content that arrives after the page is on screen", async () => {
+    await mount("/posts/1/edit", editPage(1, "Post 1"));
+    type(title(), "typed on post 1");
+    const page = streamingPage();
+    fetch.mockResolvedValueOnce(page.response);
+    await follow('a[href="/posts/2/edit"]');
+
+    expect(title().value).toBe("Post 2");
+    expect(container.textContent).toContain("loading");
+
+    await act(async () => page.finish());
+    await settle();
+    expect(container.textContent).toContain("history of post 2");
+    expect(container.textContent).not.toContain("loading");
+    expect(title().value).toBe("Post 2");
+  });
+
+  it("shows only the newer page when a second navigation supersedes one in flight", async () => {
+    await mount("/posts/1/edit", editPage(1, "Post 1"));
+    let answerFirst;
+    fetch
+      .mockReturnValueOnce(new Promise((resolve) => { answerFirst = resolve; }))
+      .mockResolvedValueOnce(respond(editPage(1, "Post 1, history"), { url: "/posts/1/edit?tab=history" }));
+    type(title(), "typed");
+
+    await follow('a[href="/posts/2/edit"]');
+    await follow('a[href="/posts/1/edit?tab=history"]');
+    answerFirst(respond(editPage(2, "Post 2"), { url: "/posts/2/edit" }));
+    await settle();
+
+    // The link to post 2 was superseded: the page is post 1's, as typed.
+    expect(location.pathname + location.search).toBe("/posts/1/edit?tab=history");
+    expect(title().value).toBe("typed");
+  });
+});
+
+describe("a page on the same path, as before (Issue #161)", () => {
+  it("keeps what was typed through revalidate(), and the focus", async () => {
+    await mount("/posts/1/edit", editPage(1, "Post 1"));
+    type(title(), "typed");
+    type(draft(), "drafted");
+    title().focus();
+    const field = title();
+
+    fetch.mockResolvedValueOnce(respond(editPage(1, "Post 1, elsewhere"), { url: "/posts/1/edit" }));
+    await act(async () => {
+      await globalThis.__ruact_revalidate();
+    });
+
+    expect(title()).toBe(field);
+    expect(title().value).toBe("typed");
+    expect(draft().value).toBe("drafted");
+    expect(document.activeElement).toBe(field);
+  });
+
+  it("goes by the address bar: revalidate() on an address with a trailing slash keeps the page", async () => {
+    await mount("/posts/1/edit/", editPage(1, "Post 1"));
+    type(title(), "typed");
+
+    // Whatever URL the answer came from, revalidate() does not move the address.
+    fetch.mockResolvedValueOnce(respond(editPage(1, "Post 1"), { url: "/posts/1/edit" }));
+    await act(async () => {
+      await globalThis.__ruact_revalidate();
+    });
+
+    expect(fetch.mock.calls[0][0]).toBe("/posts/1/edit/");
+    expect(location.pathname).toBe("/posts/1/edit/");
+    expect(title().value).toBe("typed");
+  });
+
+  it("keeps what was typed when only the query string changes", async () => {
+    await mount("/posts/1/edit", editPage(1, "Post 1"));
+    type(title(), "typed");
+
+    fetch.mockResolvedValueOnce(respond(editPage(1, "Post 1"), { url: "/posts/1/edit?tab=history" }));
+    await follow('a[href="/posts/1/edit?tab=history"]');
+
+    expect(location.search).toBe("?tab=history");
+    expect(title().value).toBe("typed");
+  });
+
+  it("keeps what was typed when a save redirects back to the page", async () => {
+    await mount("/posts/1/edit", editPage(1, "Post 1"));
+    type(title(), "typed");
+    type(draft(), "drafted");
+
+    fetch.mockResolvedValueOnce(respond(editPage(1, "typed"), { url: "/posts/1/edit", redirected: true }));
+    await save();
+
+    expect(location.pathname).toBe("/posts/1/edit");
+    expect(title().value).toBe("typed");
+    expect(draft().value).toBe("drafted");
+  });
+
+  it("keeps what was typed when the server's redirect instruction leads back to the page", async () => {
+    await mount("/posts/1/edit", editPage(1, "Post 1"));
+    type(title(), "typed");
+    type(draft(), "drafted");
+
+    fetch
+      .mockResolvedValueOnce(redirectTo("/posts/1/edit"))
+      .mockResolvedValueOnce(respond(editPage(1, "typed"), { url: "/posts/1/edit" }));
+    await save();
+
+    expect(location.pathname).toBe("/posts/1/edit");
+    expect(title().value).toBe("typed");
+    expect(draft().value).toBe("drafted");
+    expect(container.querySelector("form").hasAttribute("aria-busy")).toBe(false);
+  });
+
+  it("keeps what was typed when a 422 answers the save in place", async () => {
+    await mount("/posts/1/edit", editPage(1, "Post 1"));
+    type(title(), "");
+    type(draft(), "drafted");
+    const field = title();
+
+    fetch.mockResolvedValueOnce(respond(editPage(1, "Post 1"), { url: "/posts/1", status: 422 }));
+    await save();
+
+    // The address stays the form's page: the POST URL is not one to go back to.
+    expect(location.pathname).toBe("/posts/1/edit");
+    expect(title()).toBe(field);
+    expect(title().value).toBe("");
+    expect(draft().value).toBe("drafted");
+  });
+});

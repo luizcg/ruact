@@ -422,6 +422,27 @@ describe("ruact-router — the navigation boundary (Story 17.0f)", () => {
   });
 
   describe("a Flight answer", () => {
+    // Issue #161 — the page root keys the page by the path it is shown under.
+    it("gives the path in the address bar with the tree", async () => {
+      fetch.mockResolvedValue(respond({ body: '0:["$","h1",null,{"children":"hi"}]\n', url: `${ORIGIN}/products/2?tab=a#top` }));
+
+      click(dom.listeners, "/products/2?tab=a#top");
+      await settle();
+
+      expect(onNavigate.mock.calls[0][1]).toEqual({ path: "/products/2" });
+    });
+
+    it("gives the form's own path for a 422 answered in place", async () => {
+      const form = new dom.FakeForm({ action: "/products", method: "post" });
+      fetch.mockResolvedValue(respond({ status: 422, body: '0:["$","p",null,{"children":"no"}]\n', url: `${ORIGIN}/products` }));
+      globalThis.location._set("/products/new");
+
+      submit(dom.listeners, form);
+      await settle();
+
+      expect(onNavigate.mock.calls[0][1]).toEqual({ path: "/products/new" });
+    });
+
     it("still renders in place, as before", async () => {
       fetch.mockResolvedValue(respond({ body: '0:["$","h1",null,{"children":"hi"}]\n', url: `${ORIGIN}/products/2` }));
 

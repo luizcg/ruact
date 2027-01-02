@@ -1,0 +1,27 @@
+// The page's React root: the tree on screen, which the router replaces on each
+// navigation. The bootstrap mounts it once the first page's tree is in.
+//
+// Issue #161 — React matches the new tree to the old one by position and type,
+// so the edit page of another record kept the fields and client component
+// state of the one before, under the new record's form. The page is keyed by
+// the path in the address bar: a page on another path starts from its own
+// values, as after a full load (Turbo resets it too); a page on the same path
+// (a redirect back, revalidate(), a query string, a 422 answered in place)
+// keeps what is on screen.
+import { createElement, useEffect, useState } from "react";
+import { RootBoundary } from "./root-boundary.js";
+import { setupRouter, teardownRouter } from "./ruact-router.js";
+
+export function PageRoot({ tree, onBoundaryError = null }) {
+  const [page, setPage] = useState(() => ({ tree, path: globalThis.location?.pathname ?? null }));
+
+  useEffect(() => {
+    const onNavigate = (next, { path } = {}) =>
+      setPage((shown) => ({ tree: next, path: path === undefined ? shown.path : path }));
+    setupRouter({ onNavigate, onBoundaryError });
+    return () => teardownRouter();
+  }, []);
+
+  // A render error shows in place of the page instead of removing it.
+  return createElement(RootBoundary, { key: page.path, tree: page.tree }, page.tree);
+}
