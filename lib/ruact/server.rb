@@ -16,6 +16,7 @@ require_relative "server_functions/bucket_two_payload"
 require_relative "server_functions/name_bridge"
 require_relative "server_functions/action_assigns"
 require_relative "server_functions/live_validation"
+require_relative "server_functions/page_render_answer"
 require_relative "redirect_path"
 require_relative "validation_errors_collector"
 
@@ -79,6 +80,9 @@ module Ruact
 
     include Ruact::ServerFunctions::ErrorRendering
     include Ruact::ValidationErrorsCollector
+    # Issue #157 — `render :new, status: :unprocessable_entity` on a function
+    # call answers the errors instead of a MissingTemplate 500.
+    include Ruact::ServerFunctions::PageRenderAnswer
 
     included do
       # Issue #149 — what `ruact_live_validation` declared: nil (not declared),
@@ -469,6 +473,8 @@ module Ruact
     def __ruact_function_call_shape
       return "live validation" if @__ruact_live_validation_answered
       return "function-call $redirect" if @__ruact_function_redirect
+      # Issue #157 — see Ruact::ServerFunctions::PageRenderAnswer.
+      return __ruact_page_render_shape if @__ruact_page_render_answered
       return "function-call JSON (204, no ivars)" if response.status == 204
       # Issue #150 — errors no `ruact_errors` call registered.
       if @__ruact_automatic_errors

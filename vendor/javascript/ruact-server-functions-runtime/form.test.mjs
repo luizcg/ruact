@@ -1428,3 +1428,45 @@ describe("Issue #148 — answers that are not the value the action resolves", ()
     expect(action.mock.calls[0][0].has("commit")).toBe(false);
   });
 });
+
+// Issue #157 — what a server function call that renders the page again
+// answers without messages: the render's status, an empty body, and the
+// JSON content type of a function call.
+describe("Issue #157 — an empty JSON answer of a page render", () => {
+  const createPost = () => _makeServerFunction({ method: "POST", path: "/posts", segments: [] });
+
+  it.each([200, 201])("resolves a direct call with null on a %i", async (status) => {
+    globalThis.fetch = vi.fn().mockResolvedValue(textResponse("", { status, contentType: "application/json" }));
+
+    await expect(createPost()(new FormData())).resolves.toBeNull();
+  });
+
+  it.each([200, 201])("takes a %i as a success: onSuccess(null), no alert", async (status) => {
+    globalThis.fetch = vi.fn().mockResolvedValue(textResponse("", { status, contentType: "application/json" }));
+    const onSuccess = vi.fn();
+    const { form, get, queryByRole } = renderForm({ action: createPost(), onSuccess });
+    fill(get);
+
+    await submit(form, get("save"));
+    await settle();
+
+    expect(onSuccess).toHaveBeenCalledWith(null);
+    expect(get("failure").textContent).toBe("none");
+    expect(queryByRole("alert")).toBeNull();
+  });
+
+  it("shows a 422 without an errors map as a rejected request", async () => {
+    globalThis.fetch = vi.fn().mockResolvedValue(textResponse("", { status: 422, contentType: "application/json" }));
+    const onSuccess = vi.fn();
+    const { form, get, getByRole } = renderForm({ action: createPost(), onSuccess });
+    fill(get);
+
+    await submit(form, get("save"));
+    await settle();
+
+    expectFilled(get);
+    expect(get("failure").textContent).toBe("422|false");
+    expect(getByRole("alert").textContent).toBe("The server rejected the request (status 422).");
+    expect(onSuccess).not.toHaveBeenCalled();
+  });
+});
